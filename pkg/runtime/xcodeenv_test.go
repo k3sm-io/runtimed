@@ -128,7 +128,8 @@ func TestXcodePodEnvSpecWins(t *testing.T) {
 }
 
 // TestNonXcodePodGetsNoXcodeDefaults is the negative half: a pod without the
-// grant gets no home, no Xcode variables and no home directory.
+// grant gets no home, no Xcode variables and no home directory. Its PATH is
+// containerd's default, not the developer-dir-first Xcode one.
 func TestNonXcodePodGetsNoXcodeDefaults(t *testing.T) {
 	stubUserName(t, "_k3sm")
 	sp := &mcProbeSpawner{}
@@ -136,10 +137,16 @@ func TestNonXcodePodGetsNoXcodeDefaults(t *testing.T) {
 	box := hostBinBox(rt, "pod-xnone")
 	mustCreatePod(t, rt, box)
 	spec, _, _ := sp.last()
-	for _, name := range []string{homeEnv, cfFixedHomeEnv, userEnv, logNameEnv, pathEnv} {
+	for _, name := range []string{homeEnv, cfFixedHomeEnv, userEnv, logNameEnv} {
 		if v, has := envValue(spec.Env, name); has {
 			t.Errorf("%s=%q is in the launch env of a pod with no xcode_toolchain_dir", name, v)
 		}
+	}
+	if got := mustEnvValue(t, spec.Env, pathEnv); got != defaultPathEnvValue {
+		t.Errorf("%s = %q in a pod with no xcode_toolchain_dir, want containerd's default %q", pathEnv, got, defaultPathEnvValue)
+	}
+	if n := countName(spec.Env, pathEnv); n != 1 {
+		t.Errorf("%s appears %d times, want 1", pathEnv, n)
 	}
 	if _, err := os.Stat(podHomeDir(box.GetSandboxProfile().GetDataVolumePath())); !os.IsNotExist(err) {
 		t.Errorf("a pod with no grant has a home dir (stat err %v)", err)
