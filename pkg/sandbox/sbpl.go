@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	"k3sm.io/runtimed/internal/nativepolicy"
 	"k3sm.io/runtimed/pkg/keystorepaths"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -694,8 +695,11 @@ type GenerateOptions struct {
 // which lives under the denied pods root, and the file-read-metadata grant on
 // that volume's — and every PV root's — strict ancestors); and last the read-only
 // credential sub-scope, whose file-write* deny therefore wins even inside the
-// writable data volume; and, closing every profile, the keystore denies
-// (keystoreDenyStanza), which no allow anywhere can re-open.
+// writable data volume; then the bundled-XPC-service deny
+// (nativepolicy.DenyBundledServices) and, for an allow_gpu pod only, the one Metal
+// compiler service re-allow after it (metalCompilerServiceAllow); and, closing
+// every profile, the keystore denies (keystoreDenyStanza), which no allow anywhere
+// can re-open. The exec-shim applies such a profile unchanged.
 //
 // The ancestor grant belongs to that narrow re-allow tier for the same reason the
 // data volume does, and it would be inert anywhere earlier: the nodes it names
@@ -1199,7 +1203,8 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 
 	// --- artifact views: read one view, never write, exec or map it executable --
 	// After the protected denies, so the read grant is not voided by the deny on
-	// the views root; the write deny is the last rule before the keystore denies.
+	// the views root; the write deny is the last file rule before the keystore denies
+	// (only the bundled-service Mach rules, which name no path, sit between them).
 	if len(viewPaths) > 0 {
 		b.WriteString(";; artifact views (image volumes): read this pod's views only, emitted\n")
 		b.WriteString(";; after the views-root deny; no exec, no executable mapping (hygiene\n")
@@ -1213,6 +1218,15 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 		b.WriteString("(deny file-write*\n")
 		writeFirmlinkSubpaths(&b, viewPaths)
 		b.WriteString("  )\n")
+	}
+
+	// --- bundled XPC services: deny the class system.sb allows, then re-allow the
+	// one service a GPU pod's Metal compile needs (metal.go). The exec-shim applies a
+	// profile carrying this deny unchanged (nativepolicy.ForApplication), so the
+	// re-allow survives; neither rule names a path, so neither can re-open a file.
+	b.WriteString(nativepolicy.DenyBundledServices)
+	if sp.GetAllowGpu() {
+		b.WriteString(metalCompilerServiceAllow)
 	}
 
 	// --- keystore denies (the last rule: nothing below can re-open them) ---

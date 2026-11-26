@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
+	"k3sm.io/runtimed/internal/nativepolicy"
 	"k3sm.io/runtimed/pkg/supervisor"
 )
 
@@ -94,10 +95,14 @@ func TestMetalStanzaShape(t *testing.T) {
 	// measured UNNECESSARY. Their absence is the deliverable, not an accident, so
 	// re-adding one must go red here as well as in the golden.
 	t.Run("no-over-scope", func(t *testing.T) {
+		// The one compiler-service rule a GPU pod carries is the exact
+		// xpc-service-name re-allow (metalCompilerServiceAllow, pinned below); any
+		// other mention of the service (a global-name grant, a second rule) still trips.
+		rules := strings.Replace(rules, "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))", "", 1)
 		for _, banned := range []string{
 			"iokit-registry-entry-class-prefix", // the disproved prefix rule (wrong filter axis)
 			"AGXAcceleratorG",                   // the IOService name the prefix was derived from
-			"com.apple.MTLCompilerService",      // ablated: cold JIT compiles in-process
+			"com.apple.MTLCompilerService",      // only the exact re-allow, stripped above
 			"iokit-get-properties",              // ablated
 			"/private/var/db/CVMS",              // ablated
 			"com.apple.metalfe",                 // no shader-cache scope
@@ -151,6 +156,62 @@ func TestMetalStanzaShape(t *testing.T) {
 			t.Fatalf("a profile without allow_gpu granted iokit-open:\n%s", plain)
 		}
 	})
+}
+
+// TestMetalCompilerServiceOrder pins where the Metal compiler service re-allow
+// sits: an allow_gpu profile carries the bundled-service deny, then the one exact
+// re-allow, then the keystore denies (SBPL is last-match-wins, so the re-allow must
+// follow the deny and must not follow the keystore denies). A pod without
+// allow_gpu carries the deny and no re-allow, so its bundled lookups stay denied.
+func TestMetalCompilerServiceOrder(t *testing.T) {
+	const allowRule = "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))\n"
+	if !strings.HasSuffix(metalCompilerServiceAllow, allowRule) {
+		t.Fatalf("metalCompilerServiceAllow does not end with the exact rule %q", allowRule)
+	}
+	t.Run("gpu", func(t *testing.T) {
+		profile := gpuProfile(t)
+		deny := strings.Index(profile, nativepolicy.DenyBundledServices)
+		allow := strings.Index(profile, allowRule)
+		keystore := strings.LastIndex(profile, keystoreStanzaHead)
+		if deny < 0 || allow < 0 || keystore < 0 {
+			t.Fatalf("GPU profile lacks the deny (%d), the re-allow (%d) or the keystore denies (%d)", deny, allow, keystore)
+		}
+		if !(deny < allow && allow < keystore) {
+			t.Fatalf("GPU profile order is deny@%d allow@%d keystore@%d, want deny < allow < keystore", deny, allow, keystore)
+		}
+		if !strings.Contains(profile, nativepolicy.DenyBundledServices+metalCompilerServiceAllow+keystoreStanzaHead) {
+			t.Fatal("the deny, the re-allow and the keystore head are not adjacent")
+		}
+		if strings.Count(profile, allowRule) != 1 || strings.Count(profile, nativepolicy.DenyBundledServices) != 1 {
+			t.Fatal("GPU profile carries the deny or the re-allow more than once")
+		}
+		// The exec-shim applies it unchanged, so the re-allow survives application.
+		if got, err := nativepolicy.ForApplication(profile); err != nil || got != profile {
+			t.Fatalf("ForApplication changed the GPU profile (err %v)", err)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		sp   *runtimev1.SandboxProfile
+	}{
+		{"plain", &runtimev1.SandboxProfile{DataVolumePath: "/var/lib/k3sm/pods/pod-gpu123/rootfs"}},
+		{"network-egress-xcode", &runtimev1.SandboxProfile{
+			DataVolumePath: "/var/lib/k3sm/pods/pod-gpu123/rootfs", AllowNetwork: true,
+			AllowInternetEgress: true, XcodeToolchainDir: xcodeDevDir}},
+	} {
+		t.Run("no-gpu-"+tc.name, func(t *testing.T) {
+			profile, err := Generate(tc.sp, GenerateOptions{})
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if strings.Contains(profile, "MTLCompilerService") {
+				t.Fatal("a profile without allow_gpu names the Metal compiler service")
+			}
+			if !strings.Contains(profile, nativepolicy.DenyBundledServices+keystoreStanzaHead) {
+				t.Fatal("a profile without allow_gpu lacks the deny right before the keystore denies")
+			}
+		})
+	}
 }
 
 // ruleLines returns profile with its ;;-comment lines removed — the RULE text a

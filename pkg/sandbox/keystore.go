@@ -187,7 +187,10 @@ const keystoreStanzaHead = ";; KEYSTORE: every data-root name beginning " + keys
 // profile, ShimProfile again after the shim grant (keystoreStanzaOf). Seatbelt is
 // last-match-wins, so no allow anywhere in the profile (an extra path, a
 // volume, an exposure, a credential, a view, a host share, a shim grant) can
-// re-open a keystore path, whatever the validators let through.
+// re-open a keystore path, whatever the validators let through. A current
+// profile is applied as rendered, so this stays last; only a profile stored by an
+// older daemon is applied with the bundled-service deny appended after it
+// (nativepolicy.ForApplication), a Mach rule that names no path.
 func keystoreDenyStanza(roots []string) string {
 	var forms []string
 	for _, root := range roots {

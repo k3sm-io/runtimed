@@ -29,6 +29,7 @@ import (
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 
+	"k3sm.io/runtimed/internal/nativepolicy"
 	"k3sm.io/runtimed/pkg/execsession"
 )
 
@@ -191,8 +192,16 @@ func TestShimProfileIsThePodProfilePlusTheGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(pod, nativepolicy.DenyBundledServices+keystoreStanzaHead) {
+		t.Fatal("pod lacks the mandatory service deny before its terminal keystore stanza")
+	}
 	if !strings.HasPrefix(shim, pod) {
 		t.Fatal("the shim profile does not start with the pod profile unchanged")
+	}
+	// The pod profile's deny carries into the shim profile, so the exec-shim applies
+	// the shim profile as rendered and its keystore denies stay last.
+	if got, err := nativepolicy.ForApplication(shim); err != nil || got != shim {
+		t.Fatalf("ForApplication changed the shim profile (err %v)", err)
 	}
 	stanza, _, err := keystoreStanzaOf(pod)
 	if err != nil {

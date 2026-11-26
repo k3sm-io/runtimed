@@ -73,12 +73,23 @@ import "C"
 import (
 	"fmt"
 	"unsafe"
+
+	"k3sm.io/runtimed/internal/nativepolicy"
 )
 
 // confine compiles+applies the SBPL profile to the current process via
 // libsandbox. After it returns nil the process is irreversibly sandboxed.
+//
+// The profile passes through nativepolicy.ForApplication first: a current
+// profile already carries the bundled-service deny (and, for a GPU pod, the one
+// re-allow after it) and is applied unchanged; a profile stored by an older
+// daemon has the deny appended as its final rule.
 func confine(profile string) error {
-	cProfile := C.CString(profile)
+	final, err := nativepolicy.ForApplication(profile)
+	if err != nil {
+		return err
+	}
+	cProfile := C.CString(final)
 	defer C.free(unsafe.Pointer(cProfile))
 
 	var cErr *C.char
