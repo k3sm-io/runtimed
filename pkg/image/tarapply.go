@@ -790,6 +790,19 @@ func (a *LayerApplier) applySymlink(name string, hdr *tar.Header) error {
 	if err := a.replace(name); err != nil {
 		return err
 	}
+	if !a.linux {
+		// The string check above judged the name the archive spelled; the
+		// parent may really sit elsewhere if its path crosses a link.
+		depth, err := a.resolvedDepth(path.Dir(name))
+		if err != nil {
+			return err
+		}
+		if ups := leadingUps(target); ups > depth {
+			return fmt.Errorf("%w: symlink %s targets %s, which climbs %d levels from real depth %d",
+				ErrLayerEscapes, quoteBounded(name, maxLayerEntryNameLen),
+				quoteBounded(target, maxLayerEntryNameLen), ups, depth)
+		}
+	}
 	if err := a.root.Symlink(target, name); err != nil {
 		return fmt.Errorf("symlink %s: %w", quoteBounded(name, maxLayerEntryNameLen), err)
 	}
@@ -992,9 +1005,23 @@ func isLayerRootEntry(name string) bool {
 // applies — and a builder that means "the root" can spell it absolutely, which
 // the Linux dialect now admits.
 //
-// Containment composes: under the native dialect every link in the tree resolves
-// to a path inside the tree, so a chain of links does too, and no chain can
-// reach outside.
+// Containment does NOT compose on strings alone: the kernel expands a link
+// before it applies the ".." that follows it, so "a/b/l -> ../.." (string ".")
+// followed by "x/e -> ../a/b/l/../.." (string "a") resolves two levels above the
+// tree. Under the NATIVE dialect this check therefore enforces the conservative
+// form, which makes a chain safe by induction:
+//
+//   - a target is a run of leading ".." components followed by components that
+//     are not "..". A ".." after a named component is refused, so no link ever
+//     ascends through a component that might be (or later become) a link;
+//   - the leading ".." run is checked against the link's REAL parent depth by
+//     applySymlink (resolvedDepth), which expands the symlinks the parent path
+//     crosses, not against the depth of the name the archive spelled.
+//
+// Given both, a link lands at depth(real parent) - ups >= 0 and only descends
+// from there; any link met while descending was admitted under the same rule, so
+// no chain can reach above the tree. The Linux dialect keeps the lexical check
+// alone (it is out of scope here and chroots the guest).
 func symlinkTargetContained(name, target string, linux bool) error {
 	if target == "" {
 		return fmt.Errorf("%w: symlink %s has an empty target",
@@ -1020,5 +1047,99 @@ func symlinkTargetContained(name, target string, linux bool) error {
 			ErrLayerEscapes, quoteBounded(name, maxLayerEntryNameLen),
 			quoteBounded(target, maxLayerEntryNameLen), quoteBounded(resolved, maxLayerEntryNameLen))
 	}
+	if !linux {
+		named := false
+		for _, c := range strings.Split(target, "/") {
+			switch c {
+			case "", ".":
+			case "..":
+				if named {
+					return fmt.Errorf("%w: symlink %s target %s climbs with \"..\" after a named component",
+						ErrLayerEscapes, quoteBounded(name, maxLayerEntryNameLen),
+						quoteBounded(target, maxLayerEntryNameLen))
+				}
+			default:
+				named = true
+			}
+		}
+	}
 	return nil
+}
+
+// maxSymlinkHops bounds the links resolvedDepth expands for one parent path. A
+// longer chain is refused (fail closed) rather than followed.
+const maxSymlinkHops = 40
+
+// leadingUps counts the leading ".." components of a relative target.
+func leadingUps(target string) int {
+	n := 0
+	for _, c := range strings.Split(target, "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			n++
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+// resolvedDepth returns the depth below the tree root of the directory dir
+// really names, expanding every symlink on the way with Lstat and Readlink
+// through the os.Root, under a hop cap. A ".." that would drop below the root, an
+// absolute link, a failed lookup other than absence, or too many hops all refuse.
+func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
+	var stack []string
+	hops := 0
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		for _, c := range strings.Split(rel, "/") {
+			switch c {
+			case "", ".":
+				continue
+			case "..":
+				if len(stack) == 0 {
+					return fmt.Errorf("%w: path %s climbs above the tree",
+						ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen))
+				}
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			stack = append(stack, c)
+			p := strings.Join(stack, "/")
+			fi, err := a.root.Lstat(p)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				return fmt.Errorf("%w: lstat %s: %v", ErrLayerEscapes, quoteBounded(p, maxLayerEntryNameLen), err)
+			}
+			if fi.Mode()&fs.ModeSymlink == 0 {
+				continue
+			}
+			hops++
+			if hops > maxSymlinkHops {
+				return fmt.Errorf("%w: path %s crosses more than %d symlinks",
+					ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen), maxSymlinkHops)
+			}
+			t, err := a.root.Readlink(p)
+			if err != nil {
+				return fmt.Errorf("%w: readlink %s: %v", ErrLayerEscapes, quoteBounded(p, maxLayerEntryNameLen), err)
+			}
+			if path.IsAbs(t) {
+				return fmt.Errorf("%w: path %s crosses the absolute link %s",
+					ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen), quoteBounded(p, maxLayerEntryNameLen))
+			}
+			stack = stack[:len(stack)-1]
+			if err := walk(t); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(dir); err != nil {
+		return 0, err
+	}
+	return len(stack), nil
 }
