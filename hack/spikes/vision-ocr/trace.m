@@ -2,7 +2,7 @@
 // interposer that logs the sandbox-gated calls a process makes and what each
 // returned, as "TRACE ..." lines on stderr. It forwards every call unchanged.
 //
-// With B1963_FAKE_EXT set, a refused sandbox_extension_issue_file returns a
+// With OCRPROBE_FAKE_EXT set, a refused sandbox_extension_issue_file returns a
 // made-up token instead of NULL. That is the counterfactual "what if the
 // extension had been issued": the token is not valid anywhere, so it only shows
 // what the caller does next.
@@ -84,9 +84,9 @@ static char *trace_issue_file(const char *ext, const char *path, uint32_t flags)
   errno = 0;
   char *r = sandbox_extension_issue_file(ext, path, flags);
   int e = errno;
-  if (!r && getenv("B1963_FAKE_EXT")) {
+  if (!r && getenv("OCRPROBE_FAKE_EXT")) {
     tr("TRACE issue-extension-file path=...%s FAKED token, real errno=%d\n", tail(path), e);
-    return strdup("b1963-fake-token");
+    return strdup("ocrprobe-fake-token");
   }
   tr("TRACE issue-extension-file class=%s path=...%s -> %s errno=%d\n", ext, tail(path), r ? "token" : "NULL", e);
   errno = e;
@@ -95,15 +95,15 @@ static char *trace_issue_file(const char *ext, const char *path, uint32_t flags)
 INTERPOSE(trace_issue_file, sandbox_extension_issue_file)
 
 // NSXPCConnection does not reach the C entry point above on every path.
-@implementation NSXPCConnection (B1963Trace)
-- (instancetype)b1963_initWithMachServiceName:(NSString *)name options:(NSXPCConnectionOptions)options {
+@implementation NSXPCConnection (OCRProbeTrace)
+- (instancetype)ocrprobe_initWithMachServiceName:(NSString *)name options:(NSXPCConnectionOptions)options {
   service("NSXPCConnection", name.UTF8String ?: "(null)");
-  return [self b1963_initWithMachServiceName:name options:options];
+  return [self ocrprobe_initWithMachServiceName:name options:options];
 }
 @end
 
-__attribute__((constructor)) static void b1963_install(void) {
+__attribute__((constructor)) static void ocrprobe_install(void) {
   Method a = class_getInstanceMethod(NSXPCConnection.class, @selector(initWithMachServiceName:options:));
-  Method b = class_getInstanceMethod(NSXPCConnection.class, @selector(b1963_initWithMachServiceName:options:));
+  Method b = class_getInstanceMethod(NSXPCConnection.class, @selector(ocrprobe_initWithMachServiceName:options:));
   if (a && b) method_exchangeImplementations(a, b);
 }

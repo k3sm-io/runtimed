@@ -84,7 +84,7 @@ for c in fast-default fast-cpu accurate-default accurate-cpu; do
 done
 trace "case fast-cpu, plain-memory pixel buffer as input" --only fast-cpu --input pb
 trace "case accurate-cpu, home given as its real path" CFFIXED_USER_HOME="$realhome" --only accurate-cpu
-trace "case accurate-cpu, extension faked as issued" B1963_FAKE_EXT=1 --only accurate-cpu
+trace "case accurate-cpu, extension faked as issued" OCRPROBE_FAKE_EXT=1 --only accurate-cpu
 
 if [ "$ok_any" = 1 ]; then
 	say "SUMMARY vision-ocr=available (at least one case read the string back)"
