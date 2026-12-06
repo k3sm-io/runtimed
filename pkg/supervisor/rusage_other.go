@@ -32,3 +32,11 @@ func (PhysFootprinter) Footprint(int) (uint64, error) { return 0, errUnsupported
 
 // RUsage is unsupported off darwin/cgo.
 func (PhysFootprinter) RUsage(int) (RUsage, error) { return RUsage{}, errUnsupported }
+
+// ProcStartAbstime is unavailable off darwin/cgo: ok is always false, so a
+// caller falls back to the wall-clock start time.
+func ProcStartAbstime(int) (start uint64, ok bool) { return 0, false }
+
+// AbstimeNow is unavailable off darwin/cgo and reports zero, which callers
+// read as "no monotonic cutoff".
+func AbstimeNow() uint64 { return 0 }
