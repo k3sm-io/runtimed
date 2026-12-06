@@ -481,12 +481,14 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 	// is how this sweep finds it (poddescendants.go). It gets whatever remains
 	// of the pod's grace between SIGTERM and SIGKILL. It runs before the reap
 	// records are retired and before DeletePod removes the pod dir, which the
-	// identity probe names.
+	// identity probe names. What it leaves alive is recorded by exact instance
+	// for the next startup reap, because nothing can identify it by policy
+	// once the pod dir is gone.
 	remaining := time.Until(deadline)
 	if remaining < 0 {
 		remaining = 0
 	}
-	r.sweepPodDescendants(ctx, podID, podSweep{
+	swept := r.sweepPodDescendants(ctx, podID, podSweep{
 		grace: remaining,
 		mayProceed: func() bool {
 			r.mu.Lock()
@@ -501,6 +503,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 			return (!live || q == p) && r.creating[podID] <= own
 		},
 	})
+	survivors = r.keepDescendantSurvivors(podID, p, survivors, swept.survivors)
 
 	if s.swept != nil {
 		s.swept()

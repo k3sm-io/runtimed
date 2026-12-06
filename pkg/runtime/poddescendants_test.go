@@ -18,9 +18,11 @@ package runtime
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -185,7 +187,9 @@ type fakeHost struct {
 	mu      sync.Mutex
 	procs   map[int]int64 // pid -> start time
 	ignores map[int]bool  // ignores SIGTERM
-	sent    []pidSignal
+	// immortal survives SIGKILL too (a process stuck in the kernel).
+	immortal map[int]bool
+	sent     []pidSignal
 }
 
 type pidSignal struct {
@@ -214,10 +218,19 @@ func (h *fakeHost) kill(pid int, sig syscall.Signal) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.sent = append(h.sent, pidSignal{pid, sig})
-	if sig == syscall.SIGKILL || !h.ignores[pid] {
+	if !h.immortal[pid] && (sig == syscall.SIGKILL || !h.ignores[pid]) {
 		delete(h.procs, pid)
 	}
 	return nil
+}
+
+// session gives every fake process a session of its own, as a setsid
+// descendant has, and the test process (the daemon) its own too.
+func (h *fakeHost) session(pid int) (int, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.procs[pid]
+	return pid, ok || pid == os.Getpid()
 }
 
 func (h *fakeHost) signals() []pidSignal {
@@ -230,11 +243,21 @@ func (h *fakeHost) signals() []pidSignal {
 // on disk so its identity can be derived.
 func sweepRig(t *testing.T, podID string, h *fakeHost, answers func(podIdentity) map[int]policyAnswer) (*Runtime, podIdentity) {
 	t.Helper()
-	rt := newTestRuntime(t, Deps{
+	rt, id, _ := sweepRigLogged(t, podID, h, answers)
+	return rt, id
+}
+
+// sweepRigLogged is sweepRig plus everything the runtime logged, Debug included.
+func sweepRigLogged(t *testing.T, podID string, h *fakeHost, answers func(podIdentity) map[int]policyAnswer) (*Runtime, podIdentity, *lockedBuffer) {
+	t.Helper()
+	logs := &lockedBuffer{}
+	cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}
+	rt := newTestRuntimeCfg(t, cfg, Deps{
 		Spawner:       &mcProbeSpawner{},
 		Waiter:        newBlockingWaiter(),
 		ProcTable:     h.table,
 		ProcStartTime: h.start,
+		ProcSession:   h.session,
 		KillProcess:   h.kill,
 	})
 	for _, dir := range []string{derivedRootfs(t, rt, podID), rt.podReapRoot()} {
@@ -247,7 +270,7 @@ func sweepRig(t *testing.T, podID string, h *fakeHost, answers func(podIdentity)
 		t.Fatal("podIdentityFor: no identity for a pod whose dir exists")
 	}
 	rt.policyProbe = fakeProbe(id, answers(id))
-	return rt, id
+	return rt, id, logs
 }
 
 // podMix: 100 and 101 are the pod's (101 ignores SIGTERM), 200 is another
@@ -286,8 +309,8 @@ func TestSweepPodDescendantsKillsOnlyThePods(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newMixHost()
 			rt, _ := sweepRig(t, "pod-sw", h, podMix)
-			if n := rt.sweepPodDescendants(context.Background(), "pod-sw", podSweep{grace: time.Second}); n != 2 {
-				t.Errorf("signalled %d processes, want 2", n)
+			if res := rt.sweepPodDescendants(context.Background(), "pod-sw", podSweep{grace: time.Second}); res.signalled != 2 || len(res.survivors) != 0 {
+				t.Errorf("signalled %d processes with survivors %v, want 2 and none", res.signalled, res.survivors)
 			}
 			if got := alive(h, 100, 101); len(got) != 0 {
 				t.Errorf("pod processes %v survived", got)
@@ -332,9 +355,13 @@ func TestSweepPodDescendantsKillsOnlyThePods(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newMixHost()
 			rt, _ := sweepRig(t, "pod-swr", h, podMix)
-			rt.sweepPodDescendants(context.Background(), "pod-swr", podSweep{mayProceed: func() bool { return false }})
+			res := rt.sweepPodDescendants(context.Background(), "pod-swr", podSweep{mayProceed: func() bool { return false }})
 			if s := h.signals(); len(s) != 0 {
 				t.Errorf("signals %v sent although the sweep may not proceed", s)
+			}
+			// The processes left are the new instance's: never recorded as survivors.
+			if len(res.survivors) != 0 {
+				t.Errorf("an aborted sweep reported survivors %v", res.survivors)
 			}
 		})
 	})
@@ -355,16 +382,368 @@ func TestSweepPodDescendantsKillsOnlyThePods(t *testing.T) {
 	t.Run("a pod without a dir is not swept", func(t *testing.T) {
 		h := newMixHost()
 		rt, _ := sweepRig(t, "pod-swn", h, podMix)
-		if n := rt.sweepPodDescendants(context.Background(), "pod-gone", podSweep{}); n != 0 || len(h.signals()) != 0 {
-			t.Errorf("swept %d processes of a pod with no dir (signals %v)", n, h.signals())
+		if res := rt.sweepPodDescendants(context.Background(), "pod-gone", podSweep{}); res.signalled != 0 || len(h.signals()) != 0 {
+			t.Errorf("swept %d processes of a pod with no dir (signals %v)", res.signalled, h.signals())
 		}
 	})
 	t.Run("an unwired probe turns the sweep off", func(t *testing.T) {
 		h := newMixHost()
 		rt, _ := sweepRig(t, "pod-swo", h, podMix)
 		rt.policyProbe = nil
-		if n := rt.sweepPodDescendants(context.Background(), "pod-swo", podSweep{}); n != 0 || len(h.signals()) != 0 {
-			t.Errorf("an unwired sweep signalled %d processes", n)
+		if res := rt.sweepPodDescendants(context.Background(), "pod-swo", podSweep{}); res.signalled != 0 || len(h.signals()) != 0 {
+			t.Errorf("an unwired sweep signalled %d processes", res.signalled)
+		}
+	})
+}
+
+// TestPodIdentityClassify pins what the sweep counts: each verdict is told from
+// the others, so "nothing found" can be told from "the probe saw nothing".
+func TestPodIdentityClassify(t *testing.T) {
+	id := podIdentity{anchor: "/r/pods/a", statCanary: "/r/podreap", writeCanary: "/r/pods"}
+	withFail := func(a policyAnswer, on string) policyAnswer { a.failOn = on; return a }
+	for _, tc := range []struct {
+		name string
+		a    policyAnswer
+		want podProbeVerdict
+	}{
+		{"the pod's process", podPolicy, probeMember},
+		{"unsandboxed", unsandboxed, probeNotSandboxed},
+		{"another pod", otherPodPolicy, probeOtherPolicy},
+		{"permissive sandbox", permissivePolicy, probeOtherPolicy},
+		{"app sandbox", appSandboxPolicy, probeOtherPolicy},
+		{"anchor query failed", withFail(podPolicy, "anchor"), probeFailed},
+		{"stat canary query failed", withFail(podPolicy, "statCanary"), probeFailed},
+		{"write canary query failed", withFail(podPolicy, "writeCanary"), probeFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := id.classify(fakeProbe(id, map[int]policyAnswer{10: tc.a}), 10); got != tc.want {
+				t.Errorf("classify = %d, want %d", got, tc.want)
+			}
+		})
+	}
+	if got := id.classify(fakeProbe(id, nil), 10); got != probeFailed {
+		t.Errorf("classify of an unknown pid = %d, want probeFailed", got)
+	}
+}
+
+// missingPathProbe answers as libsandbox does (measured): a path that does not
+// exist is "denied" whatever the policy says.
+func missingPathProbe(inner podPolicyProbe, before func()) podPolicyProbe {
+	return func(pid int, op sandbox.PolicyOp, path string) (bool, bool, bool) {
+		if before != nil {
+			before()
+		}
+		sb, allowed, ok := inner(pid, op, path)
+		if _, err := os.Lstat(path); err != nil {
+			allowed = false
+		}
+		return sb, allowed, ok
+	}
+}
+
+// TestSweepRechecksTheNodesWhereTheyAreProbed: the probe reads a missing path
+// as denied, so a canary that disappears DURING a sweep would make a process
+// whose policy stats the whole filesystem (an app sandbox) read as the pod's.
+// The nodes are re-checked after every matching answer, and the sweep stops
+// without a signal.
+func TestSweepRechecksTheNodesWhereTheyAreProbed(t *testing.T) {
+	t.Run("a vanished canary alone would pass an app-sandboxed process for the pod's", func(t *testing.T) {
+		h := newMixHost()
+		rt, id := sweepRig(t, "pod-can", h, podMix)
+		rt.policyProbe = missingPathProbe(fakeProbe(id, podMix(id)), nil)
+		if got := rt.memberVerdict(id, 500); got != probeOtherPolicy {
+			t.Fatalf("app-sandboxed process with every node present = %d, want probeOtherPolicy", got)
+		}
+		if err := os.RemoveAll(id.statCanary); err != nil {
+			t.Fatal(err)
+		}
+		// The hazard is real: the answers alone now match the pod's.
+		if got := id.classify(rt.policyProbe, 500); got != probeMember {
+			t.Fatalf("classify with the stat canary gone = %d, want probeMember (the hazard this test is about)", got)
+		}
+		if got := rt.memberVerdict(id, 500); got != probeNodesGone {
+			t.Errorf("memberVerdict with the stat canary gone = %d, want probeNodesGone", got)
+		}
+		if rt.signalMember(id, podMember{pid: 500, start: 50}, syscall.SIGKILL) || len(h.signals()) != 0 {
+			t.Errorf("a process was signalled on answers a missing canary gave (signals %v)", h.signals())
+		}
+	})
+	t.Run("a canary removed mid-sweep stops the sweep", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newMixHost()
+			rt, id, logs := sweepRigLogged(t, "pod-mid", h, podMix)
+			// The store goes away at the first policy query of the sweep, after
+			// the sweep derived the identity with every node present.
+			var once sync.Once
+			rt.policyProbe = missingPathProbe(fakeProbe(id, podMix(id)), func() {
+				once.Do(func() {
+					if err := os.RemoveAll(id.statCanary); err != nil {
+						t.Error(err)
+					}
+				})
+			})
+			res := rt.sweepPodDescendants(context.Background(), "pod-mid", podSweep{grace: time.Second})
+			if res.signalled != 0 || len(res.survivors) != 0 || len(h.signals()) != 0 {
+				t.Errorf("sweep with a vanished canary: signalled %d, survivors %v, signals %v; want nothing",
+					res.signalled, res.survivors, h.signals())
+			}
+			if got := alive(h, 100, 101, 200, 300, 400, 500); len(got) != 6 {
+				t.Errorf("only %v survived a sweep that could no longer identify anything", got)
+			}
+			if !strings.Contains(logs.String(), "went away while its processes were being identified") {
+				t.Errorf("the stopped sweep left no warning:\n%s", logs.String())
+			}
+		})
+	})
+}
+
+// TestPodProbeStatsBlind: a sweep that finds nothing must say so when the probe
+// could not have found anything (a libsandbox change after a macOS update).
+func TestPodProbeStatsBlind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		st   podProbeStats
+		want string
+	}{
+		{"an empty table says nothing", podProbeStats{}, ""},
+		{"a healthy host", podProbeStats{examined: 400, sandboxed: 120, failed: 3}, ""},
+		{"every query failed", podProbeStats{examined: 400, failed: 400}, "every policy query failed"},
+		{"one process, its query failed", podProbeStats{examined: 1, failed: 1}, "every policy query failed"},
+		{"nothing answers as sandboxed", podProbeStats{examined: 400, failed: 10}, "no process on the host answers as sandboxed"},
+		{"too few processes to judge", podProbeStats{examined: podProbeBlindFloor - 1}, ""},
+		{"exactly the floor", podProbeStats{examined: podProbeBlindFloor}, "no process on the host answers as sandboxed"},
+		{"one sandboxed process is enough", podProbeStats{examined: 400, sandboxed: 1}, ""},
+		{"everything answers as sandboxed", podProbeStats{examined: 400, sandboxed: 400}, "every process on the host answers as sandboxed"},
+		{"all but one sandboxed", podProbeStats{examined: 400, sandboxed: 399}, ""},
+		{"a few processes, all sandboxed", podProbeStats{examined: 6, sandboxed: 6, members: 2}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.st.blind(); got != tc.want {
+				t.Errorf("blind() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSweepReportsABlindProbe: the sweep itself warns when the probe went
+// dark, and stays quiet (one Debug line with the counts) when it did not.
+func TestSweepReportsABlindProbe(t *testing.T) {
+	const blindWarning = "pod descendant sweep is blind"
+	manyProcs := func() *fakeHost {
+		h := &fakeHost{procs: map[int]int64{}}
+		for pid := 1000; pid < 1000+2*podProbeBlindFloor; pid++ {
+			h.procs[pid] = int64(pid)
+		}
+		return h
+	}
+	t.Run("every query fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := manyProcs()
+			rt, _, logs := sweepRigLogged(t, "pod-dark", h, func(podIdentity) map[int]policyAnswer { return nil })
+			if res := rt.sweepPodDescendants(context.Background(), "pod-dark", podSweep{}); res.signalled != 0 {
+				t.Errorf("a blind sweep signalled %d processes", res.signalled)
+			}
+			out := logs.String()
+			if !strings.Contains(out, blindWarning) || !strings.Contains(out, "every policy query failed") || !strings.Contains(out, "level=WARN") {
+				t.Errorf("a sweep whose every query failed did not warn:\n%s", out)
+			}
+		})
+	})
+	t.Run("nothing answers as sandboxed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := manyProcs()
+			rt, _, logs := sweepRigLogged(t, "pod-none", h, func(podIdentity) map[int]policyAnswer {
+				m := map[int]policyAnswer{}
+				for pid := range h.procs {
+					m[pid] = unsandboxed
+				}
+				return m
+			})
+			rt.sweepPodDescendants(context.Background(), "pod-none", podSweep{})
+			if out := logs.String(); !strings.Contains(out, blindWarning) || !strings.Contains(out, "no process on the host answers as sandboxed") {
+				t.Errorf("a sweep on a host where nothing reads as sandboxed did not warn:\n%s", out)
+			}
+		})
+	})
+	t.Run("a working probe is reported at Debug, once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newMixHost()
+			rt, _, logs := sweepRigLogged(t, "pod-ok", h, podMix)
+			rt.sweepPodDescendants(context.Background(), "pod-ok", podSweep{grace: time.Second})
+			out := logs.String()
+			if strings.Contains(out, blindWarning) {
+				t.Errorf("a working probe was reported blind:\n%s", out)
+			}
+			const line = "pod descendant sweep probed the process table"
+			if n := strings.Count(out, line); n != 1 {
+				t.Errorf("%d %q lines, want exactly 1:\n%s", n, line, out)
+			}
+			if !strings.Contains(out, "examined=6") || !strings.Contains(out, "sandboxed=5") || !strings.Contains(out, "members=2") {
+				t.Errorf("the probe report does not carry the counts examined=6 sandboxed=5 members=2:\n%s", out)
+			}
+		})
+	})
+}
+
+// TestSweepCutoffPrefersTheMonotonicStart: the startup sweep spares what this
+// run started. The kernel's wall-clock start time against a wall-clock reading
+// taken in the daemon is wrong after a clock step, so the monotonic start
+// decides whenever it can be read, in both directions.
+func TestSweepCutoffPrefersTheMonotonicStart(t *testing.T) {
+	const wallCutoff, monoCutoff = 1000, 5000
+	// Wall-clock starts: 100 looks older than the cutoff, 101 looks newer.
+	host := func() *fakeHost { return &fakeHost{procs: map[int]int64{100: 900, 101: 1100}} }
+	members := func(podIdentity) map[int]policyAnswer { return map[int]policyAnswer{100: podPolicy, 101: podPolicy} }
+	for _, tc := range []struct {
+		name      string
+		mono      map[int]uint64 // unreadable when absent
+		sweep     podSweep
+		wantAlive []int
+	}{
+		{"no cutoff sweeps both", nil, podSweep{}, nil},
+		{"wall clock alone", nil, podSweep{bornBefore: wallCutoff}, []int{101}},
+		{"monotonic start unreadable: the wall clock decides", map[int]uint64{}, podSweep{bornBefore: wallCutoff, bornBeforeMono: monoCutoff}, []int{101}},
+		{
+			"clock stepped back after the daemon started: a new process looks old, and is spared",
+			map[int]uint64{100: 6000, 101: 6001},
+			podSweep{bornBefore: wallCutoff, bornBeforeMono: monoCutoff}, []int{100, 101},
+		},
+		{
+			"clock stepped back before the daemon started: an old process looks new, and is swept",
+			map[int]uint64{100: 4000, 101: 4001},
+			podSweep{bornBefore: wallCutoff, bornBeforeMono: monoCutoff}, nil,
+		},
+		{
+			"started exactly at the cutoff is spared",
+			map[int]uint64{100: monoCutoff, 101: monoCutoff - 1},
+			podSweep{bornBefore: wallCutoff, bornBeforeMono: monoCutoff}, []int{100},
+		},
+		{
+			"no monotonic cutoff: the monotonic starts are not consulted",
+			map[int]uint64{100: 6000, 101: 4000},
+			podSweep{bornBefore: wallCutoff}, []int{101},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := host()
+				rt, _ := sweepRig(t, "pod-cut", h, members)
+				if tc.mono != nil {
+					rt.procStartMono = func(pid int) (uint64, bool) {
+						st, ok := tc.mono[pid]
+						return st, ok
+					}
+				}
+				rt.sweepPodDescendants(context.Background(), "pod-cut", tc.sweep)
+				if got := alive(h, 100, 101); !slices.Equal(got, tc.wantAlive) {
+					t.Errorf("alive after the sweep = %v, want %v", got, tc.wantAlive)
+				}
+			})
+		})
+	}
+}
+
+// TestSweepSurvivorsAreRecordedForTheNextStart: DeletePod removes the pod dir,
+// and with it the only way to identify a pod's process by policy. A process
+// the sweep could not kill is therefore recorded by exact instance, and the
+// next startup reap kills it from the record.
+func TestSweepSurvivorsAreRecordedForTheNextStart(t *testing.T) {
+	const podID = "pod-surv"
+	// 101 holds the pod's policy and survives SIGKILL; 100 dies.
+	newHost := func() *fakeHost {
+		h := newMixHost()
+		h.immortal = map[int]bool{101: true}
+		return h
+	}
+	want := []ReapSurvivor{{Pid: 101, StartUnixNano: 11, Sid: 101}}
+	recorded := func(t *testing.T, rt *Runtime) []podProcRecord {
+		t.Helper()
+		records, _, err := rt.listPodProcRecords()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return records
+	}
+
+	t.Run("the sweep reports who is left", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHost()
+			rt, _ := sweepRig(t, podID, h, podMix)
+			res := rt.sweepPodDescendants(context.Background(), podID, podSweep{})
+			if !slices.Equal(res.survivors, []podMember{{pid: 101, start: 11}}) {
+				t.Errorf("survivors = %v, want pid 101 started at 11", res.survivors)
+			}
+		})
+	})
+	t.Run("DeletePod's teardown keeps a record naming them", func(t *testing.T) {
+		h := newHost()
+		rt, _ := sweepRig(t, podID, h, podMix)
+		left := []podMember{{pid: 101, start: 11}}
+		// No container, no kept record: filed under the survivor's own pid.
+		keep := rt.keepDescendantSurvivors(podID, &pod{}, nil, left)
+		if k, ok := keep[101]; !ok || len(keep) != 1 || !slices.Equal(k.survivors, want) {
+			t.Fatalf("keep = %+v, want one entry under 101 naming %+v", keep, want)
+		}
+		// A record the tree sweep already keeps takes them too, once.
+		tree := ReapSurvivor{Pid: 77, StartUnixNano: 7, Sid: 4242}
+		keep = rt.keepDescendantSurvivors(podID, &pod{}, map[int]keptSurvivors{4242: {container: "main", survivors: []ReapSurvivor{tree}}}, left)
+		keep = rt.keepDescendantSurvivors(podID, &pod{}, keep, left)
+		if k := keep[4242]; len(keep) != 1 || k.container != "main" || !slices.Equal(k.survivors, []ReapSurvivor{tree, want[0]}) {
+			t.Fatalf("keep = %+v, want the tree survivor and pid 101 once under 4242", keep)
+		}
+		// Nothing left, nothing kept.
+		if got := rt.keepDescendantSurvivors(podID, &pod{}, nil, nil); len(got) != 0 {
+			t.Errorf("keep with no survivors = %+v", got)
+		}
+		rt.retirePodReapRecords(podID, keep)
+		recs := recorded(t, rt)
+		if len(recs) != 1 || recs[0].PodID != podID || recs[0].Pgid != 4242 || !slices.Equal(recs[0].Survivors, []ReapSurvivor{tree, want[0]}) {
+			t.Fatalf("records after the teardown = %+v, want one under 4242 naming both survivors", recs)
+		}
+	})
+	t.Run("the startup sweep keeps a record, and the next start kills from it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHost()
+			rt, _ := sweepRig(t, podID, h, podMix)
+			rec := podProcRecord{PodID: podID, Container: "main", Pgid: 4242}
+			res := rt.sweepPodDescendants(context.Background(), podID, podSweep{})
+			rt.recordStartupSurvivors(rec, res.survivors)
+			recs := recorded(t, rt)
+			if len(recs) != 1 || recs[0].Pgid != 4242 || !slices.Equal(recs[0].Survivors, want) {
+				t.Fatalf("records after the startup sweep = %+v, want one naming %+v", recs, want)
+			}
+			// The next start: the pod dir is gone, so the policy cannot name
+			// the process any more, and it is no longer unkillable.
+			if err := os.RemoveAll(filepath.Dir(derivedRootfs(t, rt, podID))); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := rt.podIdentityFor(podID); ok {
+				t.Fatal("the pod still has an identity without its dir")
+			}
+			h.mu.Lock()
+			h.immortal = nil
+			h.mu.Unlock()
+			left, pinned := rt.reapRecordedSurvivors(recs)
+			if got := alive(h, 101); len(got) != 0 {
+				t.Errorf("the recorded survivor %v outlived the next startup reap", got)
+			}
+			if len(pinned) != 0 || len(left) != 1 || len(left[0].Survivors) != 0 {
+				t.Errorf("after the reap: records %+v pinned %v, want the record with no survivors and nothing pinned", left, pinned)
+			}
+			// Nothing but the recorded instance was signalled by the reap.
+			for _, s := range h.signals() {
+				if s.pid != 100 && s.pid != 101 {
+					t.Errorf("unexpected signal %v", s)
+				}
+			}
+		})
+	})
+	t.Run("a survivor whose session cannot be read is not recorded", func(t *testing.T) {
+		h := newHost()
+		rt, _ := sweepRig(t, podID, h, podMix)
+		rt.procSession = func(int) (int, bool) { return 0, false }
+		if got := rt.keepDescendantSurvivors(podID, &pod{}, nil, []podMember{{pid: 101, start: 11}}); len(got) != 0 {
+			t.Errorf("keep = %+v, want nothing: the startup reap could never match it", got)
 		}
 	})
 }
