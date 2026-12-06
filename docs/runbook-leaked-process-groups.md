@@ -171,6 +171,41 @@ keep-and-warn, and needs no manual help.
   exact-identity check to make this case auto-resolve reopens the wrong-target
   kill this design exists to prevent.
 
+## A different warning: the pod descendant sweep
+
+A pod process that called `setsid` and lost its parent is in no recorded
+group, so nothing above applies to it. The daemon finds such a process by the
+Seatbelt policy it inherited from its pod (`pkg/runtime/poddescendants.go`) and
+stops it on pod delete and at daemon start. That sweep has three warnings of
+its own.
+
+- **`pod descendant sweep is blind`**: the policy probe (`sandbox_check`) gave
+  no usable answer over the whole process table. The `why` field says which:
+  every query failed, no process reads as sandboxed, or every process does. A
+  healthy Mac always has both kinds, so this means the probe changed, most
+  likely after a macOS update. Until it is fixed, a `setsid` descendant of a
+  deleted pod is not found. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
+  on that macOS version: those tests compare the probe with what the kernel
+  enforces and say which assumption broke.
+- **`processes that still hold a deleted pod's Seatbelt policy are recorded
+  for the next startup reap`**: the sweep sent `SIGKILL` and a process was
+  still there. Its pid, start time and session are now in the pod's reap
+  record (`survivors`), and the next daemon start kills exactly that instance
+  if it is still alive. Nothing to do unless it comes back on every start;
+  then find the pid in `<root>/podreap/<podID>/*.json` and look at why it
+  cannot die (`ps -o pid,stat,command -p <pid>`).
+- **`pod descendant sweep stopped: the pod dir or a reap store went away`**:
+  a directory the probe names was removed while the sweep ran. The sweep
+  stops at once, because the probe reads a missing path as "denied" and could
+  then take another process for the pod's. Nothing was signalled after that
+  point. If the pod's processes are still running, the next daemon start
+  finds them only when the pod dir still exists.
+
+One case needs no handling. A process inside a pod cannot put a second
+sandbox on itself to hide from the probe: macOS refuses it (`sandbox_apply:
+Operation not permitted`, measured on macOS 27.2.1). A tool that wraps its
+commands in `sandbox-exec` does not run them inside a pod at all.
+
 ## Beyond this runbook
 
 Automatically reclaiming a genuinely leaked group on daemon restart —
