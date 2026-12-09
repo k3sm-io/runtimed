@@ -43,9 +43,14 @@ mkdir -p "$OUT_DIR"
 # A multi-arch compile makes the clang driver leave one empty "<source>-<hex>"
 # directory per -arch in TMPDIR, so clang gets a scratch TMPDIR of its own that
 # the EXIT trap removes.
+#
+# Pin minimum macOS to 26.0 so building on a macOS 27+ host never stamps minos
+# 27.0 into any slice (asserted by pkg/runtime TestPathShimMinOS).
+MIN_MACOS="${K3SM_MACOSX_DEPLOYMENT_TARGET:-26.0}"
 CLANG_TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$CLANG_TMPDIR"' EXIT
-TMPDIR="$CLANG_TMPDIR" clang \
+TMPDIR="$CLANG_TMPDIR" MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS" clang \
+  -mmacosx-version-min="$MIN_MACOS" \
   -arch arm64 \
   -arch arm64e \
   -arch x86_64 \

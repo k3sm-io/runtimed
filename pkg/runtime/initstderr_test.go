@@ -28,6 +28,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/sys/unix"
+
 	"k3sm.io/runtimed/pkg/crilog"
 	"k3sm.io/runtimed/pkg/supervisor"
 
@@ -35,11 +37,18 @@ import (
 )
 
 // stderrInitSpawner writes payload to the FIRST spawn's stderr (the init
-// container) and nothing to any later one.
+// container) asynchronously once supervisor.Process.Start starts its pipe
+// pump goroutines (so payloads larger than XNU's pipe buffer never deadlock
+// inside Spawn), and nothing to any later one.
 type stderrInitSpawner struct {
 	mu      sync.Mutex
 	next    int
 	payload string
+	wrote   chan struct{}
+}
+
+func newStderrInitSpawner(payload string) *stderrInitSpawner {
+	return &stderrInitSpawner{payload: payload, wrote: make(chan struct{})}
 }
 
 func (s *stderrInitSpawner) Spawn(_ context.Context, spec supervisor.SpawnSpec) (int, error) {
@@ -50,19 +59,34 @@ func (s *stderrInitSpawner) Spawn(_ context.Context, spec supervisor.SpawnSpec) 
 	defer s.mu.Unlock()
 	s.next++
 	if s.next == 1 {
-		if err := writeRawToStreamDup(spec.StderrFD, s.payload); err != nil {
+		if spec.StderrFD == 0 {
+			close(s.wrote)
+			return 4000 + s.next, nil
+		}
+		d, err := unix.Dup(int(spec.StderrFD))
+		if err != nil {
 			return 0, err
 		}
+		w := os.NewFile(uintptr(d), "stderr-dup")
+		payload := s.payload
+		wrote := s.wrote
+		go func() {
+			defer close(wrote)
+			_, _ = w.WriteString(payload)
+			_ = w.Close()
+		}()
 	}
 	return 4000 + s.next, nil
 }
 
-// firstExitsWaiter reports code at once for the first pid it is asked about
-// (the init container) and blocks every later one until its context ends.
+// firstExitsWaiter reports code for the first pid it is asked about (the init
+// container, once wrote closes if set) and blocks every later one until its
+// context ends.
 type firstExitsWaiter struct {
 	mu    sync.Mutex
 	first int
 	code  int
+	wrote <-chan struct{}
 }
 
 func (w *firstExitsWaiter) WaitExit(ctx context.Context, pid int) (int, int, error) {
@@ -73,6 +97,13 @@ func (w *firstExitsWaiter) WaitExit(ctx context.Context, pid int) (int, int, err
 	isFirst := w.first == pid
 	w.mu.Unlock()
 	if isFirst {
+		if w.wrote != nil {
+			select {
+			case <-w.wrote:
+			case <-ctx.Done():
+				return 0, 0, ctx.Err()
+			}
+		}
 		return w.code, 0, nil
 	}
 	<-ctx.Done()
@@ -128,9 +159,10 @@ func TestFailedInitStderrSurvivesRejectedCreate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := &lockedBuffer{}
 			cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+			sp := newStderrInitSpawner(tc.payload)
 			rt := newTestRuntimeCfg(t, cfg, Deps{
-				Spawner: &stderrInitSpawner{payload: tc.payload},
-				Waiter:  &firstExitsWaiter{code: tc.code},
+				Spawner: sp,
+				Waiter:  &firstExitsWaiter{code: tc.code, wrote: sp.wrote},
 			})
 			box := hostBinBox(rt, "pod-init-stderr")
 			box.InitContainers = []*runtimev1.Container{{Name: "install-tools", Image: "/bin/true"}}
@@ -166,9 +198,10 @@ func TestFailedInitStderrSurvivesRejectedCreate(t *testing.T) {
 	t.Run("a clean init adds no tail", func(t *testing.T) {
 		logs := &lockedBuffer{}
 		cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+		sp := newStderrInitSpawner(line + "\n")
 		rt := newTestRuntimeCfg(t, cfg, Deps{
-			Spawner: &stderrInitSpawner{payload: line + "\n"},
-			Waiter:  &firstExitsWaiter{code: 0},
+			Spawner: sp,
+			Waiter:  &firstExitsWaiter{code: 0, wrote: sp.wrote},
 		})
 		box := hostBinBox(rt, "pod-init-clean")
 		box.InitContainers = []*runtimev1.Container{{Name: "install-tools", Image: "/bin/true"}}
