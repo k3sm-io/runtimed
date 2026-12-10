@@ -60,7 +60,7 @@ func markedSleeper(t *testing.T) (stub func(ctx context.Context) *exec.Cmd, mark
 	t.Helper()
 	marker = filepath.Join(t.TempDir(), "started")
 	return func(ctx context.Context) *exec.Cmd {
-		return exec.CommandContext(ctx, "/bin/sh", "-c", `printf started > "$1"; exec /bin/sleep 30`, "sh", marker)
+		return exec.CommandContext(ctx, "/bin/sh", "-c", `printf started > "$1"; exec /bin/sleep "$2"`, "sh", marker, testStubSleep)
 	}, marker
 }
 

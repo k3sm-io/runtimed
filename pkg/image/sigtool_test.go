@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
@@ -34,11 +36,21 @@ import (
 // other deadline in each case is set to testLongTimeout, so a call bounded by the
 // wrong one runs past the elapsed bound and fails. slack is how far past the
 // deadline a call may return and still count as bounded.
+//
+// These tests run real processes, so their bounds are wall-clock and kept
+// generous: slack is far above any plausible scheduling delay on a loaded host
+// under -race, and still well under testLongTimeout and the stub tools' own
+// sleeps (testStubSleep), so a call bounded by the wrong deadline, or not
+// bounded at all, still fails.
 const (
 	testToolTimeout = 200 * time.Millisecond
 	testSignTimeout = 400 * time.Millisecond
-	testLongTimeout = 10 * time.Second
-	slack           = 3 * time.Second
+	testLongTimeout = 30 * time.Second
+	slack           = 10 * time.Second
+	// testStubSleep is how long a hung stub tool sleeps: past every deadline
+	// above, so a stub that is not killed is never mistaken for one that
+	// answered.
+	testStubSleep = "60"
 )
 
 // toolStub replaces the command seam for one test. Every invocation is recorded
@@ -47,6 +59,7 @@ const (
 type toolStub struct {
 	mu    sync.Mutex
 	calls []string
+	cmds  []*exec.Cmd
 }
 
 func (s *toolStub) names() []string {
@@ -57,34 +70,56 @@ func (s *toolStub) names() []string {
 
 // stubTools points commandContext at stub and shortens the check deadline to
 // testToolTimeout (the sign deadline is testLongTimeout), restoring all of it
-// when the test ends.
+// when the test ends. When the test ends it also reaps every stub command that
+// was started and never waited for: runTool always waits, so this only matters
+// when a test fails part-way, and then it keeps a stub from outliving the
+// test.
 func stubTools(t *testing.T, stub func(ctx context.Context) *exec.Cmd) *toolStub {
 	t.Helper()
 	rec := &toolStub{}
 	oldCmd, oldCheck, oldSign, oldWait := commandContext, checkTimeout, signTimeout, toolWaitDelay
 	commandContext = func(ctx context.Context, name string, _ ...string) *exec.Cmd {
+		cmd := stub(ctx)
 		rec.mu.Lock()
 		rec.calls = append(rec.calls, name)
+		rec.cmds = append(rec.cmds, cmd)
 		rec.mu.Unlock()
-		return stub(ctx)
+		return cmd
 	}
 	checkTimeout, signTimeout, toolWaitDelay = testToolTimeout, testLongTimeout, 200*time.Millisecond
 	t.Cleanup(func() {
 		commandContext, checkTimeout, signTimeout, toolWaitDelay = oldCmd, oldCheck, oldSign, oldWait
+		rec.reap()
 	})
 	return rec
 }
 
+// reap kills and waits for each recorded command that started and was not
+// waited for. An unwaited process is unreaped, so its pid, and the group it
+// leads, cannot have been reused.
+func (s *toolStub) reap() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cmd := range s.cmds {
+		if cmd.Process == nil || cmd.ProcessState != nil {
+			continue
+		}
+		_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL) // best effort: the group may be gone
+		_ = cmd.Process.Kill()                        // best effort: it may not lead a group
+		_ = cmd.Wait()                                // reaps; its error is not the test's
+	}
+}
+
 // sleeper is a stub tool that never answers within the test deadline.
 func sleeper(ctx context.Context) *exec.Cmd {
-	return exec.CommandContext(ctx, "/bin/sleep", "30")
+	return exec.CommandContext(ctx, "/bin/sleep", testStubSleep)
 }
 
 // pipeHolder is a stub whose own child outlives it holding the output pipe: the
 // shell forks sleep (the trailing ":" stops it exec'ing sleep in place), so
 // killing the shell leaves the pipe open and only WaitDelay ends the Wait.
 func pipeHolder(ctx context.Context) *exec.Cmd {
-	return exec.CommandContext(ctx, "/bin/sh", "-c", "/bin/sleep 10; :")
+	return exec.CommandContext(ctx, "/bin/sh", "-c", "/bin/sleep "+testStubSleep+"; :")
 }
 
 // assertTimeout fails unless err is the timeout sentinel and the call returned
@@ -172,7 +207,7 @@ func TestSignatureToolWrapperKillsPipeHolder(t *testing.T) {
 // timeout sentinel, and not as a verdict either.
 func TestSignatureToolParentCancelIsNotTimeout(t *testing.T) {
 	stubTools(t, sleeper)
-	checkTimeout = 10 * time.Second
+	checkTimeout = testLongTimeout
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
 	start := time.Now()
