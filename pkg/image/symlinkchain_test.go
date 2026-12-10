@@ -19,6 +19,7 @@ package image
 
 import (
 	"archive/tar"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -348,6 +349,80 @@ func TestSymlinkHopCapRefusesALongChain(t *testing.T) {
 			t.Fatalf("resolvedDepth(l0) = %d, %v; want 1, nil", depth, err)
 		}
 	})
+}
+
+// TestUnpackDiscardsATreeARefusedLayerLeftPartial is the fail-closed contract
+// at the applier's only production caller (Unpacker.applyStaged, reached
+// through Unpack and MaterializeTree). The first layer applies and the second
+// is refused mid-layer, after one of its entries already landed, so the staging
+// tree is genuinely partial when the refusal returns. Nothing usable may
+// remain: no committed tree, no staging directory in either store, and
+// MaterializeTree must not create the pod rootfs a later step would clone,
+// sign or inventory. The native row is refused by the parent walk (its parent
+// crosses a link to the root); the Linux row by the lexical check.
+func TestUnpackDiscardsATreeARefusedLayerLeftPartial(t *testing.T) {
+	lower := []tarSpec{
+		{name: "a", typ: tar.TypeDir, mode: 0o755},
+		{name: "a/b", typ: tar.TypeDir, mode: 0o755},
+		{name: "a/b/l", typ: tar.TypeSymlink, link: "../.."},
+		{name: "ok", mode: 0o644, data: "ok"},
+	}
+	for _, tc := range []struct {
+		name   string
+		policy UnpackPolicy
+		linux  bool
+		upper  []tarSpec
+	}{
+		{"native", NativeUnpackPolicy(), false, []tarSpec{
+			{name: "partial", mode: 0o644, data: "written before the refusal"},
+			{name: "a/b/l/y", typ: tar.TypeSymlink, link: "../z"},
+		}},
+		{"linux", LinuxUnpackPolicy(), true, []tarSpec{
+			{name: "partial", mode: 0o644, data: "written before the refusal"},
+			{name: "a/y", typ: tar.TypeSymlink, link: "../../z"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, u := newTestUnpacker(t)
+			img := imageFrom(t, layerFrom(t, lower), layerFrom(t, tc.upper))
+			if tc.linux {
+				img = linuxImageFrom(t, layerFrom(t, lower), layerFrom(t, tc.upper))
+			}
+			mfst := commitImage(t, c, img)
+
+			if _, err := u.Unpack(context.Background(), mfst, tc.policy); !errors.Is(err, ErrLayerEscapes) {
+				t.Fatalf("Unpack error = %v, want ErrLayerEscapes", err)
+			}
+			assertStoresEmpty(t, c)
+
+			dst := filepath.Join(t.TempDir(), "pod", "rootfs")
+			if _, err := u.MaterializeTree(context.Background(), mfst, tc.policy, dst); !errors.Is(err, ErrLayerEscapes) {
+				t.Fatalf("MaterializeTree error = %v, want ErrLayerEscapes", err)
+			}
+			if _, err := os.Lstat(dst); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("MaterializeTree created the pod rootfs %s (err %v) for a refused image", dst, err)
+			}
+			assertStoresEmpty(t, c)
+		})
+	}
+}
+
+// assertStoresEmpty fails if either tree store holds any entry: a committed
+// tree or a leftover ".tree-*" staging directory.
+func assertStoresEmpty(t *testing.T, c *Cache) {
+	t.Helper()
+	for _, store := range []string{c.UnpackedRoot(), c.SnapshotsRoot()} {
+		entries, err := os.ReadDir(store)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read store %s: %v", store, err)
+		}
+		for _, e := range entries {
+			t.Errorf("store %s holds %q after a refused layer", store, e.Name())
+		}
+	}
 }
 
 // assertReadlink fails unless name under tree is a symlink to want.
