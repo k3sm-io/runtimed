@@ -53,7 +53,9 @@ var ErrLayerEscapes = errors.New("image: layer entry escapes the unpacked tree")
 var ErrLayerMalformed = errors.New("image: layer tar is malformed")
 
 // ErrUnpackTooLarge reports that a layer stream exceeded the unpack RESOURCE
-// GUARD — total decompressed bytes or total entries (see ApplyLimits).
+// GUARD — total decompressed bytes or total entries (see ApplyLimits), or the
+// per-layer budget of lookups spent resolving symlink parents
+// (maxLayerResolveLookups).
 //
 // Like Cache.CommitBlob's size cap it is a resource guard, NOT an integrity
 // mechanism: the compressed blob was already verified against its manifest
@@ -235,6 +237,15 @@ type LayerApplier struct {
 	stats  ApplyStats
 	// entries counts applied entries against limits.MaxEntries.
 	entries int
+	// resolveLookupCap and layerResolveBudget are resolvedDepth's per-entry
+	// and per-layer lookup bounds. The constructor sets them to
+	// maxResolveLookups and maxLayerResolveLookups and nothing else writes them
+	// outside tests, which lower them to reach the refusals without building a
+	// tree that large. layerResolveLookups is the current layer's spend, reset
+	// by Apply.
+	resolveLookupCap    int
+	layerResolveBudget  int
+	layerResolveLookups int
 	// linux is policy.Semantics == SemanticsLinux, resolved once at
 	// construction. It is a cached DISCRIMINATOR, never a second source of
 	// truth: NewLayerApplier is the only writer and it derives it from the
@@ -304,7 +315,10 @@ func newLayerApplier(root *os.Root, policy UnpackPolicy, limits ApplyLimits, pro
 	if err != nil {
 		return nil, err
 	}
-	a := &LayerApplier{root: root, policy: policy, limits: lim, linux: policy.Semantics == SemanticsLinux}
+	a := &LayerApplier{
+		root: root, policy: policy, limits: lim, linux: policy.Semantics == SemanticsLinux,
+		resolveLookupCap: maxResolveLookups, layerResolveBudget: maxLayerResolveLookups,
+	}
 	if a.linux {
 		a.nodes = make(map[string]*treeNode)
 		// The destination is measured ONCE, here, while the tree is still empty
@@ -363,6 +377,7 @@ func (a *LayerApplier) Apply(ctx context.Context, r io.Reader) error {
 	if a.linux {
 		a.layerPaths = make(map[string]bool)
 	}
+	a.layerResolveLookups = 0
 	tr := tar.NewReader(r)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1114,10 +1129,27 @@ func symlinkTargetContained(name, target string, linux bool) error {
 // created. No parent the creation step could have used is refused.
 const maxSymlinkHops = 8
 
-// maxResolveLookups bounds the Lstat calls one resolvedDepth call may make: at
-// most maxLayerEntryDepth named components for the parent itself and for each
-// link it expands. A walk that needs more is refused rather than finished.
-const maxResolveLookups = (maxSymlinkHops + 1) * maxLayerEntryDepth
+// maxResolveLookups bounds the filesystem lookups (Lstat, Readlink and OpenRoot
+// alike) one resolvedDepth call may make. A named component costs at most two:
+// an Lstat, then an OpenRoot for a directory or a Readlink for a link. The parent
+// itself and each expanded link contribute at most maxLayerEntryDepth named
+// components, so this is the walk's own worst case; a walk that needs more is
+// refused rather than finished.
+const maxResolveLookups = 2 * (maxSymlinkHops + 1) * maxLayerEntryDepth
+
+// maxLayerResolveLookups is the per-LAYER budget of resolvedDepth lookups,
+// summed over every symlink entry of one Apply. maxResolveLookups bounds one
+// entry; without this a layer of DefaultMaxUnpackEntries symlinks, each at the
+// per-entry worst case, could cost about 9.2 billion metadata syscalls.
+//
+// 1<<26 (67,108,864) cannot be reached by a legitimate image: a link-free
+// parent costs two lookups per component, so even a symlink whose parent is 32
+// components deep (real image trees rarely pass 15) costs 64, and the budget
+// still admits 1,048,576 such symlinks in ONE layer, far more than any real
+// layer carries. A layer that exhausts it is refused with ErrUnpackTooLarge,
+// because like the byte and entry limits it is a resource guard, not a
+// containment verdict.
+const maxLayerResolveLookups = 1 << 26
 
 // leadingUps counts the leading ".." components of a relative target.
 func leadingUps(target string) int {
@@ -1137,66 +1169,111 @@ func leadingUps(target string) int {
 // resolvedDepth returns the depth below the tree root of the directory dir
 // really names, expanding every symlink on the way with Lstat and Readlink
 // through the os.Root, under a hop cap. A ".." that would drop below the root, an
-// absolute link, a failed lookup other than absence, or too many hops all refuse.
+// absolute link, a failed lookup other than absence, a descent into an existing
+// non-directory, or too many hops all refuse.
 //
-// Its work is bounded per entry, and every bound fails closed with
+// Its work is bounded per entry, and every per-entry bound fails closed with
 // ErrLayerEscapes: at most maxSymlinkHops links are expanded, the resolved path
 // never exceeds maxLayerEntryDepth components or maxLayerEntryPathLen bytes, and
-// at most maxResolveLookups components are looked up.
+// at most maxResolveLookups lookups are made, counting every Lstat, Readlink and
+// OpenRoot. The lookups also draw on the layer's maxLayerResolveLookups budget,
+// whose exhaustion is ErrUnpackTooLarge.
 //
-// The walk is linear in the components it visits: it descends with nested
-// roots, so each named component costs one single-component Lstat and, for a
-// real directory, one OpenRoot from the directory above, never a resolution of
-// the whole prefix from the tree root. Only a ".." run (at most once per
-// expanded link) reopens the resolved directory from the tree root. At most two
-// nested roots are open at a time, and both are closed on every path. The
-// staging tree has one writer during apply (this applier), so what the walk
-// reads is what the entry will be created under.
+// Every step is O(1) in syscalls. The walk keeps a stack of the directories it
+// has opened, one per resolved component, so a named component costs one
+// single-component Lstat plus, for a real directory, one OpenRoot from the
+// directory above it, and a ".." closes the top of the stack and returns to the
+// directory below it without any lookup. At most maxLayerEntryDepth nested roots
+// are open at once, and all of them are closed on every return path.
+//
+// The staging tree has one writer during apply (this applier), so what the walk
+// reads is what the entry will be created under. The containment induction in
+// symlinkTargetContained additionally relies on an admitted link's PHYSICAL
+// depth never changing afterwards, which holds because nothing in a layer can
+// move a node: a hard link may only name a regular file (applyHardlink), so no
+// directory or link gains a second parent; replace removes whatever sits at a
+// name with RemoveAll and creates the new node fresh, never moving the old one;
+// and tar has no rename entry.
 func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
 	var (
-		buf     []byte   // the resolved path, components joined by '/'
-		ends    []int    // ends[i] is len(buf) after component i was pushed
-		cur     *os.Root // the resolved directory, or nil once it is absent or not a directory
-		owned   bool     // cur was opened here and must be closed
-		absent  bool     // a component of buf does not exist, so nothing below it does
-		notDir  string   // the existing non-directory a further component would descend into
+		buf  []byte // the resolved path, components joined by '/'
+		ends []int  // ends[i] is len(buf) after component i was pushed
+		// open[i] is the directory component i resolved to, owned here and
+		// closed on return. It is nil when that component is absent or not a
+		// directory, or lies below one that is.
+		open []*os.Root
+		// missing is the index of the first nil entry in open, or -1.
+		missing = -1
+		// notDir is that entry's path when it exists but is not a
+		// directory, which a further named component may not descend into.
+		notDir  string
 		hops    int
 		lookups int
 	)
-	cur = a.root
-	setCur := func(r *os.Root, own bool) {
-		if owned && cur != nil {
-			_ = cur.Close()
+	defer func() {
+		for _, r := range open {
+			if r != nil {
+				_ = r.Close()
+			}
 		}
-		cur, owned = r, own
-	}
-	defer setCur(nil, false)
+	}()
 	refuse := func(format string, args ...any) error {
 		return fmt.Errorf("%w: path %s "+format,
 			append([]any{ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen)}, args...)...)
 	}
-	// pop drops the last resolved component. Only an expanded link's leading
-	// ".." run pops below a link, and a link that was read exists, so the
-	// directory popped to exists and is reopened from the tree root.
-	pop := func() error {
+	// cur is the directory the next component is looked up in, or nil when it
+	// is absent or not a directory.
+	cur := func() *os.Root {
+		if len(open) == 0 {
+			return a.root
+		}
+		return open[len(open)-1]
+	}
+	// charge accounts one filesystem lookup against the entry's cap and the
+	// layer's budget, before it is made.
+	charge := func() error {
+		lookups++
+		if lookups > a.resolveLookupCap {
+			return refuse("needs more than %d lookups to resolve", a.resolveLookupCap)
+		}
+		a.layerResolveLookups++
+		if a.layerResolveLookups > a.layerResolveBudget {
+			return fmt.Errorf("layer needs more than %d lookups to resolve its symlinks' parents: %w",
+				a.layerResolveBudget, ErrUnpackTooLarge)
+		}
+		return nil
+	}
+	// trim drops the last component from buf and ends.
+	trim := func() {
 		ends = ends[:len(ends)-1]
 		if len(ends) == 0 {
 			buf = buf[:0]
 		} else {
 			buf = buf[:ends[len(ends)-1]]
 		}
-		absent, notDir = false, ""
-		if len(buf) == 0 {
-			setCur(a.root, false)
-			return nil
+	}
+	// push records the lookup result for the component just appended to buf.
+	push := func(r *os.Root, isNotDir bool) {
+		if r == nil && missing < 0 {
+			missing = len(open)
+			if isNotDir {
+				notDir = string(buf)
+			}
 		}
-		r, err := a.root.OpenRoot(string(buf))
-		if err != nil {
-			setCur(nil, false)
-			return fmt.Errorf("%w: open %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
+		open = append(open, r)
+	}
+	// pop drops the last resolved component, closing its directory: the one
+	// below it is still open, so nothing is looked up again.
+	pop := func() {
+		last := len(open) - 1
+		if r := open[last]; r != nil {
+			_ = r.Close()
 		}
-		setCur(r, true)
-		return nil
+		open = open[:last]
+		trim()
+		if missing >= len(open) {
+			missing, notDir = -1, ""
+		}
 	}
 	var walk func(rel string) error
 	walk = func(rel string) error {
@@ -1208,9 +1285,7 @@ func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
 				if len(ends) == 0 {
 					return refuse("climbs above the tree")
 				}
-				if err := pop(); err != nil {
-					return err
-				}
+				pop()
 				continue
 			}
 			if len(ends) >= maxLayerEntryDepth {
@@ -1224,21 +1299,21 @@ func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
 			if len(buf) > maxLayerEntryPathLen {
 				return refuse("resolves to more than %d bytes", maxLayerEntryPathLen)
 			}
-			lookups++
-			if lookups > maxResolveLookups {
-				return refuse("needs more than %d lookups to resolve", maxResolveLookups)
-			}
 			if notDir != "" {
 				return refuse("descends into %s, which is not a directory", quoteBounded(notDir, maxLayerEntryNameLen))
 			}
-			if absent {
+			parent := cur()
+			if parent == nil {
+				push(nil, false)
 				continue
 			}
-			fi, err := cur.Lstat(c)
+			if err := charge(); err != nil {
+				return err
+			}
+			fi, err := parent.Lstat(c)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
-					absent = true
-					setCur(nil, false)
+					push(nil, false)
 					continue
 				}
 				return fmt.Errorf("%w: lstat %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
@@ -1246,22 +1321,27 @@ func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
 			switch {
 			case fi.Mode()&fs.ModeSymlink != 0:
 			case fi.IsDir():
-				r, err := cur.OpenRoot(c)
+				if err := charge(); err != nil {
+					return err
+				}
+				r, err := parent.OpenRoot(c)
 				if err != nil {
 					return fmt.Errorf("%w: open %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
 				}
-				setCur(r, true)
+				push(r, false)
 				continue
 			default:
-				notDir = string(buf)
-				setCur(nil, false)
+				push(nil, true)
 				continue
 			}
 			hops++
 			if hops > maxSymlinkHops {
 				return refuse("crosses more than %d symlinks", maxSymlinkHops)
 			}
-			t, err := cur.Readlink(c)
+			if err := charge(); err != nil {
+				return err
+			}
+			t, err := parent.Readlink(c)
 			if err != nil {
 				return fmt.Errorf("%w: readlink %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
 			}
@@ -1272,14 +1352,9 @@ func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
 				return refuse("crosses the link %s, whose target is over %d bytes",
 					quoteBounded(string(buf), maxLayerEntryNameLen), maxLayerEntryPathLen)
 			}
-			// Drop the link itself without reopening: cur is still the
-			// directory holding it, which is where its target starts.
-			ends = ends[:len(ends)-1]
-			if len(ends) == 0 {
-				buf = buf[:0]
-			} else {
-				buf = buf[:ends[len(ends)-1]]
-			}
+			// Drop the link itself; it was never pushed onto open, so cur is
+			// still the directory holding it, which is where its target starts.
+			trim()
 			if err := walk(t); err != nil {
 				return err
 			}
