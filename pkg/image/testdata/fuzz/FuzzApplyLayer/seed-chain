@@ -1,0 +1,2 @@
+go test fuzz v1
+string("a|\na/b|\na/b/l|../..\nx|\nx/e|../a/b/l/../..")

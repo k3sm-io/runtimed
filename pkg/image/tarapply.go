@@ -53,7 +53,9 @@ var ErrLayerEscapes = errors.New("image: layer entry escapes the unpacked tree")
 var ErrLayerMalformed = errors.New("image: layer tar is malformed")
 
 // ErrUnpackTooLarge reports that a layer stream exceeded the unpack RESOURCE
-// GUARD — total decompressed bytes or total entries (see ApplyLimits).
+// GUARD — total decompressed bytes or total entries (see ApplyLimits), or the
+// per-layer budget of lookups spent resolving symlink parents
+// (maxLayerResolveLookups).
 //
 // Like Cache.CommitBlob's size cap it is a resource guard, NOT an integrity
 // mechanism: the compressed blob was already verified against its manifest
@@ -128,6 +130,22 @@ func (l ApplyLimits) withDefaults() (ApplyLimits, error) {
 // registry-supplied bytes that reach slog, the Pod status message and kine, so
 // they are quoted as bounded DATA exactly like a digest or a media type.
 const maxLayerEntryNameLen = 256
+
+// maxLayerEntryPathLen is the longest entry name or symlink target the applier
+// admits, in bytes. It is Linux PATH_MAX, so no name a real image can hold is
+// refused, and it bounds every per-component walk of a name or a target in this
+// file: archive/tar alone admits a PAX or GNU long name of up to 1 MiB.
+// maxLayerEntryNameLen is unrelated; it bounds only how much of a name an error
+// message QUOTES.
+const maxLayerEntryPathLen = 4096
+
+// maxLayerEntryDepth is the most path components an entry name may have, and
+// the deepest real directory resolvedDepth will place a symlink's parent at.
+// The byte limit alone still admits a name 2048 components deep, and a path
+// given to os.Root is resolved component by component from the root, so every
+// walk of a name stays proportional to this cap. Real image trees are far
+// shallower.
+const maxLayerEntryDepth = 128
 
 // ApplyStats counts what one tree's layers produced. It is recorded in the
 // tree's daemon-authored record (see treeRecord) so a later reader can tell what
@@ -219,6 +237,15 @@ type LayerApplier struct {
 	stats  ApplyStats
 	// entries counts applied entries against limits.MaxEntries.
 	entries int
+	// resolveLookupCap and layerResolveBudget are resolvedDepth's per-entry
+	// and per-layer lookup bounds. The constructor sets them to
+	// maxResolveLookups and maxLayerResolveLookups and nothing else writes them
+	// outside tests, which lower them to reach the refusals without building a
+	// tree that large. layerResolveLookups is the current layer's spend, reset
+	// by Apply.
+	resolveLookupCap    int
+	layerResolveBudget  int
+	layerResolveLookups int
 	// linux is policy.Semantics == SemanticsLinux, resolved once at
 	// construction. It is a cached DISCRIMINATOR, never a second source of
 	// truth: NewLayerApplier is the only writer and it derives it from the
@@ -288,7 +315,10 @@ func newLayerApplier(root *os.Root, policy UnpackPolicy, limits ApplyLimits, pro
 	if err != nil {
 		return nil, err
 	}
-	a := &LayerApplier{root: root, policy: policy, limits: lim, linux: policy.Semantics == SemanticsLinux}
+	a := &LayerApplier{
+		root: root, policy: policy, limits: lim, linux: policy.Semantics == SemanticsLinux,
+		resolveLookupCap: maxResolveLookups, layerResolveBudget: maxLayerResolveLookups,
+	}
 	if a.linux {
 		a.nodes = make(map[string]*treeNode)
 		// The destination is measured ONCE, here, while the tree is still empty
@@ -347,6 +377,7 @@ func (a *LayerApplier) Apply(ctx context.Context, r io.Reader) error {
 	if a.linux {
 		a.layerPaths = make(map[string]bool)
 	}
+	a.layerResolveLookups = 0
 	tr := tar.NewReader(r)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -781,6 +812,23 @@ func (a *LayerApplier) applySymlink(name string, hdr *tar.Header) error {
 	if err := symlinkTargetContained(name, target, a.linux); err != nil {
 		return err
 	}
+	if !a.linux {
+		// The string check above judged the name the archive spelled; the
+		// parent may really sit elsewhere if its path crosses a link. This runs
+		// before ensureParent so a refused entry creates nothing, and so the
+		// hop cap here, not os.Root's own link limit, decides a long chain.
+		// Creating the missing parents later adds only real directories,
+		// which cannot change where the existing ones resolve.
+		depth, err := a.resolvedDepth(path.Dir(name))
+		if err != nil {
+			return err
+		}
+		if ups := leadingUps(target); ups > depth {
+			return fmt.Errorf("%w: symlink %s targets %s, which climbs %d levels from real depth %d",
+				ErrLayerEscapes, quoteBounded(name, maxLayerEntryNameLen),
+				quoteBounded(target, maxLayerEntryNameLen), ups, depth)
+		}
+	}
 	if err := a.note(name, hdr, OwnershipTypeSymlink); err != nil {
 		return err
 	}
@@ -914,6 +962,10 @@ func layerEntryPath(name string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("%w: empty entry name", ErrLayerMalformed)
 	}
+	if len(name) > maxLayerEntryPathLen {
+		return "", fmt.Errorf("%w: entry name %s is %d bytes, over the %d-byte limit",
+			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen), len(name), maxLayerEntryPathLen)
+	}
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("%w: entry name %s contains NUL",
 			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen))
@@ -934,7 +986,12 @@ func layerEntryPath(name string) (string, error) {
 		return "", fmt.Errorf("%w: entry name %s names the tree root itself",
 			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen))
 	}
-	for _, comp := range strings.Split(trimmed, "/") {
+	comps := strings.Split(trimmed, "/")
+	if len(comps) > maxLayerEntryDepth {
+		return "", fmt.Errorf("%w: entry name %s has %d path components, over the %d-component limit",
+			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen), len(comps), maxLayerEntryDepth)
+	}
+	for _, comp := range comps {
 		switch comp {
 		case "":
 			return "", fmt.Errorf("%w: entry name %s has an empty path component",
@@ -992,13 +1049,33 @@ func isLayerRootEntry(name string) bool {
 // applies — and a builder that means "the root" can spell it absolutely, which
 // the Linux dialect now admits.
 //
-// Containment composes: under the native dialect every link in the tree resolves
-// to a path inside the tree, so a chain of links does too, and no chain can
-// reach outside.
+// Containment does NOT compose on strings alone: the kernel expands a link
+// before it applies the ".." that follows it, so "a/b/l -> ../.." (string ".")
+// followed by "x/e -> ../a/b/l/../.." (string "a") resolves two levels above the
+// tree. Under the NATIVE dialect this check therefore enforces the conservative
+// form, which makes a chain safe by induction:
+//
+//   - a target is a run of leading ".." components followed by components that
+//     are not "..". A ".." after a named component is refused, so no link ever
+//     ascends through a component that might be (or later become) a link;
+//   - the leading ".." run is checked against the link's REAL parent depth by
+//     applySymlink (resolvedDepth), which expands the symlinks the parent path
+//     crosses, not against the depth of the name the archive spelled.
+//
+// Given both, a link lands at depth(real parent) - ups >= 0 and only descends
+// from there; any link met while descending was admitted under the same rule, so
+// no chain can reach above the tree. The Linux dialect keeps the lexical check
+// alone: this package does not chroot anything, and that dialect relies on the
+// in-guest chroot to resolve its links. That no host-side code follows such a
+// link is a separate guarantee (B1561).
 func symlinkTargetContained(name, target string, linux bool) error {
 	if target == "" {
 		return fmt.Errorf("%w: symlink %s has an empty target",
 			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen))
+	}
+	if len(target) > maxLayerEntryPathLen {
+		return fmt.Errorf("%w: symlink %s target is %d bytes, over the %d-byte limit",
+			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen), len(target), maxLayerEntryPathLen)
 	}
 	if strings.ContainsRune(target, 0) {
 		return fmt.Errorf("%w: symlink %s target contains NUL",
@@ -1020,5 +1097,272 @@ func symlinkTargetContained(name, target string, linux bool) error {
 			ErrLayerEscapes, quoteBounded(name, maxLayerEntryNameLen),
 			quoteBounded(target, maxLayerEntryNameLen), quoteBounded(resolved, maxLayerEntryNameLen))
 	}
+	if !linux {
+		named := false
+		for _, c := range strings.Split(target, "/") {
+			switch c {
+			case "", ".":
+			case "..":
+				if named {
+					return fmt.Errorf("%w: symlink %s target %s climbs with \"..\" after a named component",
+						ErrLayerEscapes, quoteBounded(name, maxLayerEntryNameLen),
+						quoteBounded(target, maxLayerEntryNameLen))
+				}
+			default:
+				named = true
+			}
+		}
+	}
 	return nil
+}
+
+// maxSymlinkHops bounds the links resolvedDepth expands for one parent path. A
+// longer chain is refused (fail closed) rather than followed.
+//
+// It is os.Root's own per-path link limit (rootMaxSymlinks in the standard
+// library), not Linux MAXSYMLINKS (40). Every operation that creates the entry
+// (ensureParent, replace, Symlink) resolves the same parent through the same
+// os.Root, which fails with a bare ELOOP once a path crosses more than eight
+// links. A higher cap here would only move the refusal of a 9-40 link parent
+// to ensureParent, where it surfaces as an untyped mkdir error; at the same
+// bound the parent walk refuses it first, with ErrLayerEscapes, and nothing is
+// created. No parent the creation step could have used is refused.
+const maxSymlinkHops = 8
+
+// maxResolveLookups bounds the filesystem lookups (Lstat, Readlink and OpenRoot
+// alike) one resolvedDepth call may make. A named component costs at most two:
+// an Lstat, then an OpenRoot for a directory or a Readlink for a link. The parent
+// itself and each expanded link contribute at most maxLayerEntryDepth named
+// components, so this is the walk's own worst case; a walk that needs more is
+// refused rather than finished.
+const maxResolveLookups = 2 * (maxSymlinkHops + 1) * maxLayerEntryDepth
+
+// maxLayerResolveLookups is the per-LAYER budget of resolvedDepth lookups,
+// summed over every symlink entry of one Apply. maxResolveLookups bounds one
+// entry; without this a layer of DefaultMaxUnpackEntries symlinks, each at the
+// per-entry worst case, could cost about 9.2 billion metadata syscalls.
+//
+// 1<<26 (67,108,864) cannot be reached by a legitimate image: a link-free
+// parent costs two lookups per component, so even a symlink whose parent is 32
+// components deep (real image trees rarely pass 15) costs 64, and the budget
+// still admits 1,048,576 such symlinks in ONE layer, far more than any real
+// layer carries. A layer that exhausts it is refused with ErrUnpackTooLarge,
+// because like the byte and entry limits it is a resource guard, not a
+// containment verdict.
+const maxLayerResolveLookups = 1 << 26
+
+// leadingUps counts the leading ".." components of a relative target.
+func leadingUps(target string) int {
+	n := 0
+	for _, c := range strings.Split(target, "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			n++
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+// resolvedDepth returns the depth below the tree root of the directory dir
+// really names, expanding every symlink on the way with Lstat and Readlink
+// through the os.Root, under a hop cap. A ".." that would drop below the root, an
+// absolute link, a failed lookup other than absence, a descent into an existing
+// non-directory, or too many hops all refuse.
+//
+// Its work is bounded per entry, and every per-entry bound fails closed with
+// ErrLayerEscapes: at most maxSymlinkHops links are expanded, the resolved path
+// never exceeds maxLayerEntryDepth components or maxLayerEntryPathLen bytes, and
+// at most maxResolveLookups lookups are made, counting every Lstat, Readlink and
+// OpenRoot. The lookups also draw on the layer's maxLayerResolveLookups budget,
+// whose exhaustion is ErrUnpackTooLarge.
+//
+// Every step is O(1) in syscalls. The walk keeps a stack of the directories it
+// has opened, one per resolved component, so a named component costs one
+// single-component Lstat plus, for a real directory, one OpenRoot from the
+// directory above it, and a ".." closes the top of the stack and returns to the
+// directory below it without any lookup. At most maxLayerEntryDepth nested roots
+// are open at once, and all of them are closed on every return path.
+//
+// The staging tree has one writer during apply (this applier), so what the walk
+// reads is what the entry will be created under. The containment induction in
+// symlinkTargetContained additionally relies on an admitted link's PHYSICAL
+// depth never changing afterwards, which holds because nothing in a layer can
+// move a node: a hard link may only name a regular file (applyHardlink), so no
+// directory or link gains a second parent; replace removes whatever sits at a
+// name with RemoveAll and creates the new node fresh, never moving the old one;
+// and tar has no rename entry.
+func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
+	var (
+		buf  []byte // the resolved path, components joined by '/'
+		ends []int  // ends[i] is len(buf) after component i was pushed
+		// open[i] is the directory component i resolved to, owned here and
+		// closed on return. It is nil when that component is absent or not a
+		// directory, or lies below one that is.
+		open []*os.Root
+		// missing is the index of the first nil entry in open, or -1.
+		missing = -1
+		// notDir is that entry's path when it exists but is not a
+		// directory, which a further named component may not descend into.
+		notDir  string
+		hops    int
+		lookups int
+	)
+	defer func() {
+		for _, r := range open {
+			if r != nil {
+				_ = r.Close()
+			}
+		}
+	}()
+	refuse := func(format string, args ...any) error {
+		return fmt.Errorf("%w: path %s "+format,
+			append([]any{ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen)}, args...)...)
+	}
+	// cur is the directory the next component is looked up in, or nil when it
+	// is absent or not a directory.
+	cur := func() *os.Root {
+		if len(open) == 0 {
+			return a.root
+		}
+		return open[len(open)-1]
+	}
+	// charge accounts one filesystem lookup against the entry's cap and the
+	// layer's budget, before it is made.
+	charge := func() error {
+		lookups++
+		if lookups > a.resolveLookupCap {
+			return refuse("needs more than %d lookups to resolve", a.resolveLookupCap)
+		}
+		a.layerResolveLookups++
+		if a.layerResolveLookups > a.layerResolveBudget {
+			return fmt.Errorf("layer needs more than %d lookups to resolve its symlinks' parents: %w",
+				a.layerResolveBudget, ErrUnpackTooLarge)
+		}
+		return nil
+	}
+	// trim drops the last component from buf and ends.
+	trim := func() {
+		ends = ends[:len(ends)-1]
+		if len(ends) == 0 {
+			buf = buf[:0]
+		} else {
+			buf = buf[:ends[len(ends)-1]]
+		}
+	}
+	// push records the lookup result for the component just appended to buf.
+	push := func(r *os.Root, isNotDir bool) {
+		if r == nil && missing < 0 {
+			missing = len(open)
+			if isNotDir {
+				notDir = string(buf)
+			}
+		}
+		open = append(open, r)
+	}
+	// pop drops the last resolved component, closing its directory: the one
+	// below it is still open, so nothing is looked up again.
+	pop := func() {
+		last := len(open) - 1
+		if r := open[last]; r != nil {
+			_ = r.Close()
+		}
+		open = open[:last]
+		trim()
+		if missing >= len(open) {
+			missing, notDir = -1, ""
+		}
+	}
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		for _, c := range strings.Split(rel, "/") {
+			switch c {
+			case "", ".":
+				continue
+			case "..":
+				if len(ends) == 0 {
+					return refuse("climbs above the tree")
+				}
+				pop()
+				continue
+			}
+			if len(ends) >= maxLayerEntryDepth {
+				return refuse("resolves deeper than %d components", maxLayerEntryDepth)
+			}
+			if len(ends) > 0 {
+				buf = append(buf, '/')
+			}
+			buf = append(buf, c...)
+			ends = append(ends, len(buf))
+			if len(buf) > maxLayerEntryPathLen {
+				return refuse("resolves to more than %d bytes", maxLayerEntryPathLen)
+			}
+			if notDir != "" {
+				return refuse("descends into %s, which is not a directory", quoteBounded(notDir, maxLayerEntryNameLen))
+			}
+			parent := cur()
+			if parent == nil {
+				push(nil, false)
+				continue
+			}
+			if err := charge(); err != nil {
+				return err
+			}
+			fi, err := parent.Lstat(c)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					push(nil, false)
+					continue
+				}
+				return fmt.Errorf("%w: lstat %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
+			}
+			switch {
+			case fi.Mode()&fs.ModeSymlink != 0:
+			case fi.IsDir():
+				if err := charge(); err != nil {
+					return err
+				}
+				r, err := parent.OpenRoot(c)
+				if err != nil {
+					return fmt.Errorf("%w: open %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
+				}
+				push(r, false)
+				continue
+			default:
+				push(nil, true)
+				continue
+			}
+			hops++
+			if hops > maxSymlinkHops {
+				return refuse("crosses more than %d symlinks", maxSymlinkHops)
+			}
+			if err := charge(); err != nil {
+				return err
+			}
+			t, err := parent.Readlink(c)
+			if err != nil {
+				return fmt.Errorf("%w: readlink %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
+			}
+			if path.IsAbs(t) {
+				return refuse("crosses the absolute link %s", quoteBounded(string(buf), maxLayerEntryNameLen))
+			}
+			if len(t) > maxLayerEntryPathLen {
+				return refuse("crosses the link %s, whose target is over %d bytes",
+					quoteBounded(string(buf), maxLayerEntryNameLen), maxLayerEntryPathLen)
+			}
+			// Drop the link itself; it was never pushed onto open, so cur is
+			// still the directory holding it, which is where its target starts.
+			trim()
+			if err := walk(t); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(dir); err != nil {
+		return 0, err
+	}
+	return len(ends), nil
 }
