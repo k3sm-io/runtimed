@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"k3sm.io/runtimed/pkg/image"
@@ -86,11 +87,14 @@ func shortenSignatureTimeouts(t *testing.T, check, sign time.Duration) {
 // rather than SIGNATURE_REJECTED; under ADHOC_OK no Sign is attempted and the
 // target is untouched; under both require policies the start fails; and a
 // cancelled caller is reported as a cancellation, not as the timeout.
+//
+// The signer is a fake, so the calls run in a synctest bubble and the elapsed
+// time is the bubble's virtual time: the gate must return at exactly the check
+// deadline (or the cancel), not merely within a wall-clock bound.
 func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 	const timeout = 200 * time.Millisecond
-	// The sign deadline is long, so a check bounded by it fails the elapsed bound.
+	// The sign deadline is long, so a check bounded by it returns at the wrong time.
 	const longTimeout = 10 * time.Second
-	const slack = 3 * time.Second
 
 	t.Run("adhoc-ok-no-sign-target-unchanged", func(t *testing.T) {
 		shortenSignatureTimeouts(t, timeout, longTimeout)
@@ -102,14 +106,18 @@ func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 		if err := os.WriteFile(target, []byte(content), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		start := time.Now()
-		err := rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, rootfs, target, false)
-		elapsed := time.Since(start)
+		var err error
+		var elapsed time.Duration
+		synctest.Test(t, func(*testing.T) {
+			start := time.Now()
+			err = rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, rootfs, target, false)
+			elapsed = time.Since(start)
+		})
 		if !errors.Is(err, image.ErrSignatureCheckTimeout) {
 			t.Fatalf("gateSignature err = %v, want ErrSignatureCheckTimeout", err)
 		}
-		if elapsed > timeout+slack {
-			t.Errorf("gate returned after %s, want within %s", elapsed, timeout+slack)
+		if elapsed != timeout {
+			t.Errorf("gate returned after %s (virtual), want exactly the %s check deadline", elapsed, timeout)
 		}
 		if got := signatureFailureReason(err); got != runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL {
 			t.Errorf("failure reason = %v, want IMAGE_PULL (retryable), never SIGNATURE_REJECTED", got)
@@ -135,44 +143,49 @@ func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 	} {
 		t.Run(policy.String(), func(t *testing.T) {
 			shortenSignatureTimeouts(t, timeout, longTimeout)
-			podID := "pod-sig-hung"
-			signer := &hungSigner{}
-			sp := &fakeSpawner{}
-			rt := newTestRuntime(t, Deps{Signer: signer, Spawner: sp})
-			box := hostBinBox(rt, podID)
-			box.SignaturePolicy = policy
-			start := time.Now()
-			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
-			elapsed := time.Since(start)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if resp.GetError() != nil {
-				t.Fatalf("CreatePod failed %v; a gate failure is container-class", resp.GetError())
-			}
-			if elapsed > timeout+slack {
-				t.Errorf("start returned after %s, want within %s", elapsed, timeout+slack)
-			}
-			w := statusNamed(t, rt, podID, "main").GetState().GetWaiting()
-			if w == nil {
-				t.Fatalf("container is not Waiting; a hung check must fail the start")
-			}
-			if got := w.GetFailureReason(); got != runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL {
-				t.Errorf("waiting failure_reason = %v, want IMAGE_PULL (retryable), never SIGNATURE_REJECTED", got)
-			}
-			sp.mu.Lock()
-			spawned := len(sp.specs)
-			sp.mu.Unlock()
-			if spawned != 0 {
-				t.Errorf("spawned %d processes past a hung check", spawned)
-			}
-			if n := signer.signs.Load(); n != 0 {
-				t.Errorf("Sign called %d times under %v", n, policy)
-			}
-			// The gate itself returns an error, never nil, under this policy.
-			if gerr := rt.gateSignature(context.Background(), policy, "/fake", "/fake/bin", false); !errors.Is(gerr, image.ErrSignatureCheckTimeout) {
-				t.Errorf("gateSignature under %v = %v, want ErrSignatureCheckTimeout", policy, gerr)
-			}
+			// The runtime is built inside the bubble: CreatePod starts the pod's
+			// supervision there, and the runtime's Close, registered as a
+			// cleanup of the bubble's t, stops it inside the bubble too.
+			synctest.Test(t, func(t *testing.T) {
+				podID := "pod-sig-hung"
+				signer := &hungSigner{}
+				sp := &fakeSpawner{}
+				rt := newTestRuntime(t, Deps{Signer: signer, Spawner: sp})
+				box := hostBinBox(rt, podID)
+				box.SignaturePolicy = policy
+				start := time.Now()
+				resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+				elapsed := time.Since(start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.GetError() != nil {
+					t.Fatalf("CreatePod failed %v; a gate failure is container-class", resp.GetError())
+				}
+				if elapsed != timeout {
+					t.Errorf("start returned after %s (virtual), want exactly the %s check deadline", elapsed, timeout)
+				}
+				w := statusNamed(t, rt, podID, "main").GetState().GetWaiting()
+				if w == nil {
+					t.Fatalf("container is not Waiting; a hung check must fail the start")
+				}
+				if got := w.GetFailureReason(); got != runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL {
+					t.Errorf("waiting failure_reason = %v, want IMAGE_PULL (retryable), never SIGNATURE_REJECTED", got)
+				}
+				sp.mu.Lock()
+				spawned := len(sp.specs)
+				sp.mu.Unlock()
+				if spawned != 0 {
+					t.Errorf("spawned %d processes past a hung check", spawned)
+				}
+				if n := signer.signs.Load(); n != 0 {
+					t.Errorf("Sign called %d times under %v", n, policy)
+				}
+				// The gate itself returns an error, never nil, under this policy.
+				if gerr := rt.gateSignature(context.Background(), policy, "/fake", "/fake/bin", false); !errors.Is(gerr, image.ErrSignatureCheckTimeout) {
+					t.Errorf("gateSignature under %v = %v, want ErrSignatureCheckTimeout", policy, gerr)
+				}
+			})
 		})
 	}
 
@@ -180,18 +193,25 @@ func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 		shortenSignatureTimeouts(t, 10*time.Second, 10*time.Second)
 		signer := &hungSigner{}
 		rt := newTestRuntime(t, Deps{Signer: signer})
-		ctx, cancel := context.WithCancel(context.Background())
-		time.AfterFunc(50*time.Millisecond, cancel)
-		start := time.Now()
-		err := rt.gateSignature(ctx, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", "/fake/bin", false)
+		const cancelAfter = 50 * time.Millisecond
+		var err error
+		var elapsed time.Duration
+		synctest.Test(t, func(*testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			time.AfterFunc(cancelAfter, cancel)
+			start := time.Now()
+			err = rt.gateSignature(ctx, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", "/fake/bin", false)
+			elapsed = time.Since(start)
+		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("gateSignature err = %v, want context.Canceled", err)
 		}
 		if errors.Is(err, image.ErrSignatureCheckTimeout) {
 			t.Errorf("a parent cancel read as the timeout sentinel: %v", err)
 		}
-		if time.Since(start) > slack {
-			t.Errorf("cancel took %s to stop the gate", time.Since(start))
+		if elapsed != cancelAfter {
+			t.Errorf("cancel stopped the gate after %s (virtual), want exactly %s", elapsed, cancelAfter)
 		}
 		if n := signer.signs.Load(); n != 0 {
 			t.Errorf("Sign called %d times after a cancel, want 0", n)
@@ -203,23 +223,28 @@ func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 // hangs: an "unsigned" check leads to one Sign, which is bounded by the sign
 // deadline (not the much longer check deadline) and reported as the
 // image.ErrSignatureCheckTimeout sentinel with the retryable IMAGE_PULL reason;
-// the timed-out sign is not followed by a re-check.
+// the timed-out sign is not followed by a re-check. The signer is a fake, so
+// the call runs in a synctest bubble and returns at exactly the sign deadline
+// in virtual time.
 func TestGateSignatureSignTimeout(t *testing.T) {
 	const checkTimeout = 10 * time.Second
 	const signTimeout = 400 * time.Millisecond
-	const slack = 3 * time.Second
 	shortenSignatureTimeouts(t, checkTimeout, signTimeout)
 	signer := &hungSignSigner{}
 	rt := newTestRuntime(t, Deps{Signer: signer})
-	start := time.Now()
-	err := rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", "/fake/bin", false)
-	elapsed := time.Since(start)
+	var err error
+	var elapsed time.Duration
+	synctest.Test(t, func(*testing.T) {
+		start := time.Now()
+		err = rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", "/fake/bin", false)
+		elapsed = time.Since(start)
+	})
 	if !errors.Is(err, image.ErrSignatureCheckTimeout) {
 		t.Fatalf("gateSignature err = %v, want ErrSignatureCheckTimeout", err)
 	}
-	if elapsed > signTimeout+slack || elapsed >= checkTimeout {
-		t.Errorf("gate returned after %s, want within %s (the sign deadline, not the %s check deadline)",
-			elapsed, signTimeout+slack, checkTimeout)
+	if elapsed != signTimeout {
+		t.Errorf("gate returned after %s (virtual), want exactly the %s sign deadline, not the %s check deadline",
+			elapsed, signTimeout, checkTimeout)
 	}
 	if got := signatureFailureReason(err); got != runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL {
 		t.Errorf("failure reason = %v, want IMAGE_PULL (retryable), never SIGNATURE_REJECTED", got)
