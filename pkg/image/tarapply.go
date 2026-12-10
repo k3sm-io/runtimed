@@ -137,10 +137,11 @@ const maxLayerEntryNameLen = 256
 // message QUOTES.
 const maxLayerEntryPathLen = 4096
 
-// maxLayerEntryDepth is the most path components an entry name may have. The
-// byte limit alone still admits a name 2048 components deep, and a path given
-// to os.Root is resolved component by component from the root, so every walk
-// of a name stays proportional to this cap. Real image trees are far
+// maxLayerEntryDepth is the most path components an entry name may have, and
+// the deepest real directory resolvedDepth will place a symlink's parent at.
+// The byte limit alone still admits a name 2048 components deep, and a path
+// given to os.Root is resolved component by component from the root, so every
+// walk of a name stays proportional to this cap. Real image trees are far
 // shallower.
 const maxLayerEntryDepth = 128
 
@@ -796,18 +797,13 @@ func (a *LayerApplier) applySymlink(name string, hdr *tar.Header) error {
 	if err := symlinkTargetContained(name, target, a.linux); err != nil {
 		return err
 	}
-	if err := a.note(name, hdr, OwnershipTypeSymlink); err != nil {
-		return err
-	}
-	if err := a.ensureParent(name); err != nil {
-		return err
-	}
-	if err := a.replace(name); err != nil {
-		return err
-	}
 	if !a.linux {
 		// The string check above judged the name the archive spelled; the
-		// parent may really sit elsewhere if its path crosses a link.
+		// parent may really sit elsewhere if its path crosses a link. This runs
+		// before ensureParent so a refused entry creates nothing, and so the
+		// hop cap here, not os.Root's own link limit, decides a long chain.
+		// Creating the missing parents later adds only real directories,
+		// which cannot change where the existing ones resolve.
 		depth, err := a.resolvedDepth(path.Dir(name))
 		if err != nil {
 			return err
@@ -817,6 +813,15 @@ func (a *LayerApplier) applySymlink(name string, hdr *tar.Header) error {
 				ErrLayerEscapes, quoteBounded(name, maxLayerEntryNameLen),
 				quoteBounded(target, maxLayerEntryNameLen), ups, depth)
 		}
+	}
+	if err := a.note(name, hdr, OwnershipTypeSymlink); err != nil {
+		return err
+	}
+	if err := a.ensureParent(name); err != nil {
+		return err
+	}
+	if err := a.replace(name); err != nil {
+		return err
 	}
 	if err := a.root.Symlink(target, name); err != nil {
 		return fmt.Errorf("symlink %s: %w", quoteBounded(name, maxLayerEntryNameLen), err)
@@ -1095,8 +1100,14 @@ func symlinkTargetContained(name, target string, linux bool) error {
 }
 
 // maxSymlinkHops bounds the links resolvedDepth expands for one parent path. A
-// longer chain is refused (fail closed) rather than followed.
+// longer chain is refused (fail closed) rather than followed. It matches Linux
+// MAXSYMLINKS.
 const maxSymlinkHops = 40
+
+// maxResolveLookups bounds the Lstat calls one resolvedDepth call may make: at
+// most maxLayerEntryDepth named components for the parent itself and for each
+// link it expands. A walk that needs more is refused rather than finished.
+const maxResolveLookups = (maxSymlinkHops + 1) * maxLayerEntryDepth
 
 // leadingUps counts the leading ".." components of a relative target.
 func leadingUps(target string) int {
@@ -1117,9 +1128,66 @@ func leadingUps(target string) int {
 // really names, expanding every symlink on the way with Lstat and Readlink
 // through the os.Root, under a hop cap. A ".." that would drop below the root, an
 // absolute link, a failed lookup other than absence, or too many hops all refuse.
+//
+// Its work is bounded per entry, and every bound fails closed with
+// ErrLayerEscapes: at most maxSymlinkHops links are expanded, the resolved path
+// never exceeds maxLayerEntryDepth components or maxLayerEntryPathLen bytes, and
+// at most maxResolveLookups components are looked up.
+//
+// The walk is linear in the components it visits: it descends with nested
+// roots, so each named component costs one single-component Lstat and, for a
+// real directory, one OpenRoot from the directory above, never a resolution of
+// the whole prefix from the tree root. Only a ".." run (at most once per
+// expanded link) reopens the resolved directory from the tree root. At most two
+// nested roots are open at a time, and both are closed on every path. The
+// staging tree has one writer during apply (this applier), so what the walk
+// reads is what the entry will be created under.
 func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
-	var stack []string
-	hops := 0
+	var (
+		buf     []byte   // the resolved path, components joined by '/'
+		ends    []int    // ends[i] is len(buf) after component i was pushed
+		cur     *os.Root // the resolved directory, or nil once it is absent or not a directory
+		owned   bool     // cur was opened here and must be closed
+		absent  bool     // a component of buf does not exist, so nothing below it does
+		notDir  string   // the existing non-directory a further component would descend into
+		hops    int
+		lookups int
+	)
+	cur = a.root
+	setCur := func(r *os.Root, own bool) {
+		if owned && cur != nil {
+			_ = cur.Close()
+		}
+		cur, owned = r, own
+	}
+	defer setCur(nil, false)
+	refuse := func(format string, args ...any) error {
+		return fmt.Errorf("%w: path %s "+format,
+			append([]any{ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen)}, args...)...)
+	}
+	// pop drops the last resolved component. Only an expanded link's leading
+	// ".." run pops below a link, and a link that was read exists, so the
+	// directory popped to exists and is reopened from the tree root.
+	pop := func() error {
+		ends = ends[:len(ends)-1]
+		if len(ends) == 0 {
+			buf = buf[:0]
+		} else {
+			buf = buf[:ends[len(ends)-1]]
+		}
+		absent, notDir = false, ""
+		if len(buf) == 0 {
+			setCur(a.root, false)
+			return nil
+		}
+		r, err := a.root.OpenRoot(string(buf))
+		if err != nil {
+			setCur(nil, false)
+			return fmt.Errorf("%w: open %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
+		}
+		setCur(r, true)
+		return nil
+	}
 	var walk func(rel string) error
 	walk = func(rel string) error {
 		for _, c := range strings.Split(rel, "/") {
@@ -1127,39 +1195,81 @@ func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
 			case "", ".":
 				continue
 			case "..":
-				if len(stack) == 0 {
-					return fmt.Errorf("%w: path %s climbs above the tree",
-						ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen))
+				if len(ends) == 0 {
+					return refuse("climbs above the tree")
 				}
-				stack = stack[:len(stack)-1]
+				if err := pop(); err != nil {
+					return err
+				}
 				continue
 			}
-			stack = append(stack, c)
-			p := strings.Join(stack, "/")
-			fi, err := a.root.Lstat(p)
+			if len(ends) >= maxLayerEntryDepth {
+				return refuse("resolves deeper than %d components", maxLayerEntryDepth)
+			}
+			if len(ends) > 0 {
+				buf = append(buf, '/')
+			}
+			buf = append(buf, c...)
+			ends = append(ends, len(buf))
+			if len(buf) > maxLayerEntryPathLen {
+				return refuse("resolves to more than %d bytes", maxLayerEntryPathLen)
+			}
+			lookups++
+			if lookups > maxResolveLookups {
+				return refuse("needs more than %d lookups to resolve", maxResolveLookups)
+			}
+			if notDir != "" {
+				return refuse("descends into %s, which is not a directory", quoteBounded(notDir, maxLayerEntryNameLen))
+			}
+			if absent {
+				continue
+			}
+			fi, err := cur.Lstat(c)
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
+					absent = true
+					setCur(nil, false)
 					continue
 				}
-				return fmt.Errorf("%w: lstat %s: %v", ErrLayerEscapes, quoteBounded(p, maxLayerEntryNameLen), err)
+				return fmt.Errorf("%w: lstat %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
 			}
-			if fi.Mode()&fs.ModeSymlink == 0 {
+			switch {
+			case fi.Mode()&fs.ModeSymlink != 0:
+			case fi.IsDir():
+				r, err := cur.OpenRoot(c)
+				if err != nil {
+					return fmt.Errorf("%w: open %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
+				}
+				setCur(r, true)
+				continue
+			default:
+				notDir = string(buf)
+				setCur(nil, false)
 				continue
 			}
 			hops++
 			if hops > maxSymlinkHops {
-				return fmt.Errorf("%w: path %s crosses more than %d symlinks",
-					ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen), maxSymlinkHops)
+				return refuse("crosses more than %d symlinks", maxSymlinkHops)
 			}
-			t, err := a.root.Readlink(p)
+			t, err := cur.Readlink(c)
 			if err != nil {
-				return fmt.Errorf("%w: readlink %s: %v", ErrLayerEscapes, quoteBounded(p, maxLayerEntryNameLen), err)
+				return fmt.Errorf("%w: readlink %s: %v", ErrLayerEscapes, quoteBounded(string(buf), maxLayerEntryNameLen), err)
 			}
 			if path.IsAbs(t) {
-				return fmt.Errorf("%w: path %s crosses the absolute link %s",
-					ErrLayerEscapes, quoteBounded(dir, maxLayerEntryNameLen), quoteBounded(p, maxLayerEntryNameLen))
+				return refuse("crosses the absolute link %s", quoteBounded(string(buf), maxLayerEntryNameLen))
 			}
-			stack = stack[:len(stack)-1]
+			if len(t) > maxLayerEntryPathLen {
+				return refuse("crosses the link %s, whose target is over %d bytes",
+					quoteBounded(string(buf), maxLayerEntryNameLen), maxLayerEntryPathLen)
+			}
+			// Drop the link itself without reopening: cur is still the
+			// directory holding it, which is where its target starts.
+			ends = ends[:len(ends)-1]
+			if len(ends) == 0 {
+				buf = buf[:0]
+			} else {
+				buf = buf[:ends[len(ends)-1]]
+			}
 			if err := walk(t); err != nil {
 				return err
 			}
@@ -1169,5 +1279,5 @@ func (a *LayerApplier) resolvedDepth(dir string) (int, error) {
 	if err := walk(dir); err != nil {
 		return 0, err
 	}
-	return len(stack), nil
+	return len(ends), nil
 }

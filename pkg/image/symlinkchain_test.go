@@ -20,6 +20,7 @@ package image
 import (
 	"archive/tar"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -268,6 +269,84 @@ func TestLayerEntryDepthIsBounded(t *testing.T) {
 			t.Fatalf("Apply: %v", err)
 		}
 		assertReadlink(t, tree, atLimit, "..")
+	})
+}
+
+// TestClimbingLinksInADeepChainApply is the most expensive layer the caps
+// admit for the parent walk: 200 climbing symlinks at the bottom of one real
+// chain at the maxLayerEntryDepth limit, so each link's walk visits 127
+// existing directories. Every link must be accepted and created; the walk's
+// cost is bounded by construction (resolvedDepth's doc), and the repo forbids a
+// wall-clock assertion, so this pins the accept semantics only.
+func TestClimbingLinksInADeepChainApply(t *testing.T) {
+	const links = 200
+	chain := strings.Repeat("d/", maxLayerEntryDepth-1)
+	specs := make([]tarSpec, 0, links)
+	for i := range links {
+		specs = append(specs, tarSpec{name: fmt.Sprintf("%sl%d", chain, i), typ: tar.TypeSymlink, link: "../x"})
+	}
+	tree, stats, err := applyInto(t, ApplyLimits{}, specs)
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if stats.Symlinks != links {
+		t.Fatalf("Symlinks = %d, want %d", stats.Symlinks, links)
+	}
+	for _, i := range []int{0, links - 1} {
+		assertReadlink(t, tree, fmt.Sprintf("%sl%d", chain, i), "../x")
+	}
+}
+
+// TestSymlinkHopCapRefusesALongChain pins maxSymlinkHops: a parent path that
+// crosses 41 links is refused with ErrLayerEscapes by the parent walk itself,
+// before anything is created, and a 40-link chain is within the cap.
+func TestSymlinkHopCapRefusesALongChain(t *testing.T) {
+	// chain returns links p0 -> p1 -> ... -> p<n-1> -> d, all at the root.
+	chain := func(prefix string, n int) []tarSpec {
+		specs := []tarSpec{{name: "d", typ: tar.TypeDir, mode: 0o755}}
+		for i := n - 1; i >= 0; i-- {
+			next := fmt.Sprintf("%s%d", prefix, i+1)
+			if i == n-1 {
+				next = "d"
+			}
+			specs = append(specs, tarSpec{name: fmt.Sprintf("%s%d", prefix, i), typ: tar.TypeSymlink, link: next})
+		}
+		return specs
+	}
+
+	t.Run("41_hops_refused", func(t *testing.T) {
+		specs := append(chain("l", maxSymlinkHops+1), tarSpec{name: "l0/x", typ: tar.TypeSymlink, link: "y"})
+		tree, _, err := applyInto(t, ApplyLimits{}, specs)
+		if !errors.Is(err, ErrLayerEscapes) {
+			t.Fatalf("Apply error = %v, want ErrLayerEscapes", err)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("crosses more than %d symlinks", maxSymlinkHops)) {
+			t.Fatalf("Apply error = %v, want the hop cap's refusal", err)
+		}
+		if _, err := os.Lstat(filepath.Join(tree, "d", "x")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Lstat(d/x) error = %v, want not-exist: a refused entry created something", err)
+		}
+		assertLinksInside(t, tree)
+	})
+
+	t.Run("40_hops_within_the_cap", func(t *testing.T) {
+		tree, _, err := applyInto(t, ApplyLimits{}, chain("l", maxSymlinkHops))
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		root, err := os.OpenRoot(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		a, err := NewLayerApplier(root, NativeUnpackPolicy(), ApplyLimits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		depth, err := a.resolvedDepth("l0")
+		if err != nil || depth != 1 {
+			t.Fatalf("resolvedDepth(l0) = %d, %v; want 1, nil", depth, err)
+		}
 	})
 }
 
