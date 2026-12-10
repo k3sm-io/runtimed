@@ -3552,6 +3552,26 @@ func podXcrunDB(dataVol string) string { return filepath.Join(podTmpDir(dataVol)
 // opening that read.
 const developerDirEnv = "DEVELOPER_DIR"
 
+// defaultPathEnvValue is the PATH (pathEnv) containerEnv gives a container
+// whose environment carries none: containerd's default for a Unix container
+// whose image sets no PATH (its oci DefaultPathEnv), so a pod spec behaves as
+// it does on any other node. The value is kept for parity with containerd,
+// not chosen for this host: on a native pod /usr/local/sbin and /usr/local/bin
+// are the real host directories, so they take precedence over /usr/bin.
+//
+// Why it matters on this node class: an `image: native` container, and an
+// image whose config names no PATH, used to start with no PATH at all. A
+// shell papers over that for its own lookups (bash falls back to a built-in
+// search path but does not export it), so the gap shows up one process down:
+// SwiftPM runs `codesign` by name as the last step of `swift build` and failed
+// with "unable to spawn process 'codesign' (No such file or directory)" after
+// every compile and link had succeeded.
+//
+// Spec beats injection, as for every variable here: a container or image that
+// sets PATH keeps it. A pod with the Xcode toolchain grant gets xcodeEnv's
+// developer-dir-first PATH (xcodePodPath) instead of this one.
+const defaultPathEnvValue = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 // podModuleCacheDir is the pod's own clang module cache, one subdirectory of
 // the pod temp dir. It is derived from the data volume rather than from the
 // container's $TMPDIR, so a container that names its own temp directory still
@@ -3610,6 +3630,10 @@ func provisionPodTmpDir(dataVol string) error {
 // annotation). DYLD_INSERT_LIBRARIES is appended last so an explicit container
 // env can override it (rare). A container that sets DYLD_INSERT_LIBRARIES itself
 // opts out of both shims.
+//
+// PATH is given containerd's default (defaultPathEnvValue) when the base names
+// none, on the same spec-beats-injection terms; a pod with the Xcode toolchain
+// grant gets xcodeEnv's PATH instead.
 //
 // TMPDIR and CLANG_MODULE_CACHE_PATH are each injected only when the base does
 // not already carry that name, so a container that names its own temp directory
@@ -3679,6 +3703,11 @@ func (r *Runtime) containerEnv(box *runtimev1.PodBox, c *runtimev1.Container, ba
 	// were made for. Runtime-owned: a spec value is dropped below.
 	if sfx, ok := r.podUserDirLinksReady(box); ok && r.containerRunsAsUserDirsUID(box, c) {
 		env = append(env, userDirSuffixEnv+"="+sfx)
+	}
+	// containerd's default search path, for a container that names none. An
+	// Xcode pod's PATH comes from xcodeEnv below.
+	if !envHasName(base, pathEnv) && box.GetSandboxProfile().GetXcodeToolchainDir() == "" {
+		env = append(env, pathEnv+"="+defaultPathEnvValue)
 	}
 	// The developer dir the profile granted. The field was validated by
 	// sandbox.Generate earlier in this same createPod (a value that would not
