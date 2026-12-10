@@ -184,3 +184,82 @@ func TestResolvedDepthClosesItsRoots(t *testing.T) {
 		t.Fatalf("open descriptors grew from %d to %d over %d walks: the walk leaks roots", before, after, walks)
 	}
 }
+
+// TestResolvedDepthRefusals pins each remaining refusal of the parent walk
+// through a whole Apply: the entry is refused with the named sentinel and
+// nothing is created for it.
+func TestResolvedDepthRefusals(t *testing.T) {
+	sym := func(name, link string) tarSpec { return tarSpec{name: name, typ: tar.TypeSymlink, link: link} }
+
+	t.Run("descent_into_a_non_directory", func(t *testing.T) {
+		tree, _, err := applyInto(t, ApplyLimits{}, []tarSpec{
+			{name: "f", data: "x"},
+			sym("f/x/l", "y"),
+		})
+		if !errors.Is(err, ErrLayerEscapes) || !strings.Contains(err.Error(), "which is not a directory") {
+			t.Fatalf("Apply error = %v, want ErrLayerEscapes for the descent into f", err)
+		}
+		if fi, err := os.Lstat(filepath.Join(tree, "f")); err != nil || !fi.Mode().IsRegular() {
+			t.Fatalf("Lstat(f) = %v, %v; want the regular file untouched", fi, err)
+		}
+	})
+
+	t.Run("absolute_link_in_the_parent", func(t *testing.T) {
+		// A native layer cannot create an absolute link, so it is planted on
+		// disk, as a tree carried over from elsewhere would hold it.
+		tree, a := resolveFixture(t, nil)
+		if err := os.Symlink("/", filepath.Join(tree, "abs")); err != nil {
+			t.Fatal(err)
+		}
+		err := a.Apply(context.Background(), bytes.NewReader(buildTar(t, []tarSpec{sym("abs/x/l", "y")})))
+		if !errors.Is(err, ErrLayerEscapes) || !strings.Contains(err.Error(), "crosses the absolute link") {
+			t.Fatalf("Apply error = %v, want ErrLayerEscapes for the absolute link", err)
+		}
+	})
+
+	t.Run("link_target_over_the_path_limit", func(t *testing.T) {
+		long := strings.Repeat("t/", maxLayerEntryPathLen/2) + "x"
+		// As an entry, the target is refused before the parent walk runs.
+		tree, _, err := applyInto(t, ApplyLimits{}, []tarSpec{sym("l", long)})
+		if !errors.Is(err, ErrLayerMalformed) {
+			t.Fatalf("Apply error = %v, want ErrLayerMalformed", err)
+		}
+		if _, err := os.Lstat(filepath.Join(tree, "l")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Lstat(l) error = %v, want not-exist", err)
+		}
+		// On disk, the walk refuses such a link itself. APFS and Linux both
+		// cap a stored target below this length, so where the filesystem
+		// refuses to store one the check is unreachable defence in depth.
+		tree, a := resolveFixture(t, nil)
+		if err := os.Symlink(long, filepath.Join(tree, "long")); err != nil {
+			t.Skipf("this filesystem cannot store a %d-byte link target (%v)", len(long), err)
+		}
+		_, err = a.resolvedDepth("long")
+		if !errors.Is(err, ErrLayerEscapes) || !strings.Contains(err.Error(), "whose target is over") {
+			t.Fatalf("resolvedDepth(long) error = %v, want ErrLayerEscapes for the target length", err)
+		}
+	})
+
+	t.Run("resolved_path_over_the_path_limit", func(t *testing.T) {
+		// The link's target (803 bytes) and the spelled name below it (3377
+		// bytes) are each under maxLayerEntryPathLen; the path they resolve to
+		// together is not. Every component stays under NAME_MAX.
+		comp := func(c byte, n int) string { return strings.Repeat(string(c), n) }
+		target := strings.Join([]string{comp('a', 200), comp('b', 200), comp('c', 200), comp('d', 200)}, "/")
+		below := make([]string, 14)
+		for i := range below {
+			below[i] = comp(byte('e'+i), 240)
+		}
+		name := "l/" + strings.Join(below, "/") + "/s"
+		if len(name) > maxLayerEntryPathLen || len(target)+len(name) <= maxLayerEntryPathLen {
+			t.Fatalf("fixture sizes: name %d, target %d", len(name), len(target))
+		}
+		tree, _, err := applyInto(t, ApplyLimits{}, []tarSpec{sym("l", target), sym(name, "y")})
+		if !errors.Is(err, ErrLayerEscapes) || !strings.Contains(err.Error(), "resolves to more than") {
+			t.Fatalf("Apply error = %v, want ErrLayerEscapes for the resolved length", err)
+		}
+		if _, err := os.Lstat(filepath.Join(tree, comp('a', 200))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Lstat(%.8s...) error = %v, want not-exist: a refused entry created something", comp('a', 200), err)
+		}
+	})
+}
