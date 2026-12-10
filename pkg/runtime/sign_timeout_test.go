@@ -21,11 +21,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"k3sm.io/runtimed/pkg/image"
 
@@ -262,14 +266,17 @@ func TestGateSignatureSignTimeout(t *testing.T) {
 // at once; a sign appends a marker to its target (the staged copy), so a staged
 // copy leaking into place would change the original's bytes, then writes
 // codesign's own temp beside it, as the real tool does before its rename, and
-// hangs until it is killed.
+// hangs until it is killed. Before it hangs it appends its pid (which, after
+// the exec, is the sleep's) to $K3SM_FAKE_CODESIGN_PIDS, so the test can kill
+// it if it is somehow still running when the test ends.
 const fakeCodesign = `#!/bin/sh
 case "$1" in
 -s)
 	for a; do last=$a; done
 	printf +signed >> "$last"
 	printf partial > "$last.cstemp"
-	exec /bin/sleep 30
+	printf '%s\n' "$$" >> "$K3SM_FAKE_CODESIGN_PIDS"
+	exec /bin/sleep 60
 	;;
 *)
 	exit 1
@@ -278,13 +285,29 @@ esac
 `
 
 // stubCodesignPath makes PATH hold only a directory with fakeCodesign in it.
+// When the test ends it kills every fake codesign still running. The gate kills
+// and waits for each one before it returns, so this only matters when a test
+// fails part-way.
 func stubCodesignPath(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "codesign"), []byte(fakeCodesign), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	pids := filepath.Join(dir, "pids")
 	t.Setenv("PATH", dir)
+	t.Setenv("K3SM_FAKE_CODESIGN_PIDS", pids)
+	t.Cleanup(func() {
+		b, err := os.ReadFile(pids)
+		if err != nil {
+			return // no fake codesign got as far as hanging
+		}
+		for _, f := range strings.Fields(string(b)) {
+			if pid, err := strconv.Atoi(f); err == nil && pid > 0 && unix.Kill(pid, 0) == nil {
+				_ = unix.Kill(pid, unix.SIGKILL) // best effort cleanup
+			}
+		}
+	})
 }
 
 // TestGateSignatureHungSignLeavesNoStagedFile drives the production ADHOC_OK
@@ -295,10 +318,13 @@ func stubCodesignPath(t *testing.T) {
 // directory holds no staged copy and no codesign temp, and the binary is
 // byte-identical and still the same inode at its name. Both cases first see the
 // fake codesign's temp, so the sign is proven under way before it is ended.
+//
+// The fake codesign is a real process, so the bound is wall-clock and generous:
+// half the long deadline, which itself is half the fake's sleep.
 func TestGateSignatureHungSignLeavesNoStagedFile(t *testing.T) {
 	// The sign deadline leaves the fake codesign's shell time to start.
 	const signTimeout = 2 * time.Second
-	const longTimeout = 10 * time.Second
+	const longTimeout = 30 * time.Second
 	// Half the long deadline: a sign bounded by it fails the elapsed bound.
 	const bound = longTimeout / 2
 	cases := []struct {
