@@ -464,14 +464,14 @@ func TestExecGateCancelStaysContextError(t *testing.T) {
 
 			select {
 			case <-signer.entered:
-			case <-time.After(10 * time.Second):
+			case <-failsafe(t, 10*time.Second):
 				t.Fatal("the signature check was never entered")
 			}
 			cancel()
 			var err error
 			select {
 			case err = <-errc:
-			case <-time.After(10 * time.Second):
+			case <-failsafe(t, 10*time.Second):
 				t.Fatal("Exec did not return after its context was cancelled")
 			}
 			if status.Code(err) != codes.Canceled {
@@ -508,4 +508,14 @@ func TestExecGateTimeoutNeverRunsBinary(t *testing.T) {
 	if n := signer.signs.Load(); n != 0 {
 		t.Errorf("a timed-out check led to %d signs", n)
 	}
+}
+
+// failsafe returns a channel that fires after d, a hang guard for a select whose
+// other arms are driven by signals, not by the clock. The timer is stopped with
+// the test.
+func failsafe(t *testing.T, d time.Duration) <-chan time.Time {
+	t.Helper()
+	tm := time.NewTimer(d)
+	t.Cleanup(func() { tm.Stop() })
+	return tm.C
 }

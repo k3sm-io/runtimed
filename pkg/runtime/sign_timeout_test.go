@@ -367,6 +367,8 @@ func TestGateSignatureHungSignLeavesNoStagedFile(t *testing.T) {
 			watched := make(chan struct{})
 			go func() {
 				defer close(watched)
+				poll := time.NewTicker(5 * time.Millisecond)
+				defer poll.Stop()
 				for {
 					if m, _ := filepath.Glob(filepath.Join(staging, "*.cstemp")); len(m) > 0 {
 						sawTemp.Store(true)
@@ -379,7 +381,7 @@ func TestGateSignatureHungSignLeavesNoStagedFile(t *testing.T) {
 					select {
 					case <-stop:
 						return
-					case <-time.After(5 * time.Millisecond):
+					case <-poll.C:
 					}
 				}
 			}()
