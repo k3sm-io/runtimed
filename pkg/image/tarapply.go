@@ -1050,7 +1050,9 @@ func isLayerRootEntry(name string) bool {
 // Given both, a link lands at depth(real parent) - ups >= 0 and only descends
 // from there; any link met while descending was admitted under the same rule, so
 // no chain can reach above the tree. The Linux dialect keeps the lexical check
-// alone (it is out of scope here and chroots the guest).
+// alone: this package does not chroot anything, and that dialect relies on the
+// in-guest chroot to resolve its links. That no host-side code follows such a
+// link is a separate guarantee (B1561).
 func symlinkTargetContained(name, target string, linux bool) error {
 	if target == "" {
 		return fmt.Errorf("%w: symlink %s has an empty target",
