@@ -21,8 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // SignatureCheckTimeout bounds ONE signature check: a single codesign --verify,
@@ -88,19 +92,41 @@ func WithSignatureDeadline(ctx context.Context, d time.Duration, fn func(context
 }
 
 // runTool runs one signature tool invocation under the deadline d. stdout and
-// stderr may be nil, or the same writer. On the deadline the child is killed
-// (cmd.Cancel) and Wait gives up on its pipes after toolWaitDelay
-// (cmd.WaitDelay), so neither the child nor a grandchild holding its output can
-// keep the call alive. The result is classified by WithSignatureDeadline.
+// stderr may be nil, or the same writer. The result is classified by
+// WithSignatureDeadline.
+//
+// The tool is started as the leader of its own process group (Setpgid), and on
+// the deadline or a cancelled ctx the WHOLE group is killed (killToolGroup), so
+// a helper the tool forked dies with it instead of running on, and possibly
+// writing a sign temp, after the call has returned. Wait then gives up on the
+// output pipes after toolWaitDelay (cmd.WaitDelay): that bounds the call even
+// when a descendant left the group (setsid or setpgid of its own) and still
+// holds a pipe, which the group kill cannot reach.
 func runTool(ctx context.Context, d time.Duration, stdout, stderr io.Writer, name string, args ...string) error {
 	return WithSignatureDeadline(ctx, d, func(ctx context.Context) error {
 		cmd := commandContext(ctx, name, args...)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
-		cmd.Cancel = func() error { return cmd.Process.Kill() }
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return killToolGroup(cmd.Process.Pid) }
 		cmd.WaitDelay = toolWaitDelay
 		return cmd.Run()
 	})
+}
+
+// killToolGroup sends SIGKILL to the process group led by pid, the tool started
+// with Setpgid, so the group id is the tool's pid. A group that is already gone
+// is reported as os.ErrProcessDone, which exec.Cmd treats as "nothing to
+// cancel". The group exists for as long as the unreaped leader does, and only
+// Wait (which runs after Cancel) reaps it, so the id cannot have been reused.
+func killToolGroup(pid int) error {
+	if err := unix.Kill(-pid, unix.SIGKILL); err != nil {
+		if errors.Is(err, unix.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return fmt.Errorf("kill process group %d: %w", pid, err)
+	}
+	return nil
 }
 
 // toolAborted reports whether err means the tool was stopped rather than

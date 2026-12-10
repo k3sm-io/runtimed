@@ -372,9 +372,10 @@ const codesignTempSuffix = ".cstemp"
 // returns an error that could replace the one being reported; a removal that
 // fails is logged at Warn, and a file that is already gone is not a failure.
 //
-// LIMIT. The sign tool is killed as one process and the wait returns after a
-// short delay, so a helper of it that outlives the kill could write its temp
-// again after this removal. Such a file stays inside the private staging
+// LIMIT. The sign tool's whole process group is killed (runTool), but a helper
+// that left that group outlives the kill, and the wait returns after a short
+// delay without it, so such a helper could write its temp again after this
+// removal. Such a file stays inside the private staging
 // directory until the startup sweep (SweepSignStaging) removes it. The original
 // is never touched, because the rename into place happens only on success.
 func removeSignTemps(stage *os.File, base string) {

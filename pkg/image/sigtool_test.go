@@ -72,8 +72,8 @@ func (s *toolStub) names() []string {
 // testToolTimeout (the sign deadline is testLongTimeout), restoring all of it
 // when the test ends. When the test ends it also reaps every stub command that
 // was started and never waited for: runTool always waits, so this only matters
-// when a test fails part-way, and then it keeps a stub from outliving the
-// test.
+// when a test fails part-way, and then it keeps a stub's process group from
+// outliving the test.
 func stubTools(t *testing.T, stub func(ctx context.Context) *exec.Cmd) *toolStub {
 	t.Helper()
 	rec := &toolStub{}
@@ -115,9 +115,10 @@ func sleeper(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(ctx, "/bin/sleep", testStubSleep)
 }
 
-// pipeHolder is a stub whose own child outlives it holding the output pipe: the
-// shell forks sleep (the trailing ":" stops it exec'ing sleep in place), so
-// killing the shell leaves the pipe open and only WaitDelay ends the Wait.
+// pipeHolder is a stub whose own child holds the output pipe: the shell forks
+// sleep (the trailing ":" stops it exec'ing sleep in place), so killing the
+// shell alone would leave the pipe open. The child stays in the tool's process
+// group, so the group kill ends it too.
 func pipeHolder(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(ctx, "/bin/sh", "-c", "/bin/sleep "+testStubSleep+"; :")
 }
@@ -193,8 +194,9 @@ func TestSignatureToolTimeoutSign(t *testing.T) {
 }
 
 // TestSignatureToolWrapperKillsPipeHolder runs the real wrapper with output
-// captured and a stub whose grandchild keeps the pipe: cmd.Cancel kills the
-// child and cmd.WaitDelay stops Wait from blocking on the pipe.
+// captured and a stub whose child keeps the pipe: the call is still bounded by
+// the deadline. (TestSignatureToolWaitDelayBoundsDetachedPipeHolder covers a
+// holder outside the group, which only cmd.WaitDelay can bound.)
 func TestSignatureToolWrapperKillsPipeHolder(t *testing.T) {
 	stubTools(t, pipeHolder)
 	start := time.Now()
