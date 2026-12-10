@@ -1102,9 +1102,17 @@ func symlinkTargetContained(name, target string, linux bool) error {
 }
 
 // maxSymlinkHops bounds the links resolvedDepth expands for one parent path. A
-// longer chain is refused (fail closed) rather than followed. It matches Linux
-// MAXSYMLINKS.
-const maxSymlinkHops = 40
+// longer chain is refused (fail closed) rather than followed.
+//
+// It is os.Root's own per-path link limit (rootMaxSymlinks in the standard
+// library), not Linux MAXSYMLINKS (40). Every operation that creates the entry
+// (ensureParent, replace, Symlink) resolves the same parent through the same
+// os.Root, which fails with a bare ELOOP once a path crosses more than eight
+// links. A higher cap here would only move the refusal of a 9-40 link parent
+// to ensureParent, where it surfaces as an untyped mkdir error; at the same
+// bound the parent walk refuses it first, with ErrLayerEscapes, and nothing is
+// created. No parent the creation step could have used is refused.
+const maxSymlinkHops = 8
 
 // maxResolveLookups bounds the Lstat calls one resolvedDepth call may make: at
 // most maxLayerEntryDepth named components for the parent itself and for each
