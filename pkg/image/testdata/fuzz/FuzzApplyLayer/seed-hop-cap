@@ -1,0 +1,2 @@
+go test fuzz v1
+string("d|\nl40|d\nl39|l40\nl38|l39\nl37|l38\nl36|l37\nl35|l36\nl34|l35\nl33|l34\nl32|l33\nl31|l32\nl30|l31\nl29|l30\nl28|l29\nl27|l28\nl26|l27\nl25|l26\nl24|l25\nl23|l24\nl22|l23\nl21|l22\nl20|l21\nl19|l20\nl18|l19\nl17|l18\nl16|l17\nl15|l16\nl14|l15\nl13|l14\nl12|l13\nl11|l12\nl10|l11\nl9|l10\nl8|l9\nl7|l8\nl6|l7\nl5|l6\nl4|l5\nl3|l4\nl2|l3\nl1|l2\nl0|l1\nl0/x|y")

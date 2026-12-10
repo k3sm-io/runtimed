@@ -99,6 +99,25 @@ func TestXcodePodEnvDefaults(t *testing.T) {
 	}
 }
 
+// TestXcodePodPathIsOneEntry: an Xcode-grant pod whose base env names no PATH
+// ends with exactly one PATH entry, xcodeEnv's developer-dir-first value, not
+// that value plus containerd's default.
+func TestXcodePodPathIsOneEntry(t *testing.T) {
+	stubUserName(t, "_k3sm")
+	env, _ := xcodePodLaunchEnv(t, "pod-xpath", func(b *runtimev1.PodBox) {
+		b.GetContainers()[0].Env = nil
+	})
+	var paths []string
+	for _, e := range env {
+		if k, v, _ := strings.Cut(e, "="); k == pathEnv {
+			paths = append(paths, v)
+		}
+	}
+	if want := xcodePodPath(testDevDir); len(paths) != 1 || paths[0] != want {
+		t.Errorf("PATH entries = %q, want exactly [%q]", paths, want)
+	}
+}
+
 // TestXcodePodEnvSpecWins: a name the spec sets is kept, once, and
 // CFFIXED_USER_HOME follows the spec's HOME, since that is the home the
 // workload chose and Xcode must see the same one.
@@ -128,7 +147,8 @@ func TestXcodePodEnvSpecWins(t *testing.T) {
 }
 
 // TestNonXcodePodGetsNoXcodeDefaults is the negative half: a pod without the
-// grant gets no home, no Xcode variables and no home directory.
+// grant gets no home, no Xcode variables and no home directory. Its PATH is
+// containerd's default, not the developer-dir-first Xcode one.
 func TestNonXcodePodGetsNoXcodeDefaults(t *testing.T) {
 	stubUserName(t, "_k3sm")
 	sp := &mcProbeSpawner{}
@@ -136,10 +156,16 @@ func TestNonXcodePodGetsNoXcodeDefaults(t *testing.T) {
 	box := hostBinBox(rt, "pod-xnone")
 	mustCreatePod(t, rt, box)
 	spec, _, _ := sp.last()
-	for _, name := range []string{homeEnv, cfFixedHomeEnv, userEnv, logNameEnv, pathEnv} {
+	for _, name := range []string{homeEnv, cfFixedHomeEnv, userEnv, logNameEnv} {
 		if v, has := envValue(spec.Env, name); has {
 			t.Errorf("%s=%q is in the launch env of a pod with no xcode_toolchain_dir", name, v)
 		}
+	}
+	if got := mustEnvValue(t, spec.Env, pathEnv); got != defaultPathEnvValue {
+		t.Errorf("%s = %q in a pod with no xcode_toolchain_dir, want containerd's default %q", pathEnv, got, defaultPathEnvValue)
+	}
+	if n := countName(spec.Env, pathEnv); n != 1 {
+		t.Errorf("%s appears %d times, want 1", pathEnv, n)
 	}
 	if _, err := os.Stat(podHomeDir(box.GetSandboxProfile().GetDataVolumePath())); !os.IsNotExist(err) {
 		t.Errorf("a pod with no grant has a home dir (stat err %v)", err)

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("d|\nl8|d\nl7|l8\nl6|l7\nl5|l6\nl4|l5\nl3|l4\nl2|l3\nl1|l2\nl0|l1\nl0/x|y")

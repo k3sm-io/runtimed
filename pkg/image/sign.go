@@ -17,12 +17,13 @@ limitations under the License.
 package image
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -121,11 +122,7 @@ func CheckSignaturePolicy(ctx context.Context, insp SignatureInspector, policy r
 func AdHocSign(ctx context.Context, path string) error {
 	// -s - : ad-hoc identity. -f : replace any existing signature. No -o options
 	// => no hardened runtime, no library validation (both block DYLD insert).
-	cmd := exec.CommandContext(ctx, "codesign", "-s", "-", "-f", path)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("ad-hoc sign %s: %w: %s", path, err, string(out))
-	}
-	return nil
+	return runSign(ctx, path, "-s", "-", "-f", path)
 }
 
 // ErrSignTarget reports that a binary to be ad-hoc signed does not resolve to a
@@ -217,8 +214,10 @@ func (c *Cache) SignStagingDir() string {
 // identifier equal to the resolved file's base name, because codesign otherwise
 // derives the identifier from the temp file's name. It is flushed with
 // F_FULLFSYNC before the rename and the parent directory is fsynced after it. On
-// any error before the rename the temp file is removed and the original is left
-// exactly as it was.
+// any error before the rename, a sign killed at its deadline or by a cancelled
+// ctx included, the temp file and codesign's own temp beside it are removed
+// best effort (removeSignTemps, which states the limit) and the original is
+// left exactly as it was.
 func AdHocSignByReplace(ctx context.Context, staging, root, target string) error {
 	return signByReplace(ctx, staging, root, target, codesignAs, nil)
 }
@@ -227,9 +226,17 @@ func AdHocSignByReplace(ctx context.Context, staging, root, target string) error
 // flags as AdHocSign. It is only ever pointed at a temp file in the private
 // staging directory.
 func codesignAs(ctx context.Context, path, ident string) error {
-	cmd := exec.CommandContext(ctx, "codesign", "-s", "-", "-f", "-i", ident, path)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("ad-hoc sign %s: %w: %s", path, err, string(out))
+	return runSign(ctx, path, "-s", "-", "-f", "-i", ident, path)
+}
+
+// runSign runs one codesign signing invocation on path under the per-file sign
+// deadline (signTimeout). A timeout surfaces as ErrSignatureCheckTimeout and a
+// cancellation as the caller's context error; either way the tool's output is
+// attached as text.
+func runSign(ctx context.Context, path string, args ...string) error {
+	var out bytes.Buffer
+	if err := runTool(ctx, signTimeout, &out, &out, "codesign", args...); err != nil {
+		return fmt.Errorf("ad-hoc sign %s: %w: %s", path, err, out.String())
 	}
 	return nil
 }
@@ -308,7 +315,9 @@ func signByReplace(ctx context.Context, staging, root, target string, sign signF
 	defer func() {
 		if err != nil && !renamed {
 			_ = tmp.Close() // already failing; the temp is removed next
-			_ = os.Remove(tmpPath)
+			// stage is still open: its Close was deferred earlier, so it
+			// runs after this one.
+			removeSignTemps(stage, filepath.Base(tmpPath))
 		}
 	}()
 
@@ -348,6 +357,34 @@ func signByReplace(ctx context.Context, staging, root, target string, sign signF
 		return fmt.Errorf("sign %s: fsync parent dir: %w", target, err)
 	}
 	return nil
+}
+
+// codesignTempSuffix is the suffix codesign gives the file it writes the signed
+// image into, beside the file it signs, before renaming it over that file. A
+// codesign killed at its deadline, or by a cancelled caller, can leave that
+// file behind in the staging directory.
+const codesignTempSuffix = ".cstemp"
+
+// removeSignTemps removes, best effort, what a failed sign left in the staging
+// directory: the staged copy named base and codesign's own temp beside it. Both
+// are unlinked relative to stage, the open staging directory descriptor, the
+// same one the success path renames from. It runs on an error path, so it never
+// returns an error that could replace the one being reported; a removal that
+// fails is logged at Warn, and a file that is already gone is not a failure.
+//
+// LIMIT. The sign tool's whole process group is killed (runTool), but a helper
+// that left that group outlives the kill, and the wait returns after a short
+// delay without it, so such a helper could write its temp again after this
+// removal. Such a file stays inside the private staging
+// directory until the startup sweep (SweepSignStaging) removes it. The original
+// is never touched, because the rename into place happens only on success.
+func removeSignTemps(stage *os.File, base string) {
+	for _, name := range []string{base, base + codesignTempSuffix} {
+		if err := unix.Unlinkat(int(stage.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+			slog.Warn("image: removing a staged sign file failed; the startup sweep removes it",
+				"path", filepath.Join(stage.Name(), name), "error", err)
+		}
+	}
 }
 
 // openStaging creates staging (0700) if needed and opens it without following a

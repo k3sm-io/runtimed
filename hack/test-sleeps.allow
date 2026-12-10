@@ -3,7 +3,7 @@
 # The seeded deadlines are staggered by package, one package a week, so they do
 # not all expire together. Fixing a test means deleting its entry and lowering
 # the count; adding an entry means raising it, in the same reviewed change.
-# count: 106
+# count: 108
 internal/execshim/ring_test.go:time.After seeded 2026-10-29, predates the lint 2027-01-04
 internal/execshim/ring_test.go:time.Sleep seeded 2026-10-29, predates the lint 2027-01-04
 pkg/crilog/writer_test.go:time.Sleep seeded 2026-10-29, predates the lint 2027-01-11
@@ -24,6 +24,8 @@ pkg/guestinit/reaper_test.go:time.Sleep seeded 2026-10-29, predates the lint 202
 pkg/guestinit/sidecar_test.go:time.After seeded 2026-10-29, predates the lint 2027-02-01
 pkg/guestinit/stopcontainer_test.go:time.After seeded 2026-10-29, predates the lint 2027-02-01
 pkg/image/indexcommit_test.go:time.Sleep seeded 2026-10-29, predates the lint 2027-02-08
+pkg/image/sign_staging_cleanup_test.go:time.Sleep polls for a marker written by a real stub codesign child process before cancelling 2027-02-08
+pkg/image/sigtool_group_test.go:time.Sleep polls real child pids (pid file, process-group kill, exit) and parks the stub tool until killed 2027-02-08
 pkg/runtime/attach_test.go:time.Sleep seeded 2026-10-29, predates the lint 2027-02-15
 pkg/runtime/attachstartedat_test.go:time.Sleep seeded 2026-10-29, predates the lint 2027-02-15
 pkg/runtime/childreport_test.go:time.After seeded 2026-10-29, predates the lint 2027-02-15

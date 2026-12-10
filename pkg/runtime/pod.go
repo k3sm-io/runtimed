@@ -1989,7 +1989,7 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	// signing, before exec. A host binary is never ad-hoc re-signed
 	// (hostBinary).
 	if err := r.gateSignature(ctx, p.box.GetSignaturePolicy(), rootfs, gatePath, rb.hostBinary); err != nil {
-		return nil, runtimev1.FailureReason_FAILURE_REASON_SIGNATURE_REJECTED, err
+		return nil, signatureFailureReason(err), err
 	}
 
 	// Resolve the container's securityContext identity plus the pod's rlimit plan
@@ -2605,27 +2605,74 @@ func (r *Runtime) recomputePhaseLocked(p *pod) {
 //
 // Both Sign and Check errors are returned wrapped (ErrSignatureRejected /
 // ErrPolicyUnspecified), which the caller maps to SIGNATURE_REJECTED.
+//
+// DEADLINES. ctx is the pod-lifetime context, which no request can cancel, and
+// the signature tools block for minutes when the system policy daemon is down.
+// So every Check runs under signatureCheckTimeout and the Sign under
+// signatureSignTimeout (image.WithSignatureDeadline). A timeout is not a
+// verdict: the gate returns image.ErrSignatureCheckTimeout at once — no Sign, no
+// re-check, under every policy — and the caller reports it as retryable
+// (signatureFailureReason). A cancelled ctx likewise stops the gate before any
+// Sign.
 func (r *Runtime) gateSignature(ctx context.Context, policy runtimev1.SignaturePolicy, rootfs, path string, hostBinary bool) error {
 	if hostBinary {
 		// Already signed + read-only: verify the existing signature, never re-sign.
-		return r.signer.Check(ctx, policy, path)
+		return r.checkSignature(ctx, policy, path)
 	}
 	if policy == runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK {
 		// Already valid: return without signing — this is the clone-preserving path
 		// (see the ADHOC_OK bullet above). A check that fails for a reason other than
 		// an absent signature (a codesign tool failure) also falls through to sign +
-		// re-check, which surfaces the underlying error rather than hiding it.
-		if err := r.signer.Check(ctx, policy, path); err == nil {
+		// re-check, which surfaces the underlying error rather than hiding it. A
+		// check that timed out or was cancelled did not answer, so it is returned
+		// as is and never answered with a Sign.
+		err := r.checkSignature(ctx, policy, path)
+		if err == nil {
 			return nil
 		}
-		if err := r.signer.Sign(ctx, rootfs, path); err != nil {
+		if errors.Is(err, image.ErrSignatureCheckTimeout) || ctx.Err() != nil {
+			return err
+		}
+		err = image.WithSignatureDeadline(ctx, signatureSignTimeout, func(ctx context.Context) error {
+			return r.signer.Sign(ctx, rootfs, path)
+		})
+		if err != nil {
 			return fmt.Errorf("ad-hoc sign %s: %w", path, err)
 		}
-		return r.signer.Check(ctx, policy, path)
+		return r.checkSignature(ctx, policy, path)
 	}
 	// require-signed / require-notarized / unspecified: check the as-pulled binary;
 	// do not ad-hoc sign (no silent downgrade).
-	return r.signer.Check(ctx, policy, path)
+	return r.checkSignature(ctx, policy, path)
+}
+
+// signatureCheckTimeout and signatureSignTimeout bound one Signer.Check and one
+// Signer.Sign in gateSignature. The image package's exported values are the
+// single source; these are variables only so tests can shorten them. The default
+// signer's codesign tool already runs under the same deadlines inside pkg/image,
+// so for it the inner bound fires first or at the same time; this outer layer
+// exists because it bounds any Signer, including one that is not that tool.
+var (
+	signatureCheckTimeout = image.SignatureCheckTimeout
+	signatureSignTimeout  = image.SignatureSignTimeout
+)
+
+// checkSignature runs one Signer.Check under signatureCheckTimeout.
+func (r *Runtime) checkSignature(ctx context.Context, policy runtimev1.SignaturePolicy, path string) error {
+	return image.WithSignatureDeadline(ctx, signatureCheckTimeout, func(ctx context.Context) error {
+		return r.signer.Check(ctx, policy, path)
+	})
+}
+
+// signatureFailureReason classifies a gateSignature failure. A signature tool
+// that timed out gave no verdict, so it is IMAGE_PULL — the container-class,
+// RETRYABLE bucket (see resolveFailureReason) — and never the terminal
+// SIGNATURE_REJECTED; every other gate failure is a rejection.
+func signatureFailureReason(err error) runtimev1.FailureReason {
+	if errors.Is(err, image.ErrSignatureCheckTimeout) {
+		return runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL
+	}
+	return runtimev1.FailureReason_FAILURE_REASON_SIGNATURE_REJECTED
 }
 
 // NativeImage is the k3sm HostProcess sentinel image reference
@@ -3552,6 +3599,26 @@ func podXcrunDB(dataVol string) string { return filepath.Join(podTmpDir(dataVol)
 // opening that read.
 const developerDirEnv = "DEVELOPER_DIR"
 
+// defaultPathEnvValue is the PATH (pathEnv) containerEnv gives a container
+// whose environment carries none: containerd's default for a Unix container
+// whose image sets no PATH (its oci DefaultPathEnv), so a pod spec behaves as
+// it does on any other node. The value is kept for parity with containerd,
+// not chosen for this host: on a native pod /usr/local/sbin and /usr/local/bin
+// are the real host directories, so they take precedence over /usr/bin.
+//
+// Why it matters on this node class: an `image: native` container, and an
+// image whose config names no PATH, used to start with no PATH at all. A
+// shell papers over that for its own lookups (bash falls back to a built-in
+// search path but does not export it), so the gap shows up one process down:
+// SwiftPM runs `codesign` by name as the last step of `swift build` and failed
+// with "unable to spawn process 'codesign' (No such file or directory)" after
+// every compile and link had succeeded.
+//
+// Spec beats injection, as for every variable here: a container or image that
+// sets PATH keeps it. A pod with the Xcode toolchain grant gets xcodeEnv's
+// developer-dir-first PATH (xcodePodPath) instead of this one.
+const defaultPathEnvValue = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 // podModuleCacheDir is the pod's own clang module cache, one subdirectory of
 // the pod temp dir. It is derived from the data volume rather than from the
 // container's $TMPDIR, so a container that names its own temp directory still
@@ -3610,6 +3677,10 @@ func provisionPodTmpDir(dataVol string) error {
 // annotation). DYLD_INSERT_LIBRARIES is appended last so an explicit container
 // env can override it (rare). A container that sets DYLD_INSERT_LIBRARIES itself
 // opts out of both shims.
+//
+// PATH is given containerd's default (defaultPathEnvValue) when the base names
+// none, on the same spec-beats-injection terms; a pod with the Xcode toolchain
+// grant gets xcodeEnv's PATH instead.
 //
 // TMPDIR and CLANG_MODULE_CACHE_PATH are each injected only when the base does
 // not already carry that name, so a container that names its own temp directory
@@ -3679,6 +3750,11 @@ func (r *Runtime) containerEnv(box *runtimev1.PodBox, c *runtimev1.Container, ba
 	// were made for. Runtime-owned: a spec value is dropped below.
 	if sfx, ok := r.podUserDirLinksReady(box); ok && r.containerRunsAsUserDirsUID(box, c) {
 		env = append(env, userDirSuffixEnv+"="+sfx)
+	}
+	// containerd's default search path, for a container that names none. An
+	// Xcode pod's PATH comes from xcodeEnv below.
+	if !envHasName(base, pathEnv) && box.GetSandboxProfile().GetXcodeToolchainDir() == "" {
+		env = append(env, pathEnv+"="+defaultPathEnvValue)
 	}
 	// The developer dir the profile granted. The field was validated by
 	// sandbox.Generate earlier in this same createPod (a value that would not
