@@ -3555,7 +3555,9 @@ const developerDirEnv = "DEVELOPER_DIR"
 // defaultPathEnvValue is the PATH (pathEnv) containerEnv gives a container
 // whose environment carries none: containerd's default for a Unix container
 // whose image sets no PATH (its oci DefaultPathEnv), so a pod spec behaves as
-// it does on any other node.
+// it does on any other node. The value is kept for parity with containerd,
+// not chosen for this host: on a native pod /usr/local/sbin and /usr/local/bin
+// are the real host directories, so they take precedence over /usr/bin.
 //
 // Why it matters on this node class: an `image: native` container, and an
 // image whose config names no PATH, used to start with no PATH at all. A

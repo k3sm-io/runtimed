@@ -99,6 +99,25 @@ func TestXcodePodEnvDefaults(t *testing.T) {
 	}
 }
 
+// TestXcodePodPathIsOneEntry: an Xcode-grant pod whose base env names no PATH
+// ends with exactly one PATH entry, xcodeEnv's developer-dir-first value, not
+// that value plus containerd's default.
+func TestXcodePodPathIsOneEntry(t *testing.T) {
+	stubUserName(t, "_k3sm")
+	env, _ := xcodePodLaunchEnv(t, "pod-xpath", func(b *runtimev1.PodBox) {
+		b.GetContainers()[0].Env = nil
+	})
+	var paths []string
+	for _, e := range env {
+		if k, v, _ := strings.Cut(e, "="); k == pathEnv {
+			paths = append(paths, v)
+		}
+	}
+	if want := xcodePodPath(testDevDir); len(paths) != 1 || paths[0] != want {
+		t.Errorf("PATH entries = %q, want exactly [%q]", paths, want)
+	}
+}
+
 // TestXcodePodEnvSpecWins: a name the spec sets is kept, once, and
 // CFFIXED_USER_HOME follows the spec's HOME, since that is the home the
 // workload chose and Xcode must see the same one.
