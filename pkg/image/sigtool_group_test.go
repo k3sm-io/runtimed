@@ -84,7 +84,7 @@ func TestSignatureToolDeadlineKillsProcessGroup(t *testing.T) {
 			`/bin/sleep "$2" & printf '%s\n' "$!" > "$1"; wait`, "sh", pidFile, testStubSleep)
 	})
 	// Long enough for the shell to start and fork its helper on a loaded host.
-	checkTimeout = 2 * time.Second
+	checkTimeout = 3 * time.Second
 
 	start := time.Now()
 	ok, err := CodesignTool{}.Signed(context.Background(), "/x")

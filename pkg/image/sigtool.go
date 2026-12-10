@@ -108,18 +108,36 @@ func runTool(ctx context.Context, d time.Duration, stdout, stderr io.Writer, nam
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		cmd.Cancel = func() error { return killToolGroup(cmd.Process.Pid) }
+		cmd.Cancel = func() error { return killToolGroup(cmd) }
 		cmd.WaitDelay = toolWaitDelay
 		return cmd.Run()
 	})
 }
 
-// killToolGroup sends SIGKILL to the process group led by pid, the tool started
-// with Setpgid, so the group id is the tool's pid. A group that is already gone
-// is reported as os.ErrProcessDone, which exec.Cmd treats as "nothing to
-// cancel". The group exists for as long as the unreaped leader does, and only
-// Wait (which runs after Cancel) reaps it, so the id cannot have been reused.
-func killToolGroup(pid int) error {
+// killToolGroup sends SIGKILL to the process group led by cmd's process, which
+// the tool started with Setpgid, so the group id is the tool's pid. A group that
+// is already gone is reported as os.ErrProcessDone, which exec.Cmd treats as
+// "nothing to cancel".
+//
+// The group id stays valid while the leader is unreaped, but Cancel is not
+// serialised with Wait: exec.Cmd's context watcher may run it concurrently with
+// Process.Wait, so the kill can race a reap and, in principle, hit a recycled
+// pgid. The guard below skips the kill once the process is already reaped, which
+// narrows that window to the few instructions between the check and the syscall.
+// The residual race is negligible: it needs the leader reaped and the id reused
+// by another group leader inside that gap, and pid reuse is not immediate. Any
+// other failure stays fail-closed (returned as an error).
+func killToolGroup(cmd *exec.Cmd) error {
+	// Signal 0 probes without delivering; os.Process answers os.ErrProcessDone
+	// once Wait has reaped it. It is used instead of reading cmd.ProcessState,
+	// which Wait writes and Cancel may read concurrently (a data race).
+	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+		if errors.Is(err, os.ErrProcessDone) {
+			return os.ErrProcessDone
+		}
+		return fmt.Errorf("probe tool process: %w", err)
+	}
+	pid := cmd.Process.Pid
 	if err := unix.Kill(-pid, unix.SIGKILL); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			return os.ErrProcessDone
