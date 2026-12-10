@@ -28,11 +28,11 @@ import (
 	"testing"
 )
 
-// TestApplyLayerRefusesSymlinkChains is the gate for B1558: a link's target is
-// judged against the tree the kernel will walk, not against the string. Each row
-// is one native-dialect layer whose last entry must be refused with
-// ErrLayerEscapes, and each row passed before the fix.
-func TestApplyLayerRefusesSymlinkChains(t *testing.T) {
+// TestSymlinkChainCannotEscapeTree is the gate for chained-link containment: a
+// link's target is judged against the tree the kernel will walk, not against
+// the string. Each row is one native-dialect layer whose last entry must be
+// refused with ErrLayerEscapes, and each row passed before the fix.
+func TestSymlinkChainCannotEscapeTree(t *testing.T) {
 	sym := func(name, link string) tarSpec { return tarSpec{name: name, typ: tar.TypeSymlink, link: link} }
 	cases := []struct {
 		name  string
