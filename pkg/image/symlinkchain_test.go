@@ -175,6 +175,12 @@ func FuzzApplyLayer(f *testing.F) {
 			if _, err := layerEntryPath(name); err != nil {
 				continue
 			}
+			// archive/tar cannot encode a NUL in a link target, so such a
+			// line cannot reach the applier; FuzzSymlinkTargetContained
+			// covers the applier's own NUL refusal.
+			if strings.ContainsRune(target, 0) {
+				continue
+			}
 			if target == "" {
 				specs = append(specs, tarSpec{name: name, typ: tar.TypeDir, mode: 0o755})
 			} else {
