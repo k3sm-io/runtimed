@@ -129,6 +129,21 @@ func (l ApplyLimits) withDefaults() (ApplyLimits, error) {
 // they are quoted as bounded DATA exactly like a digest or a media type.
 const maxLayerEntryNameLen = 256
 
+// maxLayerEntryPathLen is the longest entry name or symlink target the applier
+// admits, in bytes. It is Linux PATH_MAX, so no name a real image can hold is
+// refused, and it bounds every per-component walk of a name or a target in this
+// file: archive/tar alone admits a PAX or GNU long name of up to 1 MiB.
+// maxLayerEntryNameLen is unrelated; it bounds only how much of a name an error
+// message QUOTES.
+const maxLayerEntryPathLen = 4096
+
+// maxLayerEntryDepth is the most path components an entry name may have. The
+// byte limit alone still admits a name 2048 components deep, and a path given
+// to os.Root is resolved component by component from the root, so every walk
+// of a name stays proportional to this cap. Real image trees are far
+// shallower.
+const maxLayerEntryDepth = 128
+
 // ApplyStats counts what one tree's layers produced. It is recorded in the
 // tree's daemon-authored record (see treeRecord) so a later reader can tell what
 // the unpacker DID without re-walking the tree — in particular how much of the
@@ -927,6 +942,10 @@ func layerEntryPath(name string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("%w: empty entry name", ErrLayerMalformed)
 	}
+	if len(name) > maxLayerEntryPathLen {
+		return "", fmt.Errorf("%w: entry name %s is %d bytes, over the %d-byte limit",
+			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen), len(name), maxLayerEntryPathLen)
+	}
 	if strings.ContainsRune(name, 0) {
 		return "", fmt.Errorf("%w: entry name %s contains NUL",
 			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen))
@@ -947,7 +966,12 @@ func layerEntryPath(name string) (string, error) {
 		return "", fmt.Errorf("%w: entry name %s names the tree root itself",
 			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen))
 	}
-	for _, comp := range strings.Split(trimmed, "/") {
+	comps := strings.Split(trimmed, "/")
+	if len(comps) > maxLayerEntryDepth {
+		return "", fmt.Errorf("%w: entry name %s has %d path components, over the %d-component limit",
+			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen), len(comps), maxLayerEntryDepth)
+	}
+	for _, comp := range comps {
 		switch comp {
 		case "":
 			return "", fmt.Errorf("%w: entry name %s has an empty path component",
@@ -1026,6 +1050,10 @@ func symlinkTargetContained(name, target string, linux bool) error {
 	if target == "" {
 		return fmt.Errorf("%w: symlink %s has an empty target",
 			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen))
+	}
+	if len(target) > maxLayerEntryPathLen {
+		return fmt.Errorf("%w: symlink %s target is %d bytes, over the %d-byte limit",
+			ErrLayerMalformed, quoteBounded(name, maxLayerEntryNameLen), len(target), maxLayerEntryPathLen)
 	}
 	if strings.ContainsRune(target, 0) {
 		return fmt.Errorf("%w: symlink %s target contains NUL",

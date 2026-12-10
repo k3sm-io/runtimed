@@ -187,3 +187,99 @@ func FuzzApplyLayer(f *testing.F) {
 		assertLinksInside(t, tree)
 	})
 }
+
+// TestLayerEntryNameLengthIsBounded pins the byte cap on an entry name and on a
+// symlink target: one byte over maxLayerEntryPathLen is ErrLayerMalformed
+// before anything reaches the filesystem, and a name exactly at it still
+// applies.
+//
+// The name at the limit is 32 components of 127-128 bytes rather than 2048
+// one-byte ones: each component stays under NAME_MAX, and the tree stays
+// cheap enough to create and remove in a unit test.
+func TestLayerEntryNameLengthIsBounded(t *testing.T) {
+	atLimit := strings.Repeat(strings.Repeat("d", 127)+"/", 31) + strings.Repeat("l", 128)
+	if len(atLimit) != maxLayerEntryPathLen {
+		t.Fatalf("test name is %d bytes, want %d", len(atLimit), maxLayerEntryPathLen)
+	}
+
+	t.Run("name_over_the_limit_is_refused", func(t *testing.T) {
+		over := atLimit + "x"
+		if _, err := layerEntryPath(over); !errors.Is(err, ErrLayerMalformed) {
+			t.Fatalf("layerEntryPath(%d bytes) error = %v, want ErrLayerMalformed", len(over), err)
+		}
+		_, _, err := applyInto(t, ApplyLimits{}, []tarSpec{{name: over, typ: tar.TypeSymlink, link: ".."}})
+		if !errors.Is(err, ErrLayerMalformed) {
+			t.Fatalf("Apply error = %v, want ErrLayerMalformed", err)
+		}
+	})
+
+	t.Run("target_over_the_limit_is_refused", func(t *testing.T) {
+		over := strings.Repeat("t/", maxLayerEntryPathLen/2) + "x"
+		if err := symlinkTargetContained("l", over, false); !errors.Is(err, ErrLayerMalformed) {
+			t.Fatalf("native: symlinkTargetContained(%d-byte target) error = %v, want ErrLayerMalformed", len(over), err)
+		}
+		if err := symlinkTargetContained("l", over, true); !errors.Is(err, ErrLayerMalformed) {
+			t.Fatalf("linux: symlinkTargetContained(%d-byte target) error = %v, want ErrLayerMalformed", len(over), err)
+		}
+	})
+
+	t.Run("deep_name_at_the_limit_applies", func(t *testing.T) {
+		parent := path.Dir(atLimit)
+		tree, _, err := applyInto(t, ApplyLimits{}, []tarSpec{
+			{name: parent, typ: tar.TypeDir, mode: 0o755},
+			{name: atLimit, typ: tar.TypeSymlink, link: ".."},
+		})
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		assertReadlink(t, tree, atLimit, "..")
+	})
+}
+
+// TestLayerEntryDepthIsBounded pins the component-count cap: a name one
+// component over maxLayerEntryDepth is refused before it reaches the
+// filesystem, and a name exactly at it applies a climbing symlink whose every
+// ancestor already exists, the case where the parent walk visits the whole
+// name.
+func TestLayerEntryDepthIsBounded(t *testing.T) {
+	atLimit := strings.Repeat("d/", maxLayerEntryDepth-1) + "l"
+
+	t.Run("one_over_the_limit_is_refused", func(t *testing.T) {
+		over := "d/" + atLimit
+		if _, err := layerEntryPath(over); !errors.Is(err, ErrLayerMalformed) {
+			t.Fatalf("layerEntryPath(%d components) error = %v, want ErrLayerMalformed",
+				maxLayerEntryDepth+1, err)
+		}
+		_, _, err := applyInto(t, ApplyLimits{}, []tarSpec{{name: over, typ: tar.TypeSymlink, link: ".."}})
+		if !errors.Is(err, ErrLayerMalformed) {
+			t.Fatalf("Apply error = %v, want ErrLayerMalformed", err)
+		}
+	})
+
+	t.Run("at_the_limit_applies", func(t *testing.T) {
+		if _, err := layerEntryPath(atLimit); err != nil {
+			t.Fatalf("layerEntryPath(%d components): %v", maxLayerEntryDepth, err)
+		}
+		tree, _, err := applyInto(t, ApplyLimits{}, []tarSpec{
+			{name: path.Dir(atLimit), typ: tar.TypeDir, mode: 0o755},
+			{name: atLimit, typ: tar.TypeSymlink, link: ".."},
+		})
+		if err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		assertReadlink(t, tree, atLimit, "..")
+	})
+}
+
+// assertReadlink fails unless name under tree is a symlink to want.
+func assertReadlink(t *testing.T, tree, name, want string) {
+	t.Helper()
+	root, err := os.OpenRoot(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if got, err := root.Readlink(name); err != nil || got != want {
+		t.Fatalf("Readlink(%s) = %q, %v; want %q", quoteBounded(name, 64), got, err, want)
+	}
+}
