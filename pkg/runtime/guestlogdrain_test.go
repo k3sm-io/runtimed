@@ -103,7 +103,7 @@ func startVMLogFollower(t *testing.T, rt *Runtime, p *pod, container string) str
 // restart opens the next instance's file, and the guest's restart discards the
 // old instance's retained output. So an exit recorded before the line reached
 // the file is a `kubectl logs --previous` that stays empty, which is what the
-// rig saw while restartCount and lastState were right. The guest here reports
+// node saw while restartCount and lastState were right. The guest here reports
 // the exit before the line has crossed; the host must hold the exit until the
 // file has it.
 func TestFastExitContainerLogLineReachesTheFile(t *testing.T) {

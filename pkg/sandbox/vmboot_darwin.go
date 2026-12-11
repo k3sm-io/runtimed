@@ -173,7 +173,7 @@ func (b *VMBackend) CreateVM(ctx context.Context, spec VMSpec) error {
 // spawnVMHost starts one helper child and records it durably before returning.
 //
 // CONFINEMENT: the HELPER RUNS UNCONFINED, decided by measurement on an entitled
-// rig (a named, deliberate choice). Spawning it under the pod's own
+// test Mac (a named, deliberate choice). Spawning it under the pod's own
 // Generate() profile was built and run; two independent denials killed it, both
 // captured verbatim:
 //

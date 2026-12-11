@@ -154,7 +154,7 @@ func TestVMPodBootContractSatisfiesGuestInit(t *testing.T) {
 
 	// createVMPod is entered directly rather than through CreatePod, because
 	// SelectBackend gates on VMBackend.Available(), which requires a validly
-	// signed helper carrying com.apple.security.virtualization — a rig property
+	// signed helper carrying com.apple.security.virtualization — a test-host property
 	// this test deliberately does not have. The routing decision itself is
 	// proven by TestCreatePodVMRoutingBypassesHostProcessSteps; what is under
 	// test here is everything after it.
@@ -175,7 +175,7 @@ func TestVMPodBootContractSatisfiesGuestInit(t *testing.T) {
 	}
 	var gs guestv1.GuestSpec
 	// Unknown fields rejected — the same strictness the guest init reads with,
-	// so a spec the guest would refuse fails here instead of on a rig.
+	// so a spec the guest would refuse fails here instead of on a test Mac.
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(raw, &gs); err != nil {
 		t.Fatalf("the written guest spec does not decode as a guestv1.GuestSpec: %v\n%s", err, raw)
 	}
