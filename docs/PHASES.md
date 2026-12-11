@@ -741,11 +741,11 @@ phases:
         deliverables:
           - id: M15.0-d1
             done: true
-            desc: "hack/spikes/containerhost (Package.swift, Package.resolved, the entitlements file, the k3sm-built kernel recipe from the framework's config) + hack/acceptance/B267.sh with the (a)+(e) pass/fail contract and the (b)–(k) REC table; runtimed#132 (lab-pending: the gate ran on the operator's Studio)."
+            desc: "hack/spikes/containerhost (Package.swift, Package.resolved, the entitlements file, the k3sm-built kernel recipe from the framework's config) + hack/acceptance/container-vm-boot.sh with the (a)+(e) pass/fail contract and the (b)–(k) REC table; runtimed#132 (lab-pending: the gate ran on the operator's Studio)."
         acceptance:
           - id: M15.0-a1
             met: true
-            check: "hack/acceptance/B267.sh PASS on the named machine: boots under an ad-hoc-signed single-entitlement helper, uname -sm = Linux aarch64; SIGTERM exit within the 30 s bound, no orphan after kill -9, fresh boot after; the REC table recorded in the run log"
+            check: "hack/acceptance/container-vm-boot.sh PASS on the named machine: boots under an ad-hoc-signed single-entitlement helper, uname -sm = Linux aarch64; SIGTERM exit within the 30 s bound, no orphan after kill -9, fresh boot after; the REC table recorded in the run log"
             method: lab
       - id: M15.2
         title: ContainerVMBackend + GuestBackend generalization + the ext4 root cache + k3sm-cvmhost + the guest pins
@@ -814,11 +814,11 @@ phases:
         deliverables:
           - id: M19.0-d1
             done: false
-            desc: "the spike: conf.h features and the libwasmtime.a sha256 against the upstream c-api asset (a), a WASI p1 hello under crilog (b), a wasi:http component on a post-sandbox pod-IP listener (c), Cranelift under Seatbelt for both signing variants (d), peak footprint/cold start/size (e), the sampler fires before StoreLimits (f), a wasi/wasm32 pull (g), SIGTERM and trap delivery (h), the p1 sock_accept preopen (i), -race viability (j); hack/acceptance/B494.sh --check parses the committed results table and ships red/green fixtures."
+            desc: "the spike: conf.h features and the libwasmtime.a sha256 against the upstream c-api asset (a), a WASI p1 hello under crilog (b), a wasi:http component on a post-sandbox pod-IP listener (c), Cranelift under Seatbelt for both signing variants (d), peak footprint/cold start/size (e), the sampler fires before StoreLimits (f), a wasi/wasm32 pull (g), SIGTERM and trap delivery (h), the p1 sock_accept preopen (i), -race viability (j); hack/acceptance/wasm-results-table.sh --check parses the committed results table and ships red/green fixtures."
         acceptance:
           - id: M19.0-a1
             met: false
-            check: "runtimed/hack/acceptance/B494.sh --check exits 0 against the committed results table with every row (a)..(j) carrying a verdict and an evidence sha256"
+            check: "runtimed/hack/acceptance/wasm-results-table.sh --check exits 0 against the committed results table with every row (a)..(j) carrying a verdict and an evidence sha256"
             method: integration
       - id: M19.2
         title: the wasm backend on the native spine — pkg/wasmhost, cmd/k3sm-wasmhost, SelectBackend, platform rows, refusals
@@ -1499,7 +1499,7 @@ its module image that refuses when it fails (the 2026-10-10 amendment); the samp
 exec/attach are refused. Strategy: phased (multi-node launchd rolling restart).
 
 ### M19.0 — spike ⬜
-- ⬜ `M19.0-d1` the ten-question wasmtime-go v49 spike (a)..(j) and the `B494.sh --check` gate.
+- ⬜ `M19.0-d1` the ten-question wasmtime-go v49 spike (a)..(j) and the `wasm-results-table.sh --check` gate.
 
 ### M19.2 — the wasm backend on the native spine ⬜
 - ⬜ `M19.2-d1` `pkg/wasmhost`: `Engine`, the `LaunchSpec` pair, a fake engine, the import guard, the canary.

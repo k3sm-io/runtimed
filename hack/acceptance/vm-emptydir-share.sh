@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# runtimed B390 acceptance gate (LAB tier) — a vm pod's writable emptyDir share
+# runtimed vm-emptydir-share acceptance gate (LAB tier) — a vm pod's writable emptyDir share
 # refuses a mode-0000 file create, leaves a removable entry behind, and differs
 # from the guest overlay root in exactly that one operation.
 #
@@ -37,11 +37,11 @@
 # The vm path serves no logs after the pod terminates, so the pod's command
 # ends in a long sleep and the gate reads the probe output while it is alive.
 #
-# Usage:  hack/acceptance/B390.sh
+# Usage:  hack/acceptance/vm-emptydir-share.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
-SELF="$HERE/B390.sh"
+SELF="$HERE/vm-emptydir-share.sh"
 DOC="$REPO_ROOT/docs/vm-shares.md"
 VZ="$REPO_ROOT/pkg/vmhost/vz_darwin.go"
 
@@ -55,10 +55,10 @@ PROBE_TIMEOUT_S="${PROBE_TIMEOUT_S:-120}"
 
 PASS=0; FAIL=0
 ladder() { if [ "$1" = ok ]; then echo "PASS  $2"; PASS=$((PASS+1)); else echo "FAIL  $2"; FAIL=$((FAIL+1)); fi; }
-die() { echo "B390: $*" >&2; exit 1; }
+die() { echo "vm-emptydir-share: $*" >&2; exit 1; }
 kube() { kubectl --context "$KUBE_CONTEXT" "$@"; }
 
-echo "==> runtimed B390 acceptance (vm share mode-0000 create limitation)"
+echo "==> runtimed vm-emptydir-share acceptance (vm share mode-0000 create limitation)"
 
 # ---- s.0 — the gate parses and the note it enforces exists ------------------
 s0=ok
@@ -201,5 +201,5 @@ d=ok
 ladder "$d" "(d)  chmod 0000 on an existing share file succeeds (seed rc ${seed_rc:-?}, chmod rc ${chmod_rc:-?})"
 
 echo "----------------------------------------"
-echo "B390: $PASS passed, $FAIL failed"
+echo "vm-emptydir-share: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

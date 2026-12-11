@@ -121,7 +121,7 @@ func assertNames(t *testing.T, err error, want string) {
 // Mutation legs for the locator. Each one is a state a VERIFY-once locator — the
 // constant closure this API replaced — would happily boot: the artifacts passed
 // verification at daemon start and changed afterwards. They are named Mutation*
-// so hack/acceptance/B108.sh can assert each ran, on the same discipline as the
+// so hack/acceptance/guest-boot-artifacts.sh can assert each ran, on the same discipline as the
 // ensure ladder.
 // ============================================================================
 

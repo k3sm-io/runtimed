@@ -810,7 +810,7 @@ repro() {
   die "reproducible: DIFFER — the two builds are not byte-identical"
 }
 
-# ---- refresh-keys: the ONLY keyserver path (hack/acceptance/B392.sh checks this)
+# ---- refresh-keys: the ONLY keyserver path (hack/acceptance/guest-kernel-signing-keys.sh checks this)
 
 # refresh_keys re-mints keys/<fpr>.asc for both pinned fingerprints from a
 # keyserver. It is never called by a build: a key file that fails its assertion
@@ -905,7 +905,7 @@ main() {
   report "$OUT_DIR/Image"
 }
 
-# Run main only when executed. hack/acceptance/B392.sh sources this file to
+# Run main only when executed. hack/acceptance/guest-kernel-signing-keys.sh sources this file to
 # drive the key helpers offline, without a cluster.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   main "$@"

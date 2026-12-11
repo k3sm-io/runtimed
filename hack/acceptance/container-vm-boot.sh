@@ -14,26 +14,26 @@
 # criterion never fails the gate, so an honest "no" is never punished).
 #
 # Inputs (env, all optional):
-#   B267_KERNEL  the arm64 Image k3sm built from the framework's config
+#   K3SM_CONTAINER_VM_BOOT_KERNEL  the arm64 Image k3sm built from the framework's config
 #                (default: hack/spikes/containerhost/kernel/out/Image)
-#   B267_TREE    a materialized linux/arm64 OCI tree (default: ../k3sm-io.scratch/b267/rootfs-tree)
-#   B267_STORE   the framework image store dir for vminit (default: ../k3sm-io.scratch/b267/store)
-#   B267_VMHOST_RSS  host RSS (KiB) measured for the same experiment on k3sm-vmhost, if known
+#   K3SM_CONTAINER_VM_BOOT_TREE    a materialized linux/arm64 OCI tree (default: ../k3sm-io.scratch/container-vm-boot/rootfs-tree)
+#   K3SM_CONTAINER_VM_BOOT_STORE   the framework image store dir for vminit (default: ../k3sm-io.scratch/container-vm-boot/store)
+#   K3SM_CONTAINER_VM_BOOT_VMHOST_RSS  host RSS (KiB) measured for the same experiment on k3sm-vmhost, if known
 # Requires: the Command Line Tools Swift toolchain (criterion d), network for the vminit pull.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"          # runtimed/hack
 REPO="$(cd "$HERE/.." && pwd)"
 SPIKE="$REPO/hack/spikes/containerhost"
-SCRATCH="$(cd "$REPO/../.." 2>/dev/null && pwd)/k3sm-io.scratch/b267"
-[ -d "$SCRATCH" ] || SCRATCH="$HOME/Code/k3sm-io.scratch/b267"
-KERNEL="${B267_KERNEL:-$SPIKE/kernel/out/Image}"
-TREE="${B267_TREE:-$SCRATCH/rootfs-tree}"
-STORE="${B267_STORE:-$SCRATCH/store}"
+SCRATCH="$(cd "$REPO/../.." 2>/dev/null && pwd)/k3sm-io.scratch/container-vm-boot"
+[ -d "$SCRATCH" ] || SCRATCH="$HOME/Code/k3sm-io.scratch/container-vm-boot"
+KERNEL="${K3SM_CONTAINER_VM_BOOT_KERNEL:-$SPIKE/kernel/out/Image}"
+TREE="${K3SM_CONTAINER_VM_BOOT_TREE:-$SCRATCH/rootfs-tree}"
+STORE="${K3SM_CONTAINER_VM_BOOT_STORE:-$SCRATCH/store}"
 BIN="$SPIKE/.build/release/cvmspike"
 MACHINE="$(sysctl -n machdep.cpu.brand_string) · macOS $(sw_vers -productVersion) · $(sysctl -n hw.memsize | awk '{printf "%d GiB", $1/1073741824}')"
 rec() { printf '  REC %s\n' "$*"; }
 fail=0
-echo "==> B267 on $MACHINE"
+echo "==> container-vm-boot on $MACHINE"
 
 # ---- (d) toolchain, first: builds with the Command Line Tools toolchain, no Xcode.app on the path.
 if DEVELOPER_DIR=/Library/Developer/CommandLineTools swift --version >/dev/null 2>&1; then
@@ -106,8 +106,8 @@ out2="$("$BIN" boot "$KERNEL" "$STORE" "$IMG" --cmd 'uname -sm' 2>&1)" && echo "
 # ---- (i) memory posture: alloc-then-free 400 MiB in a 1 GiB guest, idle, sample host RSS.
 "$BIN" boot "$KERNEL" "$STORE" "$IMG" --memory 1024 --hold 40 --cmd 'dd if=/dev/zero of=/dev/shm/x bs=1M count=400 2>/dev/null; rm -f /dev/shm/x' > "$SCRATCH/mem.log" 2>&1 &
 mp=$!; sleep 25; rss_after="$( { ps -o rss= -p $mp 2>/dev/null || true; } | tr -d ' ')"; sleep 12; rss_idle="$( { ps -o rss= -p $mp 2>/dev/null || true; } | tr -d ' ')"; wait $mp 2>/dev/null || true
-rec "(i) memory posture on $MACHINE: host RSS of the helper after the guest allocated and freed 400 MiB in tmpfs: ${rss_after:-?} KiB at +25 s, ${rss_idle:-?} KiB at +37 s idle (guest memory 1 GiB); k3sm-vmhost on the same experiment: ${B267_VMHOST_RSS:+$B267_VMHOST_RSS KiB}${B267_VMHOST_RSS:-not measured in this spike} (1 GiB guest, 400 MiB allocated and freed)"
+rec "(i) memory posture on $MACHINE: host RSS of the helper after the guest allocated and freed 400 MiB in tmpfs: ${rss_after:-?} KiB at +25 s, ${rss_idle:-?} KiB at +37 s idle (guest memory 1 GiB); k3sm-vmhost on the same experiment: ${K3SM_CONTAINER_VM_BOOT_VMHOST_RSS:+$K3SM_CONTAINER_VM_BOOT_VMHOST_RSS KiB}${K3SM_CONTAINER_VM_BOOT_VMHOST_RSS:-not measured in this spike} (1 GiB guest, 400 MiB allocated and freed)"
 
 set -e
 echo "----------------------------------------"
-if [ "$fail" = 0 ]; then echo "B267: PASS — (a) boot and (e) lifetime hold; every REC line above is recorded, not judged"; exit 0; else echo "B267: FAIL — see (a)/(e) above"; exit 1; fi
+if [ "$fail" = 0 ]; then echo "container-vm-boot: PASS — (a) boot and (e) lifetime hold; every REC line above is recorded, not judged"; exit 0; else echo "container-vm-boot: FAIL — see (a)/(e) above"; exit 1; fi

@@ -45,11 +45,11 @@ Do this when kernel.org replaces a signing key.
    The container-vm spike recipe
    (`hack/spikes/containerhost/kernel/build-framework-config.sh`) is a second
    consumer with its own copy of both constants: change it in the same reviewed
-   commit, and run `hack/acceptance/B394.sh` too.
+   commit, and run `hack/acceptance/container-vm-kernel-recipe.sh` too.
 3. Run `hack/guest-kernel/build.sh --refresh-keys` to mint the new file, delete
    the file named by the old fingerprint, and commit all three changes
    together.
-4. Run `hack/acceptance/B392.sh`.
+4. Run `hack/acceptance/guest-kernel-signing-keys.sh`.
 
 Two limits of the automation, on purpose: the import check asserts identity
 (exactly one primary key, the pinned fingerprint), never continued validity —

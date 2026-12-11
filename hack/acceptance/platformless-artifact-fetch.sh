@@ -15,10 +15,10 @@
 #
 # Exit 0 pass, 1 fail, 2 usage, 3 PENDING: not a pass.
 #
-# Usage: hack/acceptance/B1368.sh --check
+# Usage: hack/acceptance/platformless-artifact-fetch.sh --check
 set -euo pipefail
 
-GATE_NAME=B1368
+GATE_NAME=platformless-artifact-fetch
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 # package:test pairs that must run and pass.

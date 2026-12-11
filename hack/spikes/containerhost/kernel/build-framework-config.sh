@@ -61,7 +61,7 @@ readonly KERNEL_SHA256="5ebdadb10a4b5708fc6b1c457764a110bc49f8150cc3502c59b921ea
 # This literal and KERNEL_DEV_KEY_FPR below are this recipe's own trust
 # statement and must equal hack/guest-kernel/build.sh's constants: a rotation
 # changes both scripts in one reviewed commit (hack/guest-kernel/keys/README.md;
-# hack/acceptance/B394.sh asserts the equality). The key bytes come from the
+# hack/acceptance/container-vm-kernel-recipe.sh asserts the equality). The key bytes come from the
 # shared in-tree file and are accepted only if they ARE this fingerprint.
 readonly KERNEL_KEY_FPR="B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1"
 
@@ -262,7 +262,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update >/dev/null
 apt-get -qq install -y --no-install-recommends gnupg >/dev/null
 export GNUPGHOME=/tmp/gnupg; mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
-# ---- in-container key import (hack/acceptance/B394.sh runs this block on the host)
+# ---- in-container key import (hack/acceptance/container-vm-kernel-recipe.sh runs this block on the host)
 # The key arrived as /work/signer.asc on the bind mount; the fingerprint, not
 # the transport, is what makes it the pinned key.
 gpg --batch --import /work/signer.asc >/dev/null 2>&1 \
@@ -309,7 +309,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update >/dev/null
 apt-get -qq install -y --no-install-recommends gnupg xz-utils >/dev/null
 export GNUPGHOME=/tmp/gnupg; mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
-# ---- in-container key import (hack/acceptance/B394.sh runs this block on the host)
+# ---- in-container key import (hack/acceptance/container-vm-kernel-recipe.sh runs this block on the host)
 # The key arrived as /work/signer.asc on the bind mount; the fingerprint, not
 # the transport, is what makes it the pinned key.
 gpg --batch --import /work/signer.asc >/dev/null 2>&1 \
@@ -568,7 +568,7 @@ main() {
   report "$OUT_DIR/Image"
 }
 
-# Run main only when executed. hack/acceptance/B394.sh sources this file to
+# Run main only when executed. hack/acceptance/container-vm-kernel-recipe.sh sources this file to
 # drive the key path offline, without Docker.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   main "$@"

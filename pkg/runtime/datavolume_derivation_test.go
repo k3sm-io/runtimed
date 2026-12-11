@@ -78,7 +78,7 @@ func TestNewRejectsUnusableRoot(t *testing.T) {
 func TestDataVolumePathMustBeDerived(t *testing.T) {
 	rt := newTestRuntime(t, Deps{Spawner: &fakeSpawner{}, Waiter: newBlockingWaiter()})
 	podsRoot := rt.cache.PodsRoot()
-	const otherID = "pod-victim-b142"
+	const otherID = "pod-victim-other"
 
 	otherRootfs := rt.cache.PodRootfs(mustPodID(t, otherID))
 

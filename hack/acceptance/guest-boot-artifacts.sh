@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# runtimed B108 acceptance gate — the runnable proof that the guest boot
+# runtimed guest-boot-artifacts acceptance gate — the runnable proof that the guest boot
 # artifacts a vm pod boots are PINNED in source and ENSURED by digest.
 #
 # What the item buys, and therefore what this gate must show:
@@ -46,7 +46,7 @@
 # ZERO NETWORK, zero privilege, no VM: every leg is unit-tier by construction —
 # the fetcher is a seam and the tests fill it from memory. There is no lab tier.
 #
-# Usage:  hack/acceptance/B108.sh
+# Usage:  hack/acceptance/guest-boot-artifacts.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
@@ -59,7 +59,7 @@ WALK_TEST="$PKG_DIR/pins_completeness_test.go"
 LOCATOR="$PKG_DIR/locator.go"
 LOCATOR_TEST="$PKG_DIR/locator_test.go"
 MAIN="$REPO_ROOT/cmd/k3sm-runtimed/main.go"
-SELF="$HERE/B108.sh"
+SELF="$HERE/guest-boot-artifacts.sh"
 
 GOENV=(env GOARCH=arm64 CGO_ENABLED=1)
 
@@ -70,42 +70,42 @@ SCRATCH="$(mktemp -d)"
 cleanup() { rm -rf "$SCRATCH"; }
 trap cleanup EXIT
 
-echo "==> runtimed B108 acceptance (guest-artifact pin + ensure)"
+echo "==> runtimed guest-boot-artifacts acceptance (guest-artifact pin + ensure)"
 
-# ---- b108.0 — the gate parses and every source under test exists ------------
+# ---- guest-boot-artifacts.0 — the gate parses and every source under test exists ------------
 b0=ok
 [ -f "$SELF" ] && bash -n "$SELF" || b0=no
 for f in "$PINS" "$ENSURE" "$LOCATOR" "$PINS_TEST" "$ENSURE_TEST" "$WALK_TEST" "$LOCATOR_TEST" "$MAIN"; do
 	[ -f "$f" ] || { echo "missing: $f" >&2; b0=no; }
 done
-ladder "$b0" "b108.0  gate parses (bash -n) + pkg/guestartifacts/{pins,ensure,locator}.go and their tests present"
+ladder "$b0" "guest-boot-artifacts.0  gate parses (bash -n) + pkg/guestartifacts/{pins,ensure,locator}.go and their tests present"
 if [ "$b0" != ok ]; then
 	echo "----------------------------------------"
-	echo "B108: the gate or a source under test is missing/unparseable — nothing else can run" >&2
-	echo "B108: $PASS passed, $FAIL failed" >&2
+	echo "guest-boot-artifacts: the gate or a source under test is missing/unparseable — nothing else can run" >&2
+	echo "guest-boot-artifacts: $PASS passed, $FAIL failed" >&2
 	exit 1
 fi
 
-# ---- b108.1 — gofmt ---------------------------------------------------------
+# ---- guest-boot-artifacts.1 — gofmt ---------------------------------------------------------
 # Asserted on the package rather than the repo so this gate reddens for its own
 # diff and not for someone else's.
 fmt="$(cd "$REPO_ROOT" && gofmt -l pkg/guestartifacts 2>&1 || true)"
 if [ -z "$fmt" ]; then
-	ladder ok "b108.1  gofmt -l pkg/guestartifacts is empty"
+	ladder ok "guest-boot-artifacts.1  gofmt -l pkg/guestartifacts is empty"
 else
 	echo "$fmt"
-	ladder no "b108.1  gofmt -l pkg/guestartifacts is empty"
+	ladder no "guest-boot-artifacts.1  gofmt -l pkg/guestartifacts is empty"
 fi
 
-# ---- b108.2 — go vet --------------------------------------------------------
+# ---- guest-boot-artifacts.2 — go vet --------------------------------------------------------
 if (cd "$REPO_ROOT" && "${GOENV[@]}" go vet ./pkg/guestartifacts/... >"$SCRATCH/vet.log" 2>&1); then
-	ladder ok "b108.2  go vet ./pkg/guestartifacts/... is clean"
+	ladder ok "guest-boot-artifacts.2  go vet ./pkg/guestartifacts/... is clean"
 else
 	tail -20 "$SCRATCH/vet.log"
-	ladder no "b108.2  go vet ./pkg/guestartifacts/... is clean"
+	ladder no "guest-boot-artifacts.2  go vet ./pkg/guestartifacts/... is clean"
 fi
 
-# ---- b108.3 — the pin is declared in exactly one place ----------------------
+# ---- guest-boot-artifacts.3 — the pin is declared in exactly one place ----------------------
 # ONE map entry, keyed by ONE ActiveGuestKernel const, is the whole point of the
 # pin file: a second table or a second active constant is a second answer to
 # "which kernel does this build boot", and nothing downstream could tell which
@@ -116,9 +116,9 @@ one=ok
 [ "$(grep -cE '^\tActiveGuestKernel: \{$' "$PINS")" = 1 ] || one=no
 tables="$( { grep -rn --include='*.go' 'map\[string\]GuestKernelPin{' "$REPO_ROOT/pkg" "$REPO_ROOT/cmd" 2>/dev/null || true; } | { grep -v '_test\.go:' || true; } | wc -l | tr -d ' ')"
 [ "$tables" = 1 ] || one=no
-ladder "$one" "b108.3  exactly one ActiveGuestKernel const and one shipped pin table (found $tables tables)"
+ladder "$one" "guest-boot-artifacts.3  exactly one ActiveGuestKernel const and one shipped pin table (found $tables tables)"
 
-# ---- b108.4 — the pin fails closed, it never fabricates ---------------------
+# ---- guest-boot-artifacts.4 — the pin fails closed, it never fabricates ---------------------
 # The three sentinels exist and are the fail-closed vocabulary; no digest-shaped
 # literal has been invented in the shipped table while the guest build has not
 # run. The second half is what makes "honest zero values" a checkable claim
@@ -129,9 +129,9 @@ grep -qE '^var ErrPinIncomplete = errors\.New\(' "$PINS" || fc=no
 grep -qE '^var ErrDigestMismatch = errors\.New\(' "$PINS" || fc=no
 grep -qE 'func \(p GuestKernelPin\) Complete\(\) bool' "$PINS" || fc=no
 grep -qE 'func Lookup\(version string\) \(GuestKernelPin, error\)' "$PINS" || fc=no
-ladder "$fc" "b108.4  ErrUnknownVersion/ErrPinIncomplete/ErrDigestMismatch + Complete() + Lookup() are declared"
+ladder "$fc" "guest-boot-artifacts.4  ErrUnknownVersion/ErrPinIncomplete/ErrDigestMismatch + Complete() + Lookup() are declared"
 
-# ---- b108.5 — ensure verifies BEFORE it renames -----------------------------
+# ---- guest-boot-artifacts.5 — ensure verifies BEFORE it renames -----------------------------
 # Structural, because the ordering is the whole safety property and a test can
 # only observe it through a crash it cannot schedule. The digest comparison must
 # appear before the rename in the same function.
@@ -140,18 +140,18 @@ vline="$(grep -nE 'if got := hex\.EncodeToString\(h\.Sum\(nil\)\); got != digest
 rline="$(grep -nE 'if err := os\.Rename\(tmpName, final\); err != nil \{' "$ENSURE" | head -1 | cut -d: -f1 || true)"
 [ -n "$vline" ] && [ -n "$rline" ] && [ "$vline" -lt "$rline" ] || order=no
 grep -qE 'os\.CreateTemp\(dir, tempPrefix\+"\*"\)' "$ENSURE" || order=no
-ladder "$order" "b108.5  the download is digest-verified (line $vline) BEFORE it is renamed into place (line $rline)"
+ladder "$order" "guest-boot-artifacts.5  the download is digest-verified (line $vline) BEFORE it is renamed into place (line $rline)"
 
-# ---- b108.6 — the tests reach no network ------------------------------------
+# ---- guest-boot-artifacts.6 — the tests reach no network ------------------------------------
 # The seam exists so the whole failure matrix is unit-tier. A test that opened a
 # socket would make this gate depend on a publisher being up, which is precisely
 # the outage ensure is designed to survive.
 net="$( { grep -nE 'net/http|httptest|net\.Dial|http\.Get' "$PINS_TEST" "$ENSURE_TEST" "$WALK_TEST" "$LOCATOR_TEST" 2>/dev/null || true; } | wc -l | tr -d ' ')"
 if [ "$net" = 0 ]; then
-	ladder ok "b108.6  no test in pkg/guestartifacts touches the network (0 http/dial references)"
+	ladder ok "guest-boot-artifacts.6  no test in pkg/guestartifacts touches the network (0 http/dial references)"
 else
 	grep -nE 'net/http|httptest|net\.Dial|http\.Get' "$PINS_TEST" "$ENSURE_TEST" "$WALK_TEST" "$LOCATOR_TEST" || true
-	ladder no "b108.6  no test in pkg/guestartifacts touches the network (found $net references)"
+	ladder no "guest-boot-artifacts.6  no test in pkg/guestartifacts touches the network (found $net references)"
 fi
 
 # ---- Go leg runner ----------------------------------------------------------
@@ -190,25 +190,25 @@ run_test() {
 	fi
 }
 
-# ---- b108.7 .. b108.12 — the Go legs, by exact name -------------------------
-run_test "b108.7"  9 TestLookup
-run_test "b108.8"  9 TestIsValidDigest
-run_test "b108.9"  6 TestGuestKernelPinComplete
-run_test "b108.10" 0 TestSetDigest
-run_test "b108.11" 0 TestGuestKernelPinLiteralsCarryValidDigests
-run_test "b108.12" 10 TestEnsureGuestArtifacts
-run_test "b108.13" 0 TestEnsureGuestArtifactsIsIdempotent
-run_test "b108.14" 0 TestEnsureGuestArtifactsCleansPartialDownloads
-run_test "b108.15" 2 TestEnsureGuestArtifactsFetchTimeout
-run_test "b108.16" 3 TestEnsureGuestArtifactsRetention
-run_test "b108.17" 3 TestHTTPFetcherTimeout
+# ---- guest-boot-artifacts.7 .. guest-boot-artifacts.12 — the Go legs, by exact name -------------------------
+run_test "guest-boot-artifacts.7"  9 TestLookup
+run_test "guest-boot-artifacts.8"  9 TestIsValidDigest
+run_test "guest-boot-artifacts.9"  6 TestGuestKernelPinComplete
+run_test "guest-boot-artifacts.10" 0 TestSetDigest
+run_test "guest-boot-artifacts.11" 0 TestGuestKernelPinLiteralsCarryValidDigests
+run_test "guest-boot-artifacts.12" 10 TestEnsureGuestArtifacts
+run_test "guest-boot-artifacts.13" 0 TestEnsureGuestArtifactsIsIdempotent
+run_test "guest-boot-artifacts.14" 0 TestEnsureGuestArtifactsCleansPartialDownloads
+run_test "guest-boot-artifacts.15" 2 TestEnsureGuestArtifactsFetchTimeout
+run_test "guest-boot-artifacts.16" 3 TestEnsureGuestArtifactsRetention
+run_test "guest-boot-artifacts.17" 3 TestHTTPFetcherTimeout
 
-# ---- b108.18 .. b108.20 — the fetcher hardening and the locator -------------
-run_test "b108.18" 7 TestHTTPFetcherRejectsNonHTTPSURL
-run_test "b108.19" 5 TestHTTPFetcherBodyCap
-run_test "b108.20" 5 TestLocator
+# ---- guest-boot-artifacts.18 .. guest-boot-artifacts.20 — the fetcher hardening and the locator -------------
+run_test "guest-boot-artifacts.18" 7 TestHTTPFetcherRejectsNonHTTPSURL
+run_test "guest-boot-artifacts.19" 5 TestHTTPFetcherBodyCap
+run_test "guest-boot-artifacts.20" 5 TestLocator
 
-# ---- b108.21 — the fetcher's two refusals are WIRED into Fetch --------------
+# ---- guest-boot-artifacts.21 — the fetcher's two refusals are WIRED into Fetch --------------
 # Both hardening tests are provable without a socket, which is also their limit:
 # they exercise checkArtifactURL and the cap wrapper directly, so a Fetch that
 # stopped CALLING either one would keep them green. This leg asserts the wiring
@@ -223,9 +223,9 @@ dline="$(grep -nE 'client := f\.Client' "$ENSURE" | head -1 | cut -d: -f1 || tru
 grep -qE 'checkArtifactURL\(resp\.Request\.URL\.String\(\)\)' "$ENSURE" || wire=no
 grep -qE 'newCappedBody\(resp\.Body, maxArtifactBytes\)' "$ENSURE" || wire=no
 grep -qE '^const MaxArtifactBytes = 512 << 20$' "$ENSURE" || wire=no
-ladder "$wire" "b108.21  Fetch refuses a non-https url first (line $cline, before the client at $dline), re-checks after redirects, and caps the body"
+ladder "$wire" "guest-boot-artifacts.21  Fetch refuses a non-https url first (line $cline, before the client at $dline), re-checks after redirects, and caps the body"
 
-# ---- b108.22 — the daemon wires the RE-VERIFYING locator --------------------
+# ---- guest-boot-artifacts.22 — the daemon wires the RE-VERIFYING locator --------------------
 # The TOCTOU fix is only delivered if the daemon uses it. A constant closure
 # returning the ensure's one-time result compiles, boots, and passes every unit
 # test in the package — so the wiring is asserted here, structurally.
@@ -234,16 +234,16 @@ grep -qE '^func Locator\(pin GuestKernelPin, art sandbox\.GuestArtifacts\) func\
 grep -qE 'sandbox\.WithGuestArtifacts\(guestartifacts\.Locator\(pin, art\)\)' "$MAIN" || loc=no
 closures="$( { grep -cE 'WithGuestArtifacts\(func\(\) \(sandbox\.GuestArtifacts, error\)' "$MAIN" || true; } | tr -d ' ')"
 [ "$closures" = 0 ] || loc=no
-ladder "$loc" "b108.22  Locator is declared and cmd/k3sm-runtimed wires it (constant closures: $closures)"
+ladder "$loc" "guest-boot-artifacts.22  Locator is declared and cmd/k3sm-runtimed wires it (constant closures: $closures)"
 
-# ---- b108.23 .. b108.25 — EVERY Mutation* subtest ran and passed ------------
+# ---- guest-boot-artifacts.23 .. guest-boot-artifacts.25 — EVERY Mutation* subtest ran and passed ------------
 # The count is derived from the SOURCE, not pinned as a literal, so adding a
 # mutation subtest that never runs (a stray t.Skip, a filter typo) reddens this
 # leg instead of silently shrinking the matrix. It spans BOTH mutation ladders —
 # the ensure one and the locator one — so a new ladder in a new file cannot grow
 # unwatched.
-run_test "b108.23" 7 TestMutations
-run_test "b108.24" 3 TestLocatorMutations
+run_test "guest-boot-artifacts.23" 7 TestMutations
+run_test "guest-boot-artifacts.24" 3 TestLocatorMutations
 declared=0; observed=0
 for pair in "$ENSURE_TEST:TestMutations" "$LOCATOR_TEST:TestLocatorMutations"; do
 	src="${pair%%:*}"; name="${pair##*:}"
@@ -252,9 +252,9 @@ for pair in "$ENSURE_TEST:TestMutations" "$LOCATOR_TEST:TestLocatorMutations"; d
 	declared=$((declared+d)); observed=$((observed+o))
 done
 if [ "$declared" -gt 0 ] && [ "$declared" = "$observed" ]; then
-	ladder ok "b108.25  every declared Mutation* subtest ran and passed ($observed/$declared)"
+	ladder ok "guest-boot-artifacts.25  every declared Mutation* subtest ran and passed ($observed/$declared)"
 else
-	ladder no "b108.25  every declared Mutation* subtest ran and passed (declared $declared, passed $observed)"
+	ladder no "guest-boot-artifacts.25  every declared Mutation* subtest ran and passed (declared $declared, passed $observed)"
 fi
 
 # ============================================================================
@@ -291,37 +291,37 @@ BAD_DIGEST='{ if ($0 ~ /^\t\tImageSHA256:[[:space:]]*"/) { print "\t\tImageSHA25
 
 rc_control="$(probe control "")"
 if [ "$rc_control" = 0 ]; then
-	ladder ok "b108.26  control: the walk PASSES against an unmodified copy of pins.go (the harness is not always-red)"
+	ladder ok "guest-boot-artifacts.26  control: the walk PASSES against an unmodified copy of pins.go (the harness is not always-red)"
 else
 	tail -20 "$SCRATCH/control/out.log" 2>/dev/null || true
-	ladder no "b108.26  control: the walk PASSES against an unmodified copy of pins.go"
+	ladder no "guest-boot-artifacts.26  control: the walk PASSES against an unmodified copy of pins.go"
 fi
 
 rc_empty="$(probe emptymap "$EMPTY_MAP")"
 if [ "$rc_empty" != 0 ] && grep -q 'the walk measured nothing' "$SCRATCH/emptymap/out.log"; then
-	ladder ok "b108.27  mutant: an EMPTIED pin table turns the walk RED with its vacuity fatal"
+	ladder ok "guest-boot-artifacts.27  mutant: an EMPTIED pin table turns the walk RED with its vacuity fatal"
 else
 	tail -20 "$SCRATCH/emptymap/out.log" 2>/dev/null || true
-	ladder no "b108.27  mutant: an EMPTIED pin table turns the walk RED with its vacuity fatal (rc $rc_empty)"
+	ladder no "guest-boot-artifacts.27  mutant: an EMPTIED pin table turns the walk RED with its vacuity fatal (rc $rc_empty)"
 fi
 
 rc_bad="$(probe baddigest "$BAD_DIGEST")"
 if [ "$rc_bad" != 0 ] && grep -q 'neither empty nor 64 lowercase hex characters' "$SCRATCH/baddigest/out.log"; then
-	ladder ok "b108.28  mutant: a malformed pinned digest turns the walk RED"
+	ladder ok "guest-boot-artifacts.28  mutant: a malformed pinned digest turns the walk RED"
 else
 	tail -20 "$SCRATCH/baddigest/out.log" 2>/dev/null || true
-	ladder no "b108.28  mutant: a malformed pinned digest turns the walk RED (rc $rc_bad)"
+	ladder no "guest-boot-artifacts.28  mutant: a malformed pinned digest turns the walk RED (rc $rc_bad)"
 fi
 
-# ---- b108.23 — the Apache header on every file this item adds ---------------
+# ---- guest-boot-artifacts.23 — the Apache header on every file this item adds ---------------
 if (cd "$REPO_ROOT" && ./hack/verify-boilerplate.sh >"$SCRATCH/boilerplate.log" 2>&1); then
-	ladder ok "b108.29  hack/verify-boilerplate.sh is green"
+	ladder ok "guest-boot-artifacts.29  hack/verify-boilerplate.sh is green"
 else
 	tail -20 "$SCRATCH/boilerplate.log"
-	ladder no "b108.29  hack/verify-boilerplate.sh is green"
+	ladder no "guest-boot-artifacts.29  hack/verify-boilerplate.sh is green"
 fi
 
 echo "----------------------------------------"
-echo "B108: $PASS passed, $FAIL failed"
+echo "guest-boot-artifacts: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
-echo "================ B108 GREEN ================"
+echo "================ guest-boot-artifacts GREEN ================"

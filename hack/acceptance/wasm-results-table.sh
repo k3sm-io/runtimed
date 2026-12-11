@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# runtimed B494 acceptance gate: the wasm spike's results table is complete,
+# runtimed wasm-results-table acceptance gate: the wasm spike's results table is complete,
 # well formed, and every evidence digest it cites re-hashes to the committed
 # evidence file.
 #
@@ -35,22 +35,22 @@
 # answer was the hoped-for one.
 #
 # Usage:
-#   hack/acceptance/B494.sh --check --plan <plan.md> [--evidence <dir>]
-#   hack/acceptance/B494.sh --record <row> <PASS|FAIL|N/A> <file> [notes...]
-#   hack/acceptance/B494.sh --self-test
+#   hack/acceptance/wasm-results-table.sh --check --plan <plan.md> [--evidence <dir>]
+#   hack/acceptance/wasm-results-table.sh --record <row> <PASS|FAIL|N/A> <file> [notes...]
+#   hack/acceptance/wasm-results-table.sh --self-test
 #
 # --check with no --evidence re-hashes against the committed
-# hack/acceptance/testdata/B494/evidence/ when that directory exists.
+# hack/acceptance/testdata/wasm-results-table/evidence/ when that directory exists.
 # --plan names the markdown file holding the results table (optional input:
-# the committed fixtures under testdata/B494 need none); it may also come from
-# B494_PLAN. --record prints one filled table row
+# the committed fixtures under testdata/wasm-results-table need none); it may also come from
+# K3SM_WASM_RESULTS_TABLE_PLAN. --record prints one filled table row
 # with the digest computed from <file>, so no cell is typed by hand.
 #
 # Exit: 0 green, 1 red, 2 usage.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SELF="$HERE/B494.sh"
-TESTDATA="$HERE/testdata/B494"
+SELF="$HERE/wasm-results-table.sh"
+TESTDATA="$HERE/testdata/wasm-results-table"
 EMPTY_SHA="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 ROWS="a b c d e f g h i j k l"
 
@@ -210,9 +210,9 @@ record() {
 	[ $# -ge 3 ] || usage
 	local row="$1" verdict="$2" file="$3" q sha notes
 	shift 3
-	q="$(question "$row")" || { echo "B494: unknown row '$row'" >&2; exit 2; }
-	case "$verdict" in PASS | FAIL | N/A) ;; *) echo "B494: verdict must be PASS, FAIL or N/A" >&2; exit 2 ;; esac
-	[ -s "$file" ] || { echo "B494: evidence file '$file' is missing or empty" >&2; exit 2; }
+	q="$(question "$row")" || { echo "wasm-results-table: unknown row '$row'" >&2; exit 2; }
+	case "$verdict" in PASS | FAIL | N/A) ;; *) echo "wasm-results-table: verdict must be PASS, FAIL or N/A" >&2; exit 2 ;; esac
+	[ -s "$file" ] || { echo "wasm-results-table: evidence file '$file' is missing or empty" >&2; exit 2; }
 	sha="$(sha256_of "$file")"
 	notes="$*"
 	notes="${notes//|/\\|}"
@@ -262,7 +262,7 @@ self_test() {
 	expect 1 "a header that is not the five documented cells" "$SELF" --check --plan "$st/red-header-columns.md" --evidence "$ev"
 	expect 1 "a data row with six cells" "$SELF" --check --plan "$st/red-row-columns.md" --evidence "$ev"
 	expect 1 "no Spike questions heading" "$SELF" --check --plan "$st/red-noheading.md"
-	expect 2 "--check without --plan" env -u B494_PLAN "$SELF" --check
+	expect 2 "--check without --plan" env -u K3SM_WASM_RESULTS_TABLE_PLAN "$SELF" --check
 	expect 2 "unknown flag" "$SELF" --bogus
 	# --record round trip: a row it prints for a fixture file carries that file's digest.
 	expect 0 "--record prints a row" "$SELF" --record b PASS "$ev/b-selftest.txt" "a note | with a pipe"
@@ -285,7 +285,7 @@ case "$1" in
 	;;
 --check)
 	shift
-	plan="${B494_PLAN:-}" evdir=""
+	plan="${K3SM_WASM_RESULTS_TABLE_PLAN:-}" evdir=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--plan) [ $# -ge 2 ] || usage; plan="$2"; shift 2 ;;
@@ -297,8 +297,8 @@ case "$1" in
 	if [ -z "$evdir" ] && [ -d "$TESTDATA/evidence" ] && compgen -G "$TESTDATA/evidence/?-*" >/dev/null; then
 		evdir="$TESTDATA/evidence"
 	fi
-	[ -z "$evdir" ] || [ -d "$evdir" ] || { echo "B494: evidence dir not found: $evdir" >&2; exit 2; }
-	echo "==> runtimed B494 spike results gate ($plan)"
+	[ -z "$evdir" ] || [ -d "$evdir" ] || { echo "wasm-results-table: evidence dir not found: $evdir" >&2; exit 2; }
+	echo "==> runtimed wasm-results-table spike results gate ($plan)"
 	check "$plan" "$evdir"
 	;;
 *)
