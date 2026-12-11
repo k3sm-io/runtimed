@@ -26,10 +26,10 @@ import (
 )
 
 // TestResolveBinaryNativeSentinel proves the "native" HostProcess sentinel runs
-// command[0] as an absolute host binary and never touches the registry — the M2
+// command[0] as an absolute host binary and never touches the registry — the
 // conformance model (every nativePod uses Image: "native" + a command). Before the
 // fix a native pod fell through to the pull path and failed on
-// docker.io/library/native (UNAUTHORIZED), so every M2 criterion was RED.
+// docker.io/library/native (UNAUTHORIZED), so every native-pod criterion was RED.
 func TestResolveBinaryNativeSentinel(t *testing.T) {
 	pull := &fakePuller{}
 	rt := newTestRuntime(t, Deps{Puller: pull})

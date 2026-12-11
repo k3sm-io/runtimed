@@ -115,7 +115,7 @@ func (w *firstExitsWaiter) WaitExit(ctx context.Context, pid int) (int, int, err
 // carries the last of that output, bounded and sanitised, because a rejected
 // pod has no log directory left to read it from. A clean init adds no tail.
 func TestFailedInitStderrSurvivesRejectedCreate(t *testing.T) {
-	const line = "yurei-agentd install-tree: refused io-error: /opt/yurei (No such file or directory)"
+	const line = "svc-agentd install-tree: refused io-error: /opt/app (No such file or directory)"
 	var big strings.Builder
 	for i := range 200 {
 		big.WriteString("noise line ")
@@ -224,7 +224,7 @@ func TestFailedInitStderrSurvivesRejectedCreate(t *testing.T) {
 // in-daemon tail, because the shim held the container's stdio and wrote its
 // CRI log file itself. The rejection must carry the last line of that file.
 func TestFailedShimInitStderrSurvivesRejectedCreate(t *testing.T) {
-	const line = "yurei-agentd install-tree: refused io-error: /opt/yurei (No such file or directory)"
+	const line = "svc-agentd install-tree: refused io-error: /opt/app (No such file or directory)"
 	for _, tc := range []struct {
 		name  string
 		lines []string

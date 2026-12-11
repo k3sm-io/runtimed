@@ -1242,7 +1242,7 @@ func TestCreatePodVMRoutingBypassesHostProcessSteps(t *testing.T) {
 		// The signature was gated (gateSignature ran — CreatePod would have failed
 		// above otherwise), but a HOST binary (hostBinBox runs /bin/sleep) is already
 		// signed and read-only, so it must never be ad-hoc re-signed (`codesign -s -
-		// -f /bin/sleep` fails on a SIP platform binary — the M2-hardware bug).
+		// -f /bin/sleep` fails on a SIP platform binary).
 		signer.mu.Lock()
 		nsigned := len(signer.signed)
 		signer.mu.Unlock()

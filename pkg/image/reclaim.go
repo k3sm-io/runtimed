@@ -137,13 +137,13 @@ func StatfsSample(path string) (FilesystemSample, error) {
 // unpacked/ and snapshots/, plus the bytes kept in the partial store
 // (PartialSubdir) once it is open.
 //
-// Both halves are counted because both are content this daemon wrote and only
-// this daemon removes. Counting blobs alone under-reported the store by the
-// whole derived-content set — one tree per distinct (image x policy) ever run on
+// All three parts (blobs, derived trees, partial bytes) are counted because
+// each is content this daemon wrote and only this daemon removes. Counting blobs alone under-reported the store by
+// the whole derived-content set — one tree per distinct (image x policy) ever run on
 // the node, unbounded in time and, for a base image, larger than the compressed
 // blobs it was built from.
 //
-// The halves are measured differently, and neither is a reclaim estimate:
+// The parts are measured differently, and neither is a reclaim estimate:
 //
 //   - a blob contributes its Lstat size;
 //   - a tree contributes the size its own record accounts for, not a walk of its

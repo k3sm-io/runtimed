@@ -32,16 +32,16 @@ import (
 // node-wide line behind.
 func TestEntryNamespaceParseAndFormat(t *testing.T) {
 	t.Parallel()
-	in := "rw /Users/dev/Code namespaces=yurei-system\n" +
-		"ro /Users/dev/Code/app namespaces=yurei-p-*,app\n" +
+	in := "rw /Users/dev/Code namespaces=ops-system\n" +
+		"ro /Users/dev/Code/app namespaces=ops-p-*,app\n" +
 		"rw /opt/w\n"
 	got, err := Parse(strings.NewReader(in))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []Entry{
-		{Mode: ModeReadWrite, Path: "/Users/dev/Code", Namespaces: []string{"yurei-system"}},
-		{Mode: ModeReadOnly, Path: "/Users/dev/Code/app", Namespaces: []string{"yurei-p-*", "app"}},
+		{Mode: ModeReadWrite, Path: "/Users/dev/Code", Namespaces: []string{"ops-system"}},
+		{Mode: ModeReadOnly, Path: "/Users/dev/Code/app", Namespaces: []string{"ops-p-*", "app"}},
 		{Mode: ModeReadWrite, Path: "/opt/w"},
 	}
 	if len(got) != len(want) {
@@ -62,7 +62,7 @@ func TestEntryNamespaceParseAndFormat(t *testing.T) {
 	if len(again) != 3 || string(Format(again)) != string(Format(got)) {
 		t.Errorf("Format round trip = %v", again)
 	}
-	if !strings.Contains(string(Format(got)), "ro /Users/dev/Code/app namespaces=app,yurei-p-*\n") {
+	if !strings.Contains(string(Format(got)), "ro /Users/dev/Code/app namespaces=app,ops-p-*\n") {
 		t.Errorf("Format = %q, want the namespaces sorted on the line", Format(got))
 	}
 	for _, line := range []string{
@@ -124,19 +124,19 @@ func TestAuthorizeNamespace(t *testing.T) {
 		"/Volumes/data": "dir",
 	}}
 	entries := []Entry{
-		{Mode: ModeReadWrite, Path: code, Namespaces: []string{"yurei-system"}},
-		{Mode: ModeReadWrite, Path: code + "/app", Namespaces: []string{"app", "yurei-p-*"}},
+		{Mode: ModeReadWrite, Path: code, Namespaces: []string{"ops-system"}},
+		{Mode: ModeReadWrite, Path: code + "/app", Namespaces: []string{"app", "ops-p-*"}},
 		{Mode: ModeReadOnly, Path: "/Volumes/data"},
 	}
 	for _, tc := range []struct {
 		ns, path string
 		ro       bool
 	}{
-		{"yurei-system", code, false},
-		{"yurei-system", code + "/other", false},
-		{"yurei-system", code + "/app", false},
+		{"ops-system", code, false},
+		{"ops-system", code + "/other", false},
+		{"ops-system", code + "/app", false},
 		{"app", code + "/app", false},
-		{"yurei-p-app", code + "/app", false},
+		{"ops-p-app", code + "/app", false},
 		{"default", "/Volumes/data", true},
 		{"app", "/Volumes/data", true},
 	} {
@@ -152,10 +152,10 @@ func TestAuthorizeNamespace(t *testing.T) {
 		{"app", code},
 		{"app", code + "/other"},
 		{"default", code + "/app"},
-		{"yurei-p", code + "/app"},
-		{"yurei-p-", code + "/app"}, // not a namespace name, so no pattern admits it
-		{"yurei-q-app", code + "/app"},
-		{"yurei-systems", code},
+		{"ops-p", code + "/app"},
+		{"ops-p-", code + "/app"}, // not a namespace name, so no pattern admits it
+		{"ops-q-app", code + "/app"},
+		{"ops-systems", code},
 		{"", code},
 		{"", code + "/app"},
 	} {
@@ -171,7 +171,7 @@ func TestAuthorizeNamespace(t *testing.T) {
 			}
 			// The only quoted name besides the volume is the pod's own namespace.
 			rest := strings.Replace(strings.Replace(msg, fmt.Sprintf("namespace %q", tc.ns), "", 1), `volume "code"`, "", 1)
-			for _, other := range []string{"yurei-system", "yurei-p-", "app\"", "app,"} {
+			for _, other := range []string{"ops-system", "ops-p-", "app\"", "app,"} {
 				if strings.Contains(rest, other) {
 					t.Errorf("refusal %q reveals another namespace (%s)", msg, other)
 				}
@@ -181,7 +181,7 @@ func TestAuthorizeNamespace(t *testing.T) {
 	t.Run("node_wide_line_admits_every_namespace", func(t *testing.T) {
 		t.Parallel()
 		nw := []Entry{{Mode: ModeReadWrite, Path: code}}
-		for _, ns := range []string{"", "default", "yurei-system", "anything"} {
+		for _, ns := range []string{"", "default", "ops-system", "anything"} {
 			if _, err := authorize(nw, ns, hostPathBox(code+"/app", "", code+"/app", ""), fs); err != nil {
 				t.Errorf("authorize(node-wide, %q) = %v, want a grant", ns, err)
 			}
@@ -231,13 +231,13 @@ func TestMatchNamespaceMostSpecific(t *testing.T) {
 // keeps today's five-field line.
 func TestDelegationNamespaceCap(t *testing.T) {
 	t.Parallel()
-	in := "delegate uid=501 user=dev modes=rw,socket namespaces=yurei-p-*,yurei-system /Users/dev/Code\n" +
+	in := "delegate uid=501 user=dev modes=rw,socket namespaces=ops-p-*,ops-system /Users/dev/Code\n" +
 		"delegate uid=502 user=ops modes=ro /Users/ops/Code\n"
 	f, err := ParseFile(strings.NewReader(in))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(f.Delegations) != 2 || !slices.Equal(f.Delegations[0].Namespaces, []string{"yurei-p-*", "yurei-system"}) || len(f.Delegations[1].Namespaces) != 0 {
+	if len(f.Delegations) != 2 || !slices.Equal(f.Delegations[0].Namespaces, []string{"ops-p-*", "ops-system"}) || len(f.Delegations[1].Namespaces) != 0 {
 		t.Fatalf("ParseFile = %+v", f.Delegations)
 	}
 	out := string(FormatFile(f))
@@ -276,13 +276,13 @@ func TestNamespaceWithinCap(t *testing.T) {
 		{nil, []string{"a"}, true}, // inherits the cap
 		{[]string{"a"}, []string{"a", "b"}, true},
 		{[]string{"a", "b"}, []string{"a"}, false},
-		{[]string{"yurei-p-x"}, []string{"yurei-p-*"}, true},
-		{[]string{"yurei-p-x*"}, []string{"yurei-p-*"}, true},
-		{[]string{"yurei-p-*"}, []string{"yurei-p-*"}, true},
-		{[]string{"yurei-*"}, []string{"yurei-p-*"}, false},
-		{[]string{"yurei-p-*"}, []string{"yurei-p-x"}, false},
-		{[]string{"yurei-q"}, []string{"yurei-p-*"}, false},
-		{[]string{"yurei-system"}, []string{"yurei-p-*", "yurei-system"}, true},
+		{[]string{"ops-p-x"}, []string{"ops-p-*"}, true},
+		{[]string{"ops-p-x*"}, []string{"ops-p-*"}, true},
+		{[]string{"ops-p-*"}, []string{"ops-p-*"}, true},
+		{[]string{"ops-*"}, []string{"ops-p-*"}, false},
+		{[]string{"ops-p-*"}, []string{"ops-p-x"}, false},
+		{[]string{"ops-q"}, []string{"ops-p-*"}, false},
+		{[]string{"ops-system"}, []string{"ops-p-*", "ops-system"}, true},
 	} {
 		err := namespacesWithin(tc.entry, tc.cap)
 		if (err == nil) != tc.ok {
@@ -326,7 +326,7 @@ func TestLoadEffectiveNamespace(t *testing.T) {
 	d := f.delegation()
 	d.Namespaces = []string{"proj-*"}
 	f.writeNode(t, File{Delegations: []Delegation{d}})
-	f.writeUser(t, "rw "+app+" namespaces=proj-a\nro "+src+"\nrw "+f.prefix+" namespaces=yurei-system\n")
+	f.writeUser(t, "rw "+app+" namespaces=proj-a\nro "+src+"\nrw "+f.prefix+" namespaces=ops-system\n")
 	eff, err := f.l.loadEffective(f.nodeFile)
 	if err != nil {
 		t.Fatal(err)
@@ -362,12 +362,12 @@ func TestLoadEffectiveNamespace(t *testing.T) {
 // TestAuthorizeNamespaceSamePathModes pins two lines for one path with
 // different modes and namespace sets: the controller's namespace keeps
 // read-write while every project namespace gets the tree read-only. Where
-// the sets overlap (yurei-system also matches yurei-*), the line naming the
+// the sets overlap (ops-system also matches ops-*), the line naming the
 // namespace exactly wins over the pattern (TestMatchNamespaceSpecificity).
 func TestAuthorizeNamespaceSamePathModes(t *testing.T) {
 	t.Parallel()
 	const code = "/Users/dev/Code"
-	in := "rw " + code + " namespaces=yurei-system\nro " + code + " namespaces=yurei-*\nrw " + code + "/app namespaces=yurei-app\n"
+	in := "rw " + code + " namespaces=ops-system\nro " + code + " namespaces=ops-*\nrw " + code + "/app namespaces=ops-app\n"
 	entries, err := Parse(strings.NewReader(in))
 	if err != nil || len(entries) != 3 {
 		t.Fatalf("Parse(two lines for one path) = %v, %v, want both kept", entries, err)
@@ -381,13 +381,13 @@ func TestAuthorizeNamespaceSamePathModes(t *testing.T) {
 		ro             bool
 		want           *Grant // nil: refused
 	}{
-		{"project_ro_admitted", "yurei-foo", code, true, &Grant{Volume: "code", Path: code, ReadOnly: true}},
-		{"project_ro_below", "yurei-foo", code + "/lib", true, &Grant{Volume: "code", Path: code + "/lib", ReadOnly: true}},
-		{"project_rw_refused", "yurei-foo", code, false, nil},
-		{"system_rw", "yurei-system", code, false, &Grant{Volume: "code", Path: code}},
-		{"system_ro_mount", "yurei-system", code, true, &Grant{Volume: "code", Path: code, ReadOnly: true}},
-		{"own_repo_rw", "yurei-app", code + "/app", false, &Grant{Volume: "code", Path: code + "/app"}},
-		{"own_root_still_ro", "yurei-app", code, false, nil},
+		{"project_ro_admitted", "ops-foo", code, true, &Grant{Volume: "code", Path: code, ReadOnly: true}},
+		{"project_ro_below", "ops-foo", code + "/lib", true, &Grant{Volume: "code", Path: code + "/lib", ReadOnly: true}},
+		{"project_rw_refused", "ops-foo", code, false, nil},
+		{"system_rw", "ops-system", code, false, &Grant{Volume: "code", Path: code}},
+		{"system_ro_mount", "ops-system", code, true, &Grant{Volume: "code", Path: code, ReadOnly: true}},
+		{"own_repo_rw", "ops-app", code + "/app", false, &Grant{Volume: "code", Path: code + "/app"}},
+		{"own_root_still_ro", "ops-app", code, false, nil},
 		{"default_refused", "default", code, true, nil},
 		{"default_refused_rw", "default", code, false, nil},
 	} {
@@ -410,8 +410,8 @@ func TestAuthorizeNamespaceSamePathModes(t *testing.T) {
 			}
 		})
 	}
-	if e, ok := match(entries, "yurei-system", code, "Directory"); !ok || e.Mode != ModeReadWrite {
-		t.Errorf("match(yurei-system) = %v %v, want the rw line (the exact name wins on one path)", e, ok)
+	if e, ok := match(entries, "ops-system", code, "Directory"); !ok || e.Mode != ModeReadWrite {
+		t.Errorf("match(ops-system) = %v %v, want the rw line (the exact name wins on one path)", e, ok)
 	}
 }
 
@@ -453,14 +453,14 @@ func TestMatchNamespaceSpecificity(t *testing.T) {
 			{Mode: ModeReadWrite, Path: p, Namespaces: []string{"team-*"}},
 			{Mode: ModeReadOnly, Path: p, Namespaces: []string{"team-ext-*"}},
 		}, "team-ext-a", ModeReadOnly},
-		{"yurei_system_exact_rw", []Entry{
-			{Mode: ModeReadOnly, Path: p, Namespaces: []string{"yurei-*"}},
-			{Mode: ModeReadWrite, Path: p, Namespaces: []string{"yurei-system"}},
-		}, "yurei-system", ModeReadWrite},
-		{"yurei_project_pattern_ro", []Entry{
-			{Mode: ModeReadOnly, Path: p, Namespaces: []string{"yurei-*"}},
-			{Mode: ModeReadWrite, Path: p, Namespaces: []string{"yurei-system"}},
-		}, "yurei-foo", ModeReadOnly},
+		{"ops_system_exact_rw", []Entry{
+			{Mode: ModeReadOnly, Path: p, Namespaces: []string{"ops-*"}},
+			{Mode: ModeReadWrite, Path: p, Namespaces: []string{"ops-system"}},
+		}, "ops-system", ModeReadWrite},
+		{"ops_project_pattern_ro", []Entry{
+			{Mode: ModeReadOnly, Path: p, Namespaces: []string{"ops-*"}},
+			{Mode: ModeReadWrite, Path: p, Namespaces: []string{"ops-system"}},
+		}, "ops-foo", ModeReadOnly},
 		{"equal_specificity_rw_wins", []Entry{
 			{Mode: ModeReadOnly, Path: p, Namespaces: []string{"a"}},
 			{Mode: ModeReadWrite, Path: p, Namespaces: []string{"b", "a"}},

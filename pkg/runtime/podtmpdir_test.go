@@ -74,8 +74,8 @@ func (f *tmpProbeSpawner) last() (supervisor.SpawnSpec, bool, os.FileMode) {
 //
 // A confined pod has no usable temp directory: the profile write-allows neither
 // /tmp nor /var/tmp and nothing set TMPDIR, so a workload that asks the platform
-// for one exhausts its candidate list and dies before its own code runs (the M8
-// lab failure). runtimed now provisions <podDataVolume>/tmp and names it in
+// for one exhausts its candidate list and dies before its own code runs (an observed
+// failure on a real node). runtimed now provisions <podDataVolume>/tmp and names it in
 // TMPDIR for every container — and, because the data volume is already the
 // profile's read/write scope, with no SBPL change at all.
 func TestPodLaunchEnvCarriesTmpInDataVolume(t *testing.T) {

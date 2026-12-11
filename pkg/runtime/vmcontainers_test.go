@@ -585,7 +585,7 @@ func TestVMContainerFailsClosed(t *testing.T) {
 		wantReason runtimev1.FailureReason
 	}{
 		{
-			// The M0 absolute-path convention names a Mach-O on this Mac. A
+			// The absolute-path convention names a Mach-O on this Mac. A
 			// Linux guest cannot exec one and cannot see the host filesystem, so
 			// the reference is refused where it is read rather than crossing as
 			// an argv[0] that dies as a bare ENOENT.

@@ -115,13 +115,13 @@ package sandbox
 // links a program that then runs, `swift build --disable-sandbox` does the same for
 // a package, and `xcodebuild -showsdks` lists the macOS SDK.
 //
-// Also covered since B1786 (Xcode 27.1, macOS 27.2): an `xcodebuild build` of
+// Also covered with Xcode 27.1 on macOS 27.2: an `xcodebuild build` of
 // the projects measured (a macOS app target, Swift packages), with
 // -derivedDataPath in the data volume and ad-hoc signing. A build step that
 // needs a system service is not covered and fails closed. The 2026-09 reading that this needs job-creation and mach-lookup to
 // coreservicesd, lsd, FSEvents and DiskArbitration was wrong about cause: those
 // denials are logged but none is fatal (SWBBuildService runs as an ordinary
-// child, inside this sandbox). Ablation of a wide lab profile found three real
+// child, inside this sandbox). Ablation of a wide-open profile found three real
 // blockers, none of them a Mach service:
 //
 //   - xcodebuild carries Apple-private entitlements, so dyld and dirhelper treat
@@ -163,7 +163,7 @@ package sandbox
 //     collapse the narrow grants above into "read the whole of Xcode".
 //   - B/Contents/SystemFrameworks, B/Contents/Resources, D/Library beyond
 //     XcodeKit.framework, and the sibling platforms beyond their manifests: each
-//     was granted in the B1786 ablation and removed again, because a full build
+//     was granted in an ablation of the profile and removed again, because a full build
 //     of a macOS app finished without it.
 //
 // # Placement
@@ -319,13 +319,13 @@ func xcodeToolchainStanza(dir string) string {
 		filepath.Join(dir, "usr", "lib"),
 		// Xcode's git: its system gitconfig and templates, and the helpers it
 		// execs for a fetch (git-remote-https). SwiftPM resolves a package's
-		// dependencies through it (B1786 rig, RC5: "unable to access
+		// dependencies through it (measured on Xcode 27.1: "unable to access
 		// .../usr/share/git-core/gitconfig"). No Mach-O helper is entitled. The
 		// profile already allowed exec, so reading libexec/git-core also lets the
 		// git subcommands that are scripts (git-submodule, git-send-email) run;
 		// same sandbox, same uid. The system gitconfig sets the osxkeychain
 		// credential helper, which fails at once with no securityd mach-lookup
-		// (measured on the rig: -50, no hang).
+		// (measured on Xcode 27.1: -50, no hang).
 		filepath.Join(dir, "usr", "share", "git-core"),
 		filepath.Join(dir, "usr", "libexec", "git-core"),
 		filepath.Join(dir, "Toolchains", "XcodeDefault.xctoolchain"),
@@ -353,7 +353,7 @@ func xcodeToolchainStanza(dir string) string {
 			filepath.Join(bundle, "Contents", "Frameworks"),
 			// The IDE plug-ins: xcodebuild registers their extension points
 			// before it loads a project, and without them waits forever in
-			// _resolveInputOptions (B1786, measured on Xcode 27.1).
+			// _resolveInputOptions (measured on Xcode 27.1).
 			filepath.Join(bundle, "Contents", "PlugIns"),
 		)
 	}
@@ -395,7 +395,7 @@ func xcodeToolchainStanza(dir string) string {
 	// D/usr/share, D/Library/Frameworks, ...), which the walk above (ancestors
 	// of D) never reaches. actool and ibtool find ibtoold by stat-walking their
 	// own path: with D/usr unreadable they print "Could not locate ibtoold."
-	// and every asset catalog fails (measured on Xcode 27.1, the yureisha App).
+	// and every asset catalog fails (measured on Xcode 27.1).
 	// Existence only: listing usr names nothing the subpaths do not already.
 	literalSeen := map[string]bool{}
 	for _, l := range literals {

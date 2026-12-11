@@ -387,7 +387,7 @@ func TestAttachIsLiveOnly(t *testing.T) {
 	}
 }
 
-// TestAttachRejectsStdin documents the M2 limitation: interactive (stdin) attach
+// TestAttachRejectsStdin documents the native-process limitation: interactive (stdin) attach
 // to an already-running native process is Unimplemented (stdin is not retained at
 // posix_spawn); kubectl exec is the supported interactive path.
 func TestAttachRejectsStdin(t *testing.T) {

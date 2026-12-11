@@ -61,7 +61,7 @@ const bufferedPrologue = "import os, sys\n" +
 // The first two subtests pin the end-to-end outcome only (an interpreter's
 // buffered stdout reaches the CRI log on a clean exit, a 64 KiB write arrives
 // whole, nothing is dropped). Removing the post-exit drain wait did not turn
-// them red in 40 runs on an M2: the interpreter flushes into the pipe before it
+// them red in 40 runs on an Apple silicon Mac: the interpreter flushes into the pipe before it
 // exits, and the pump has written those bytes before the reap returns.
 //
 // The descendant subtest is the one that guards the drain. The container's

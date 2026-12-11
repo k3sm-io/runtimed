@@ -267,7 +267,7 @@ func ComputeSharePlanWithViews(box *runtimev1.PodBox, podDir, workRoot string, c
 		if err != nil {
 			return SharePlan{}, fmt.Errorf("volume %s: %w", name, err)
 		}
-		// The R24(b) "equality-derived" property, asserted rather than trusted:
+		// The "equality-derived" property, asserted rather than trusted:
 		// the root must re-derive as exactly <BasePath>/<namespace>/<claim>.
 		// Redundant with the single-component validation above BY DESIGN — a
 		// future DataDir change (a different join, a hashed layout) cannot
@@ -536,7 +536,7 @@ func validateVMSubPath(sp string) error {
 // clean-invariance check is redundant with those for a separator-free string
 // and kept as an explicit belt against future edits loosening the ones above.
 //
-// R24(b) is what this enforces structurally: the PVC root is
+// This enforces structurally that the PVC root is
 // <base>/<namespace>/<claim> and never <base>, an ancestor of it, or a lateral
 // tree — single-component inputs make the DataDir join unable to produce
 // those.
@@ -617,7 +617,7 @@ func guardShareRoots(shares []Share, podDirShares, imageStart int, podDir, workR
 				return fmt.Errorf("share %s root %q escapes the storage base path %q", s.Tag, s.Root, basePath)
 			}
 		}
-		// R7: no share may export, sit inside, or contain the daemon socket
+		// No share may export, sit inside, or contain the daemon socket
 		// tree <workRoot>/run (netd.sock, runtimed.sock, run/keys) — a guest
 		// handed any slice of it could reach the daemon control sockets.
 		if s.Root == runDir || IsStrictlyUnder(s.Root, runDir) || IsStrictlyUnder(runDir, s.Root) {

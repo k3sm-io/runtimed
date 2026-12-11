@@ -511,7 +511,7 @@ type Posture struct {
 	// state dir (its token, tls, db and kubeconfig entries) meet only the
 	// whole-tree deny, which answers EPERM (or OK, for the access(2) F_OK
 	// test) for a present name and ENOENT for an absent one, so a pod can
-	// still tell which of them exist. That gap is tracked separately.
+	// still tell which of them exist. That gap is open.
 	//
 	// Empty adds nothing: the profile is the one the node had before this field
 	// existed.

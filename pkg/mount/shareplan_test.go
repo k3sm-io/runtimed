@@ -349,8 +349,8 @@ func TestComputeSharePlanRejects(t *testing.T) {
 				Name:                  "v",
 				PersistentVolumeClaim: &runtimev1.PersistentVolumeClaimVolumeSource{ClaimName: "k"},
 			}),
-			// Storage class mis-rooted inside <workRoot>/run: the R7 guard is
-			// the one that refuses (the root is fine by every other rule).
+			// Storage class mis-rooted inside <workRoot>/run: the daemon-socket-tree
+			// guard is the one that refuses (the root is fine by every other rule).
 			class:    storagev1.LocalPathClass{BasePath: root + "/run/storage"}.WithDefaults(),
 			wantFrag: "intersects the runtime socket tree",
 		},

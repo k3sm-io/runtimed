@@ -24,7 +24,7 @@ import (
 	"k3sm.io/runtimed/pkg/image"
 )
 
-// The rig defect: three Ready pods of registry-k3sm:6450/<run>/app:v1 reported
+// The observed defect: three Ready pods of registry-k3sm:6450/<run>/app:v1 reported
 // the CONFIG digest as image_id while the registry served the manifest at a
 // different digest. These two are kept apart so the test can tell them apart.
 const (

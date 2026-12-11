@@ -948,7 +948,7 @@ func TestGeneratePostureWorkDir(t *testing.T) {
 		{"relative", Posture{WorkDir: "relative/k3sm"}, ErrInvalidWorkDir},
 		{"filesystem-root", Posture{WorkDir: "/"}, ErrInvalidWorkDir},
 		{"unclean", Posture{WorkDir: "/var/lib//k3sm"}, ErrInvalidWorkDir},
-		{"dotdot", Posture{WorkDir: "/Users/_k3sm/../miko", Home: home}, ErrInvalidWorkDir},
+		{"dotdot", Posture{WorkDir: "/Users/_k3sm/../jane", Home: home}, ErrInvalidWorkDir},
 	}
 	for _, tc := range reject {
 		t.Run(tc.name, func(t *testing.T) {

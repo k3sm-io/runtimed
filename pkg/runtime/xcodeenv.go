@@ -33,7 +33,7 @@ import (
 // The Xcode pod defaults: what a pod whose xcode_toolchain_dir grant took
 // effect gets so that xcodebuild, SwiftPM and XcodeGen work without the
 // workload knowing any of k3sm's gotchas in advance. Each was a real failure in
-// a studio pod (Xcode 27.1, the yureisha App), and each is injected only when
+// an Xcode app build in a pod (Xcode 27.1), and each is injected only when
 // the spec or image does not set the name, the house rule TMPDIR, the module
 // cache and DEVELOPER_DIR follow.
 //

@@ -31,7 +31,7 @@ import (
 	"k3sm.io/runtimed/pkg/sysvipc"
 )
 
-// TestNativePodSysVIPCIsConsistent is the B1788 gate. It applies a pod's REAL
+// TestNativePodSysVIPCIsConsistent is the System V IPC consistency gate. It applies a pod's REAL
 // generated profile to a helper (sandbox_init in the child) and measures System
 // V IPC and POSIX shared memory there, with and without the path-rebase shim:
 //
@@ -45,7 +45,7 @@ import (
 //     with the sweeper's own seam (sysvipc.Remove) and checks it is gone;
 //   - shm_open is EPERM on both paths.
 //
-// Red before B1788: the shim let the creates through, so the shimmed path
+// Red before the shim interposed the System V creates: the shim let the creates through, so the shimmed path
 // created an object nothing in the pod could ever remove.
 func TestNativePodSysVIPCIsConsistent(t *testing.T) {
 	clang, err := exec.LookPath("clang")

@@ -94,7 +94,7 @@ func (c Credential) Validate(euid int) error {
 const LoginUIDFloor = 501
 
 // ServiceUser is the account an installed k3sm node runs its service as
-// (k3sm's defaults.ServiceUser). It owns the keystore, so a pod never drops to
+// (the one `k3sm install` creates). It owns the keystore, so a pod never drops to
 // its uid (CheckPodUID).
 const ServiceUser = "_k3sm"
 

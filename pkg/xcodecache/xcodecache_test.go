@@ -32,7 +32,7 @@ import (
 )
 
 func TestValidKey(t *testing.T) {
-	for _, k := range []string{"yureisha", "app-1", "a", "x.y_z-0", strings.Repeat("a", 63)} {
+	for _, k := range []string{"myapp", "app-1", "a", "x.y_z-0", strings.Repeat("a", 63)} {
 		if err := ValidKey(k); err != nil {
 			t.Errorf("ValidKey(%q) = %v, want nil", k, err)
 		}
@@ -45,7 +45,7 @@ func TestValidKey(t *testing.T) {
 }
 
 func TestEntryValidateRefusesPathEscapes(t *testing.T) {
-	good := Entry{Namespace: "yurei-yureisha", Key: "app", Build: "17E5159k"}
+	good := Entry{Namespace: "ops-myapp", Key: "app", Build: "17E5159k"}
 	if err := good.Validate(); err != nil {
 		t.Fatalf("Validate(%+v) = %v", good, err)
 	}

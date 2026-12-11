@@ -81,7 +81,7 @@ func memSpec(limit, high int64) *guestv1.GuestSpec {
 
 const eventsZero = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"
 
-// TestGuestInitSetsMemoryMaxAndHigh is the M21.9 gate: a GuestContainer's
+// TestGuestInitSetsMemoryMaxAndHigh is the gate for the memory limits: a GuestContainer's
 // memory_limit_bytes and memory_high_bytes reach the container's cgroup2
 // memory.max and memory.high (with memory.oom.group = 1) through the same
 // plan-then-apply path the linux spawn takes, no limit resets the leaf to

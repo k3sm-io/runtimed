@@ -153,7 +153,7 @@ func TestXcodeToolchainStanzaShape(t *testing.T) {
 			`(subpath "` + bundle + `")`,
 			`(subpath "` + bundle + `/Contents")`,
 			`(subpath "` + xcodeDevDir + `")`,
-			// The two bundle framework trees and PlugIns are granted (B1786: the
+			// The two bundle framework trees and PlugIns are granted (the
 			// workspace load needs the plug-ins); the trees beside them are not,
 			// and neither is D/Library above XcodeKit.framework.
 			`(subpath "` + bundle + `/Contents/SystemFrameworks")`,
@@ -164,7 +164,7 @@ func TestXcodeToolchainStanzaShape(t *testing.T) {
 			xcodeDevDir + `/Platforms/iPhoneOS.platform`,
 			xcodeDevDir + `/Platforms/DriverKit.platform`,
 			// The shared per-user caches and the Mach services: a full build
-			// needs none of them (B1786), so none is granted.
+			// needs none of them, so none is granted.
 			"DARWIN_USER_CACHE_DIR",
 			"DARWIN_USER_TEMP_DIR",
 			"user-preference-read",
@@ -781,7 +781,7 @@ func TestXcodeHelperCarveActuallyDenies(t *testing.T) {
 	if readable(carved) {
 		t.Errorf("the carve did not bite: %s is still readable under the rendered profile", carved)
 	}
-	// The same over the PlugIns tree (B1786): its helper bundles stay carved,
+	// The same over the PlugIns tree: its helper bundles stay carved,
 	// and a plug-in framework, what xcodebuild loads, stays readable.
 	plugins := filepath.Join(bundle, "Contents", "PlugIns")
 	if pc := findOne(t, plugins, ".xpc"); readable(pc) {
@@ -984,7 +984,7 @@ func TestXcodeToolchainGrantReadsEveryPlatformManifest(t *testing.T) {
 }
 
 // TestXcodePlugInsCarveCoversEveryEntitledExecutable is the guard on the PlugIns
-// read grant (B1786): on this host's Xcode, no Mach-O executable that the grant
+// read grant: on this host's Xcode, no Mach-O executable that the grant
 // leaves readable (outside the .app/.appex/.xpc carve) carries any entitlement. The carve is extension-based, so a future Xcode that ships an
 // entitled helper in a .bundle or a plain directory fails this test instead of
 // being handed out silently.
@@ -1061,7 +1061,7 @@ func isMachOExecutable(p string) bool {
 }
 
 // TestXcodeGitCoreHasNoEntitledExecutable guards the git-core read grant
-// (B1786 RC5): every Mach-O executable git may exec from Xcode's
+// (measured on Xcode 27.1): every Mach-O executable git may exec from Xcode's
 // usr/libexec/git-core carries no entitlement, so the grant hands a pod
 // nothing a re-signed copy would not.
 func TestXcodeGitCoreHasNoEntitledExecutable(t *testing.T) {

@@ -222,7 +222,7 @@ var entries = []Entry{
 	{Copy: "gunzip", Source: "/usr/bin/gunzip", Hosts: []string{"/usr/bin/gunzip", "/usr/bin/zcat"}},
 	{Copy: "base64", Source: "/usr/bin/base64", Hosts: []string{"/usr/bin/base64"}},
 
-	// The Xcode front ends (B1786). xcrun is a platform binary: without a copy
+	// The Xcode front ends. xcrun is a platform binary: without a copy
 	// it cannot use the pod's per-pod temp dir, so it never caches a lookup and
 	// spawns xcodebuild for every one. xcodebuild carries Apple-private
 	// entitlements: without a copy it loses the path-rebase shim (so Foundation
@@ -238,7 +238,7 @@ var entries = []Entry{
 		Hosts:  []string{XcodebuildSource},
 		Relink: true, Entitled: true, Required: true, AppendArgs: xcodebuildAppendArgs},
 
-	// The asset-catalog compilers (Xcode 27.1, the yureisha App). actool,
+	// The asset-catalog compilers (Xcode 27.1). actool,
 	// ibtool and ibtoold are signed with library validation, so none of them
 	// loads the path-rebase shim, and ibtoold's atomic write of AppIcon.icns
 	// stages in the volume's .TemporaryItems, which the profile denies:

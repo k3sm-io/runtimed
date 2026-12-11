@@ -206,7 +206,7 @@ func (b *VMBackend) CreateVM(ctx context.Context, spec VMSpec) error {
 // signing" check under the code's own designated requirement, not a publisher or
 // CDHash pin. On a notarized install the anchor could be pinned; k3sm helpers are
 // ad-hoc signed in a dev tree, so pinning one here today would make the vm
-// backend permanently unavailable outside an installed build. Tracked separately.
+// backend permanently unavailable outside an installed build. Not done.
 func (b *VMBackend) spawnVMHost(ctx context.Context, spec VMSpec, helper, specPath, consolePath string) (*vmProc, error) {
 	grace := clampStopGrace(spec.StopGrace)
 	runDir := filepath.Dir(spec.AgentSocketPath)

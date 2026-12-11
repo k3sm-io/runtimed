@@ -221,12 +221,11 @@ func TestConfinedPodUserDirs(t *testing.T) {
 	})
 }
 
-// TestConfinedSwiftBuildDefaultBuildSystem is the named gate at the
-// runtime tier: the default `swift build` (Swift Build) under the shipped
+// TestConfinedSwiftBuildDefaultBuildSystem is the runtime-tier gate for
+// the default build system: the default `swift build` (Swift Build) under the shipped
 // profile, the pod's links and the real shim, with the Command Line Tools and,
 // when present, the Xcode toolchain under its xcode_toolchain_dir grant, where
-// `swift test` runs an XCTest target too. The full native-pod run is the lab
-// slice.
+// `swift test` runs an XCTest target too. The full native-pod run happens on real hardware.
 //
 // Swift Testing targets are not used: their macro plugin server looks for
 // swift-plugin-server under the host's xcode-select'ed Xcode, outside any

@@ -67,11 +67,11 @@ func (a *recordingACL) got() []exposeCall {
 	return slices.Clone(a.calls)
 }
 
-// exposeGrant admits read-write exposures from namespace default to miko.
-var exposeGrant = hostshare.ExposeGrant{UID: 501, User: "miko", Namespaces: []string{"default"}, ReadWrite: true}
+// exposeGrant admits read-write exposures from namespace default to jane.
+var exposeGrant = hostshare.ExposeGrant{UID: 501, User: "jane", Namespaces: []string{"default"}, ReadWrite: true}
 
 // exposeRuntime is a test runtime with acl wired, the exposures root made (as
-// k3sm install makes it), uid 501 named miko, and grants as the node's.
+// k3sm install makes it), uid 501 named jane, and grants as the node's.
 func exposeRuntime(t *testing.T, acl *recordingACL, w *blockingWaiter, grants ...hostshare.ExposeGrant) *Runtime {
 	t.Helper()
 	var d Deps
@@ -88,22 +88,22 @@ func exposeRuntime(t *testing.T, acl *recordingACL, w *blockingWaiter, grants ..
 	rt.exposeGrants = func() ([]hostshare.ExposeGrant, error) { return grants, nil }
 	rt.accountName = func(uid uint32) (string, error) {
 		if uid == 501 {
-			return "miko", nil
+			return "jane", nil
 		}
 		return "", fmt.Errorf("no uid %d", uid)
 	}
 	return rt
 }
 
-// exposeBoxFor is hostBinBox with a read-write exposure to miko at
-// /var/run/yureid.
+// exposeBoxFor is hostBinBox with a read-write exposure to jane at
+// /var/run/svcd.
 func exposeBoxFor(rt *Runtime, podID string) *runtimev1.PodBox {
 	box := hostBinBox(rt, podID)
 	box.Volumes = append(box.Volumes, &runtimev1.Volume{
 		Name:   "sockets",
-		Expose: &runtimev1.ExposeVolumeSource{User: "miko", Uid: 501, ReadWrite: true},
+		Expose: &runtimev1.ExposeVolumeSource{User: "jane", Uid: 501, ReadWrite: true},
 	})
-	box.Containers[0].VolumeMounts = append(box.Containers[0].VolumeMounts, &runtimev1.VolumeMount{Name: "sockets", MountPath: "/var/run/yureid"})
+	box.Containers[0].VolumeMounts = append(box.Containers[0].VolumeMounts, &runtimev1.VolumeMount{Name: "sockets", MountPath: "/var/run/svcd"})
 	return box
 }
 
@@ -125,8 +125,8 @@ func TestExposeCreateRefuses(t *testing.T) {
 		want   string
 	}{
 		{name: "no grant", acl: true, want: "no exposure grant"},
-		{name: "grant for another namespace", acl: true, grants: []hostshare.ExposeGrant{{UID: 501, User: "miko", Namespaces: []string{"other"}, ReadWrite: true}}, want: "no exposure grant"},
-		{name: "read-only grant", acl: true, grants: []hostshare.ExposeGrant{{UID: 501, User: "miko", Namespaces: []string{"default"}}}, want: "allows read only"},
+		{name: "grant for another namespace", acl: true, grants: []hostshare.ExposeGrant{{UID: 501, User: "jane", Namespaces: []string{"other"}, ReadWrite: true}}, want: "no exposure grant"},
+		{name: "read-only grant", acl: true, grants: []hostshare.ExposeGrant{{UID: 501, User: "jane", Namespaces: []string{"default"}}}, want: "allows read only"},
 		{name: "no ExposeACL", grants: []hostshare.ExposeGrant{exposeGrant}, want: "no exposure ACL"},
 		{name: "renamed account", acl: true, grants: []hostshare.ExposeGrant{exposeGrant}, edit: func(b *runtimev1.PodBox) { b.Volumes[0].Expose.User = "someone" }, want: "is not the account"},
 		{name: "nested mount", acl: true, grants: []hostshare.ExposeGrant{exposeGrant}, edit: func(b *runtimev1.PodBox) {
@@ -192,7 +192,7 @@ func TestExposeCreateGrantedThenDelete(t *testing.T) {
 	if want := []exposeCall{{"grant", leaf, 501, true}}; !slices.Equal(acl.got(), want) {
 		t.Errorf("acl calls = %+v, want %+v", acl.got(), want)
 	}
-	link := filepath.Join(rt.cache.PodsRoot(), "pod-x", "rootfs", "var/run/yureid")
+	link := filepath.Join(rt.cache.PodsRoot(), "pod-x", "rootfs", "var/run/svcd")
 	if dst, err := os.Readlink(link); err != nil || dst != leaf {
 		t.Errorf("link %s -> %q (%v), want %s", link, dst, err, leaf)
 	}
@@ -236,7 +236,7 @@ func TestExposeAttachRecheck(t *testing.T) {
 				ProcStartTime: func(int) (int64, bool) { return 5000, true },
 			})
 			rt.exposeGrants = func() ([]hostshare.ExposeGrant, error) { return tc.grants, nil }
-			rt.accountName = func(uint32) (string, error) { return "miko", nil }
+			rt.accountName = func(uint32) (string, error) { return "jane", nil }
 			box := exposeBoxFor(rt, "p1")
 			profile, err := rt.boxProfile(box)
 			if err != nil {

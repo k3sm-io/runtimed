@@ -54,20 +54,20 @@ func (f *fakeACL) Revoke(dir string, uid uint32) error {
 	return nil
 }
 
-// exposeBox is a pod demo-0 in namespace yurei-system with an exposure volume
-// "sockets" at /var/run/yureid, plus any extra mounts (an emptyDir each).
+// exposeBox is a pod demo-0 in namespace ops-system with an exposure volume
+// "sockets" at /var/run/svcd, plus any extra mounts (an emptyDir each).
 func exposeBox(extra ...string) *runtimev1.PodBox {
 	box := &runtimev1.PodBox{
 		PodId:     "pod-1",
-		Namespace: "yurei-system",
+		Namespace: "ops-system",
 		Name:      "demo-0",
 		Volumes: []*runtimev1.Volume{{
 			Name:   "sockets",
-			Expose: &runtimev1.ExposeVolumeSource{User: "miko", Uid: 501, ReadWrite: true},
+			Expose: &runtimev1.ExposeVolumeSource{User: "jane", Uid: 501, ReadWrite: true},
 		}},
 		Containers: []*runtimev1.Container{{
 			Name:         "main",
-			VolumeMounts: []*runtimev1.VolumeMount{{Name: "sockets", MountPath: "/var/run/yureid"}},
+			VolumeMounts: []*runtimev1.VolumeMount{{Name: "sockets", MountPath: "/var/run/svcd"}},
 		}},
 	}
 	for i, p := range extra {
@@ -97,11 +97,11 @@ func exposeEnv(t *testing.T) (dataRoot, rootfs string) {
 // authorized is the exposure AuthorizeExposures would return for exposeBox.
 func authorized(t *testing.T, dataRoot string) []hostshare.Exposure {
 	t.Helper()
-	dir, err := hostshare.ExposeDir(dataRoot, "yurei-system", "demo-0", "sockets")
+	dir, err := hostshare.ExposeDir(dataRoot, "ops-system", "demo-0", "sockets")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return []hostshare.Exposure{{Volume: "sockets", Dir: dir, UID: 501, User: "miko", ReadWrite: true}}
+	return []hostshare.Exposure{{Volume: "sockets", Dir: dir, UID: 501, User: "jane", ReadWrite: true}}
 }
 
 func mode(t *testing.T, p string) os.FileMode {
@@ -137,7 +137,7 @@ func TestExposeBindCreatesLeafAndLinks(t *testing.T) {
 			t.Errorf("mode of %s = %v, want %v", c.path, m, c.want)
 		}
 	}
-	link := filepath.Join(rootfs, "var/run/yureid")
+	link := filepath.Join(rootfs, "var/run/svcd")
 	if dst, err := os.Readlink(link); err != nil || dst != leaf {
 		t.Errorf("link %s -> %q (%v), want %s", link, dst, err, leaf)
 	}
@@ -164,8 +164,8 @@ func TestExposeBindRefuses(t *testing.T) {
 	}{
 		{name: "nil acl", box: exposeBox(), wantErr: ErrNoExposeACL},
 		{name: "nested under another mount", acl: &fakeACL{}, box: exposeBox("/var/run"), wantErr: ErrInvalid},
-		{name: "contains another mount", acl: &fakeACL{}, box: exposeBox("/var/run/yureid/x"), wantErr: ErrInvalid},
-		{name: "same path as another mount", acl: &fakeACL{}, box: exposeBox("/var/run/YUREID"), wantErr: ErrInvalid},
+		{name: "contains another mount", acl: &fakeACL{}, box: exposeBox("/var/run/svcd/x"), wantErr: ErrInvalid},
+		{name: "same path as another mount", acl: &fakeACL{}, box: exposeBox("/var/run/SVCD"), wantErr: ErrInvalid},
 		{
 			name: "missing exposures root", acl: &fakeACL{}, box: exposeBox(), wantErr: ErrInvalid,
 			setup: func(t *testing.T, dataRoot string) {
@@ -178,7 +178,7 @@ func TestExposeBindRefuses(t *testing.T) {
 			name: "symlinked namespace dir", acl: &fakeACL{}, box: exposeBox(), wantErr: ErrInvalid,
 			setup: func(t *testing.T, dataRoot string) {
 				elsewhere := t.TempDir()
-				if err := os.Symlink(elsewhere, filepath.Join(hostshare.ExposeRoot(dataRoot), "yurei-system")); err != nil {
+				if err := os.Symlink(elsewhere, filepath.Join(hostshare.ExposeRoot(dataRoot), "ops-system")); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -186,7 +186,7 @@ func TestExposeBindRefuses(t *testing.T) {
 		{
 			name: "symlinked pod dir", acl: &fakeACL{}, box: exposeBox(), wantErr: ErrInvalid,
 			setup: func(t *testing.T, dataRoot string) {
-				ns := filepath.Join(hostshare.ExposeRoot(dataRoot), "yurei-system")
+				ns := filepath.Join(hostshare.ExposeRoot(dataRoot), "ops-system")
 				if err := os.Mkdir(ns, 0o711); err != nil {
 					t.Fatal(err)
 				}
@@ -198,7 +198,7 @@ func TestExposeBindRefuses(t *testing.T) {
 		{
 			name: "pod dir is a file", acl: &fakeACL{}, box: exposeBox(), wantErr: ErrInvalid,
 			setup: func(t *testing.T, dataRoot string) {
-				ns := filepath.Join(hostshare.ExposeRoot(dataRoot), "yurei-system")
+				ns := filepath.Join(hostshare.ExposeRoot(dataRoot), "ops-system")
 				if err := os.Mkdir(ns, 0o711); err != nil {
 					t.Fatal(err)
 				}
@@ -297,11 +297,11 @@ func TestExposeRemoveStaysUnderRoot(t *testing.T) {
 		name, ns, pod string
 		wantErr       bool
 	}{
-		{"traversal pod name", "yurei-system", "..", true},
+		{"traversal pod name", "ops-system", "..", true},
 		{"traversal namespace", "..", "demo-0", true},
 		{"symlinked namespace", "linked", "demo-0", true},
-		{"missing pod", "yurei-system", "gone", false},
-		{"the pod", "yurei-system", "demo-0", false},
+		{"missing pod", "ops-system", "gone", false},
+		{"the pod", "ops-system", "demo-0", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if err := RemoveExposures(dataRoot, c.ns, c.pod); (err != nil) != c.wantErr {

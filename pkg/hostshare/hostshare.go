@@ -64,7 +64,7 @@ type Entry struct {
 	Mode Mode
 	Path string
 	// Namespaces limits the entry to pods in these namespaces: each is a
-	// namespace name or a prefix pattern ending in one '*' (yurei-p-*). Empty
+	// namespace name or a prefix pattern ending in one '*' (ops-p-*). Empty
 	// is node-wide: the entry admits a pod in any namespace.
 	Namespaces []string
 }

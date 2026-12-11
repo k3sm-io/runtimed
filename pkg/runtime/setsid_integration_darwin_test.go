@@ -38,14 +38,14 @@ import (
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
-// B1868: a native pod's process that left its process group with setsid, and
+// A native pod's process that left its process group with setsid, and
 // whose parent then exited, must not outlive the pod: not its DeletePod, and not
 // the startup reap after a daemon binary change. Every process here is one the
 // test started; nothing else on the host is signalled or inspected beyond the
 // sweep under test.
 
 // setsidRig is a real runtime (exec-shim Seatbelt backend, posix_spawn
-// supervisor) plus the B1868 fixture binary, all under one short root.
+// supervisor) plus the setsid fixture binary, all under one short root.
 type setsidRig struct {
 	root, shim, fixture string
 	backend             *sandbox.ExecShimBackend
@@ -78,7 +78,7 @@ func newSetsidRig(t *testing.T) *setsidRig {
 	return &setsidRig{root: root, shim: shim, fixture: filepath.Join(root, "setsidchild"), backend: backend}
 }
 
-// runtime opens a Runtime on the rig's root. fingerprint stands for the daemon
+// runtime opens a Runtime on a temporary root. fingerprint stands for the daemon
 // build: a different one is a binary change, after which nothing re-attaches.
 func (g *setsidRig) runtime(t *testing.T, fingerprint string) *Runtime {
 	t.Helper()
@@ -164,7 +164,7 @@ func (g *setsidRig) startSetsidPod(t *testing.T, rt *Runtime, podID, mode string
 	}
 }
 
-// mustBeEscaped asserts the fixture did what B1868 is about: the sleeper is
+// mustBeEscaped asserts the fixture did what the setsid test is about: the sleeper is
 // launchd's child in its own session, outside every container group.
 func (g *setsidRig) mustBeEscaped(t *testing.T, pid int) {
 	t.Helper()

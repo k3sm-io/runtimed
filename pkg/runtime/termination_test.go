@@ -350,7 +350,7 @@ func TestContainerExitFinalizesTerminatedState(t *testing.T) {
 		}
 	})
 
-	// capture despite request-ctx cancel: under the M2 daemon split the CreatePod
+	// capture despite request-ctx cancel: under the daemon split the CreatePod
 	// ctx is canceled when the unary handler returns. The output must still reach
 	// the log file, proving watchContainerExit + the reaper run on the detached
 	// pod-lifetime ctx, not the request ctx.

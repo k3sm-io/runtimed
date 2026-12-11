@@ -29,9 +29,9 @@ import (
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
-// TestGeneratedProfileAppliesOnDarwin feeds a realistic M2 profile to the same
+// TestGeneratedProfileAppliesOnDarwin feeds a realistic native-pod profile to the same
 // libsandbox the runtime uses (/usr/bin/sandbox-exec), so an invalid SBPL construct
-// (the `path-equal` class of bug that broke every M2 pod) fails here, not on the
+// (the `path-equal` class of bug that broke every native pod) fails here, not on the
 // live gate. It skips where sandbox-exec is absent (non-darwin CI).
 func TestGeneratedProfileAppliesOnDarwin(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/sandbox-exec"); err != nil {

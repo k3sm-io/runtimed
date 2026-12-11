@@ -307,8 +307,8 @@ func TestMergeRunSpecRunAsNonRoot(t *testing.T) {
 	}
 }
 
-// TestIsHostPathReference pins the DISCRIMINATOR: an absolute path is the M0
-// host-binary convention and everything else is an OCI reference. The two are
+// TestIsHostPathReference pins the DISCRIMINATOR: an absolute path is the host-path
+// binary convention and everything else is an OCI reference. The two are
 // disjoint by construction, which is what makes the discriminator a property of
 // the value rather than a mode a caller sets.
 func TestIsHostPathReference(t *testing.T) {

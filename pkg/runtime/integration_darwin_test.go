@@ -43,7 +43,7 @@ import (
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
-// TestIntegrationFullStackCreatePod drives the entire M1 runtime end-to-end with
+// TestIntegrationFullStackCreatePod drives the entire runtime end-to-end with
 // the PRODUCTION subsystems: the real exec-shim sandbox.Backend (libsandbox
 // confinement), the real posix_spawn/kqueue supervisor, and the signature gate —
 // running a host-binary pod (a generated arm64 binary) to completion under

@@ -25,16 +25,16 @@ func TestParseIpcs(t *testing.T) {
 	out := []byte(`IPC status from <running system> as of Mon Nov 16 22:14:13 EST 2026
 T     ID     KEY        MODE       OWNER    GROUP
 Message Queues:
-q  65536 0x00000000 --rw-------     miko    staff
+q  65536 0x00000000 --rw-------     jane    staff
 
 T     ID     KEY        MODE       OWNER    GROUP
 Shared Memory:
-m 589824 0x200b69c8 --rw-------     miko    staff
+m 589824 0x200b69c8 --rw-------     jane    staff
 m 1048577 0x00000000 --rw-------    _k3sm   _k3sm
 
 T     ID     KEY        MODE       OWNER    GROUP
 Semaphores:
-s 589825 0x200b69ca --ra-------     miko    staff
+s 589825 0x200b69ca --ra-------     jane    staff
 `)
 	got, err := parseIpcs(out)
 	if err != nil {

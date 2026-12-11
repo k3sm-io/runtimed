@@ -24,7 +24,7 @@ import (
 	"testing"
 )
 
-// TestVMAvailableRequiresEntitledHelper is the named gate. It proves the vm
+// TestVMAvailableRequiresEntitledHelper is the gate for vm availability. It proves the vm
 // backend's availability is the full five-term conjunction — darwin, the macOS
 // floor, +[VZVirtualMachine isSupported], the k3sm-vmhost helper resolving at its
 // installed path, and that helper's signature being valid and
