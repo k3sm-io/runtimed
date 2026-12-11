@@ -45,16 +45,27 @@ import "strings"
 //     exact names are tighter and cost nothing, since neither varies by family.
 //
 // Everything else that was proposed was measured UNNECESSARY and is deliberately
-// absent: no (allow mach-lookup (global-name "com.apple.MTLCompilerService")) — the
-// Metal front-end compiles in-process on macOS 26 and a cold JIT succeeds without
-// it; no (allow iokit-get-properties); no /private/var/db/CVMS read; and NO
-// shader-cache write allow at all. That last one matters most: the confined pod can
-// neither list nor write DARWIN_USER_CACHE_DIR/com.apple.metal{,fe} and generation
-// plus cold JIT still succeed, so the profile's core invariant — no file-write*
-// outside the pod's own data volume — stays intact and there is no cross-pod
-// shader-cache channel to disclose.
+// absent: no (allow mach-lookup (global-name "com.apple.MTLCompilerService")), no
+// (allow iokit-get-properties), no /private/var/db/CVMS read, and NO shader-cache
+// write allow at all. That last one matters most: the profile's core invariant, no
+// file-write* outside the pod's own data volume, stays intact.
 //
-// The one residual, recorded rather than hidden: only M1-family hardware (G13X) was
+// Where Metal compiles changed between releases, and the reasoning above was first
+// measured on the older one. On macOS 26 the Metal front end compiled in-process
+// and a cold JIT succeeded with the pod unable to list or write
+// DARWIN_USER_CACHE_DIR/com.apple.metal{,fe}. On macOS 27.2 the library build runs
+// out of process, in MTLCompilerService, and that service writes com.apple.metalfe
+// and com.apple.gpuarchiver under the cache dir the pod names. It still needs no
+// rule here, but it does constrain which cache dir a GPU pod may name: a per-pod
+// cache dir (runtime's per-pod Darwin user dirs, a link into the pod's data volume)
+// is reachable by the service only through a sandbox extension the pod would have
+// to issue, a confined pod cannot issue one, and the build fails with EPERM. So
+// the runtime gives a GPU pod no per-pod user dirs and it keeps the node user's
+// shared cache tree, which the service writes on the pod's behalf. The pod itself
+// still writes nothing there; the residual is that GPU pods on a node share the
+// compiler service's cache, as they did before per-pod user dirs existed.
+//
+// The other residual, recorded rather than hidden: only M1-family hardware (G13X) was
 // available to the spike, so "family-independent" rests on the names' form plus
 // Apple's own practice, not on an M3/M4 measurement. What makes that safe is the
 // fail-closed control this rule set deliberately does not carry — see

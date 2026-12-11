@@ -251,6 +251,100 @@ func TestPodUserDirs(t *testing.T) {
 	})
 }
 
+// TestPodUserDirsByPodKind pins which pods get the per-pod Darwin user dirs.
+// A GPU pod gets no suffix, no links and no targets: on macOS 27.2 Metal
+// compiles in MTLCompilerService, which cannot write through the pod's cache
+// link, so the pod must keep the shared per-user cache tree. Every other pod,
+// an Xcode pod included, keeps its per-pod dirs; a pod that is both is a GPU
+// pod. Each case checks create, a later spawn's re-ensure and the exec-time
+// readiness check, so the suffix cannot come back on a later process.
+func TestPodUserDirsByPodKind(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*runtimev1.SandboxProfile)
+		want   bool
+	}{
+		{name: "plain pod", mutate: func(*runtimev1.SandboxProfile) {}, want: true},
+		{name: "xcode pod", mutate: func(sp *runtimev1.SandboxProfile) { sp.XcodeToolchainDir = testDevDir }, want: true},
+		{name: "gpu pod", mutate: func(sp *runtimev1.SandboxProfile) { sp.AllowGpu = true }, want: false},
+		{name: "gpu xcode pod", mutate: func(sp *runtimev1.SandboxProfile) {
+			sp.AllowGpu = true
+			sp.XcodeToolchainDir = testDevDir
+		}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe, temp, cache := fakeUserDirs(t)
+			sp := &fakeSpawner{}
+			rt := newTestRuntime(t, Deps{Spawner: sp, Waiter: newBlockingWaiter(), DarwinUserDirs: probe})
+			podID := "pod-kind-" + strings.ReplaceAll(tc.name, " ", "-")
+			box := hostBinBox(rt, podID)
+			tc.mutate(box.GetSandboxProfile())
+			mustCreatePod(t, rt, box)
+
+			sfx := sandbox.UserDirSuffixPrefix + podID
+			got, has := envValue(lastSpec(t, sp), userDirSuffixEnv)
+			if has != tc.want || (has && got != sfx) {
+				t.Errorf("launch env %s = %q (present %v), want present %v with %q", userDirSuffixEnv, got, has, tc.want, sfx)
+			}
+			// A later spawn re-ensures the links; it must not make them for a
+			// GPU pod either.
+			rt.ensurePodUserDirLinks(box)
+			for _, l := range []string{filepath.Join(temp, sfx), filepath.Join(cache, sfx)} {
+				_, err := os.Lstat(l)
+				if exists := err == nil; exists != tc.want {
+					t.Errorf("link %s exists = %v (%v), want %v", l, exists, err, tc.want)
+				}
+			}
+			tempTarget, cacheTarget := podUserDirTargets(derivedRootfs(t, rt, podID))
+			for _, d := range []string{tempTarget, cacheTarget} {
+				_, err := os.Stat(d)
+				if exists := err == nil; exists != tc.want {
+					t.Errorf("target %s exists = %v (%v), want %v", d, exists, err, tc.want)
+				}
+			}
+			// The exec path's check (exec.go strips the stored suffix when
+			// this reports false) and a fresh env build agree.
+			if _, ok := rt.podUserDirLinksReady(box); ok != tc.want {
+				t.Errorf("podUserDirLinksReady = %v, want %v", ok, tc.want)
+			}
+			env, err := rt.containerEnv(box, box.GetContainers()[0], nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, has := envValue(env, userDirSuffixEnv); has != tc.want {
+				t.Errorf("rebuilt env carries %s = %v, want %v", userDirSuffixEnv, has, tc.want)
+			}
+		})
+	}
+}
+
+// TestGPUPodLinksFromAnEarlierRuntimeAreRemoved: a GPU pod linked before GPU
+// pods were left out still has its links removed with the pod, because
+// removal is keyed on the pod id alone.
+func TestGPUPodLinksFromAnEarlierRuntimeAreRemoved(t *testing.T) {
+	probe, temp, cache := fakeUserDirs(t)
+	rt := newTestRuntime(t, Deps{Spawner: &fakeSpawner{}, Waiter: newBlockingWaiter(), DarwinUserDirs: probe})
+	const podID = "pod-gpu-old"
+	box := hostBinBox(rt, podID)
+	box.GetSandboxProfile().AllowGpu = true
+	mustCreatePod(t, rt, box)
+	sfx := sandbox.UserDirSuffixPrefix + podID
+	links := []string{filepath.Join(temp, sfx), filepath.Join(cache, sfx)}
+	for _, l := range links {
+		if err := os.Symlink(t.TempDir(), l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rt.removePodDir(podID); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range links {
+		if _, err := os.Lstat(l); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("link %s survived the GPU pod: %v", l, err)
+		}
+	}
+}
+
 func containsLine(s, line string) bool {
 	return slices.Contains(strings.Split(s, "\n"), line)
 }
