@@ -1,0 +1,122 @@
+{
+  "palette": "github-slate",
+  "palette_overrides": {
+    "bg": "#0a0b0d",
+    "card": "#101216",
+    "subcard": "#161920",
+    "chip": "#1a1d24",
+    "border": "#23262c",
+    "border_light": "#454a53",
+    "fg": "#f3f4f6",
+    "muted": "#9aa1a9",
+    "dim": "#6b7177",
+    "cyan": "#7d97ff",
+    "blue": "#6f88fe",
+    "violet": "#b9c5ff",
+    "teal": "#4cc287",
+    "amber": "#e0a33e",
+    "coral": "#c9302c"
+  },
+  "attribution": false,
+  "divider": true,
+  "hero": {
+    "wordmark": "k3sm runtimed",
+    "eyebrow": "NATIVE DARWIN RUNTIME DAEMON  \u00b7  GO",
+    "mark": {
+      "svg_file": "../k3sm-mark-flutter.svg",
+      "preserve_colors": true,
+      "tile_from": "#070d3d",
+      "tile_to": "#05092b",
+      "tile_border": "#3a4380"
+    },
+    "headline": [
+      "Seatbelt & APFS pods.",
+      "Opt-in Linux micro-VMs."
+    ],
+    "headline_second_accent": "cyan",
+    "subtitle": [
+      "Turns Pod specs into Seatbelt-confined Mach-O procs via kqueue.",
+      "APFS clonefile OCI layers, ad-hoc signing, and opt-in micro-VMs."
+    ],
+    "chips": [
+      {
+        "label": "Seatbelt Profiles",
+        "accent": "cyan"
+      },
+      {
+        "label": "APFS clonefile",
+        "accent": "blue"
+      },
+      {
+        "label": "vm RuntimeClass",
+        "accent": "teal"
+      }
+    ],
+    "schematic": {
+      "title": "POD MATERIALIZATION",
+      "left": {
+        "title": "OCI",
+        "sub": "clonefile"
+      },
+      "center": {
+        "title": "RUNTIMED",
+        "sub1": "seatbelt",
+        "sub2": "kqueue"
+      },
+      "right": {
+        "title": "PROC",
+        "sub": "or vm"
+      },
+      "status": "apis gRPC \u00b7 posix_spawn + kqueue",
+      "status_accent": "teal",
+      "status_pulse": true
+    },
+    "alt": "k3sm runtimed -- Seatbelt & APFS pods. Opt-in Linux micro-VMs."
+  },
+  "nav": [
+    {
+      "label": "Repo Position",
+      "url": "#where-this-repo-sits",
+      "accent": "cyan"
+    },
+    {
+      "label": "Layout",
+      "url": "#repository-layout",
+      "accent": "blue"
+    },
+    {
+      "label": "apis",
+      "url": "https://github.com/k3sm-io/apis",
+      "accent": "teal"
+    },
+    {
+      "label": "linux-guest",
+      "url": "https://github.com/k3sm-io/linux-guest",
+      "accent": "amber"
+    }
+  ],
+  "cards": [
+    {
+      "eyebrow": "NATIVE PATH  \u00b7  MACOS",
+      "title": "Image, Mount & Supervision",
+      "accent": "cyan",
+      "url": "#repository-layout",
+      "lines": [
+        "Content-addressed OCI pull with APFS copy-on-write,",
+        "signature policy gating, and posix_spawn + kqueue."
+      ],
+      "footer": "PKG/IMAGE \u00b7 PKG/MOUNT \u00b7 SEATBELT"
+    },
+    {
+      "eyebrow": "OPT-IN LINUX  \u00b7  VIRTUALIZATION",
+      "title": "Per-Pod linux/arm64 Micro-VM",
+      "accent": "blue",
+      "url": "#where-this-repo-sits",
+      "lines": [
+        "Boots sha256-pinned linux-guest kernel & initramfs",
+        "over Apple Virtualization.framework for vm pods."
+      ],
+      "footer": "RUNTIMECLASSNAME: VM  \u00b7  ARM64"
+    }
+  ]
+}

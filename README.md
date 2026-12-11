@@ -1,3 +1,23 @@
+<!-- markframe:start -->
+<p align="center">
+  <img src="./brand/readme/hero.svg" width="100%" alt="k3sm runtimed -- Seatbelt &amp; APFS pods. Opt-in Linux micro-VMs."/>
+</p>
+
+<p align="center">
+  <a href="#where-this-repo-sits"><img src="./brand/readme/nav-repo-position.svg" alt="Repo Position"/></a>&nbsp;
+  <a href="#repository-layout"><img src="./brand/readme/nav-layout.svg" alt="Layout"/></a>&nbsp;
+  <a href="https://github.com/k3sm-io/apis"><img src="./brand/readme/nav-apis.svg" alt="apis"/></a>&nbsp;
+  <a href="https://github.com/k3sm-io/linux-guest"><img src="./brand/readme/nav-linux-guest.svg" alt="linux-guest"/></a>
+</p>
+
+<p align="center">
+  <a href="#repository-layout"><img src="./brand/readme/card-image-mount-supervision.svg" width="48.8%" alt="Image, Mount &amp; Supervision"/></a>&nbsp;
+  <a href="#where-this-repo-sits"><img src="./brand/readme/card-per-pod-linux-arm64-micro-vm.svg" width="48.8%" alt="Per-Pod linux/arm64 Micro-VM"/></a>
+</p>
+
+---
+<!-- markframe:end -->
+
 # runtimed
 
 `runtimed` is the native container runtime for [k3sm](https://github.com/k3sm-io/k3sm), a
