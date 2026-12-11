@@ -1320,7 +1320,7 @@ README header); no runtime/proto/datastore change. One signed binary.
 DAG: `apis → runtimed` within M8. runtimed owns the **largest M8 slice (size L)** — the heaviest M8 sub-phase; product
 design in k3sm's DESIGN document (§5a/§5c), security posture in its privilege-model document.
 **Entry (amended 2026-08-29, operator-directed):** the M11 edge is **narrowed to the
-`runtimed:M11` deliverable only** (d1–d5 need only d7's output), so M8 does not wait
+OCI-layer unpacker deliverable only** (the other guest deliverables need only the unpacker's output), so M8 does not wait
 on the rest of the M11 wave; entry is **additionally gated on the recorded S1/S2/S3 findings**
 (`k3sm:M8`, lab-run).
 
@@ -1451,7 +1451,7 @@ cut truthful for the two new cross-process contracts). `Code-Hex/vz` confined to
 **owned here as `M11`** (re-homed 2026-07-11; built FIRST in-wave — d1 extends it; the MLX
 slice consumes it via its `depends_on: [runtimed:M11]` edge). RE-SEQUENCED PRE-LAUNCH per the
 authoritative plan doc — ships functional-EXPERIMENTAL at v0.1.
-**Deliverables** — see the frontmatter `M11…d9` for the binding detail: d0 platform selection
+**Deliverables** — see the frontmatter for the binding detail: d0 platform selection
 (drainable now — fixes the silent linux/amd64 default); d1 Linux rootfs builder + ownership
 sidecar + case-sensitive-APFS snapshot volume + `MergeRunSpec` (also completes the native
 image path); d2 `pkg/vmhost`/`cmd/k3sm-vmhost` (Code-Hex/vz; entitled helper; additive `Available()`
@@ -1472,7 +1472,7 @@ and the helper running **unconfined** as a measured choice (both Seatbelt denial
 entitlement assert ("vmhost carries exactly `com.apple.security.virtualization`, never the
 code-running trio"), the brew source-build entitlement step, release-time initramfs composition.
 `doc.go` for `pkg/vmhost` + `pkg/guestinit`.
-**Acceptance (exit gate)** — frontmatter `M11…a9`; the *multi-pod / Rosetta / virtiofs-idmap*
+**Acceptance (exit gate)** — the acceptance rows in the frontmatter; the *multi-pod / Rosetta / virtiofs-idmap*
 legs stay the M11 lab gate (`hack/lab/m11.sh`), never auto-greened. The single-pod boot leg is no
 longer only lab-gated: d9's `a8` proves the spine unit-side against fakes, and it was additionally
 run live on an entitled test Mac. That live run is now a COMMITTED, RE-RUNNABLE artifact rather than a
