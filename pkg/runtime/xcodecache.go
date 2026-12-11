@@ -163,8 +163,8 @@ func (r *Runtime) stageXcodeCache(box *runtimev1.PodBox, dataVol string, succeed
 	// The pod owns its data volume, so it could have replaced its home, or any
 	// directory under it, with a link. Stage opens every directory on the way
 	// with O_NOFOLLOW and clones relative to the open descriptors, so a
-	// process that survived the pod's stop (one that left its process group,
-	// B1868) cannot redirect the clone by swapping a path after it was checked.
+	// process that survived the pod's stop (one that left its process group)
+	// cannot redirect the clone by swapping a path after it was checked.
 	// The pod can also replace its data volume itself (its rootfs) with a
 	// link to another pod's, so the walk starts at the pod dir, which it
 	// cannot replace.

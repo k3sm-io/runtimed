@@ -14,12 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Command setsidchild is the B1868 fixture. Run as a pod's container with
+// Command setsidchild is the setsid fixture. Run as a pod's container with
 // arguments <pidfile> <stay|exit|swap:<dir>:<target>>, it re-executes itself as an intermediate in
 // a NEW session (setsid, so a new process group too); the intermediate starts
 // /bin/sleep, records the sleeper's pid in <pidfile> and exits at once, so the
 // sleeper is reparented to launchd outside the container's group and tree (the
-// shape of Yureisha's agentd worker). The container then stays, or exits. In
+// shape of a supervising agent's worker). The container then stays, or exits. In
 // swap mode it first removes <dir> (its own rootfs) and puts a symlink to
 // <target> in its place: the hostile pod that tries to pass another pod's
 // processes off as its own.

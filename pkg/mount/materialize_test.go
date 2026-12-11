@@ -228,7 +228,7 @@ func TestMaterializeOptionalMissing(t *testing.T) {
 func TestMaterializeSkipsExposeVolume(t *testing.T) {
 	dataVol := t.TempDir()
 	box := boxWith(
-		&runtimev1.Volume{Name: "sockets", Expose: &runtimev1.ExposeVolumeSource{User: "miko", Uid: 501}},
+		&runtimev1.Volume{Name: "sockets", Expose: &runtimev1.ExposeVolumeSource{User: "jane", Uid: 501}},
 		&runtimev1.Volume{Name: "scratch", EmptyDir: &runtimev1.EmptyDirVolumeSource{}},
 	)
 	layout, err := Materialize(context.Background(), box, dataVol, "", nil)

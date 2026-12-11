@@ -33,7 +33,7 @@ import (
 
 // TestPathShimReachesSharedVolumeAlias runs the pod shape "sh -c" in a
 // re-signed bash with the built path shim against a data volume
-// mount.Materialize rendered for one emptyDir mounted at /yurei-project-tools
+// mount.Materialize rendered for one emptyDir mounted at /project-tools
 // by an init container and at a nested path under an existing host parent by
 // the main container. The main container's shell, configured with only its own
 // mount path, cds into that path and reads the init container's file: the
@@ -52,7 +52,7 @@ func TestPathShimReachesSharedVolumeAlias(t *testing.T) {
 		if fi, err := os.Stat(parent); err != nil || !fi.IsDir() {
 			continue
 		}
-		mainPath := parent + "/k3sm-b1927-yurei"
+		mainPath := parent + "/k3sm-alias-main"
 		if _, err := os.Lstat(mainPath); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("host path %s exists (err=%v); the test needs it absent", mainPath, err)
 		}
@@ -75,14 +75,14 @@ func TestPathShimReachesSharedVolumeAlias(t *testing.T) {
 			box := &runtimev1.PodBox{
 				PodId:          "pod-1",
 				Volumes:        []*runtimev1.Volume{vol},
-				InitContainers: []*runtimev1.Container{{Name: "init", VolumeMounts: []*runtimev1.VolumeMount{{Name: "tools", MountPath: "/yurei-project-tools"}}}},
+				InitContainers: []*runtimev1.Container{{Name: "init", VolumeMounts: []*runtimev1.VolumeMount{{Name: "tools", MountPath: "/project-tools"}}}},
 				Containers:     []*runtimev1.Container{{Name: "main", VolumeMounts: []*runtimev1.VolumeMount{{Name: "tools", MountPath: mainPath}}}},
 			}
 			if _, err := mount.Materialize(context.Background(), box, rootfs, "", nil); err != nil {
 				t.Fatalf("Materialize: %v", err)
 			}
 			// The init container writes through its own mount path.
-			out, err := run(t, rootfs, "/yurei-project-tools", "echo TOOL > /yurei-project-tools/tool")
+			out, err := run(t, rootfs, "/project-tools", "echo TOOL > /project-tools/tool")
 			if err != nil {
 				t.Fatalf("init write: %v\n%s", err, out)
 			}

@@ -251,7 +251,7 @@ func TestVMPodAttachRoutesToGuestAgent(t *testing.T) {
 		st.feed(&runtimev1.AttachRequest{PodId: "pod-native", Stdin: true, Stdout: true})
 		st.closeSend()
 
-		// The M2 native limitation still applies, and the guest was never dialed.
+		// The native-process limitation still applies, and the guest was never dialed.
 		if code := status.Code(rt.Attach(st)); code != codes.Unimplemented {
 			t.Errorf("native attach with stdin = %s, want Unimplemented", code)
 		}

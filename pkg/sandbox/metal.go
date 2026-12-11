@@ -22,8 +22,8 @@ import "strings"
 // the default-deny profile: the two IOKit USER-CLIENT classes a Metal device open
 // requires. It is lab-derived, not designed — a spike ran a full MLX
 // generation and a COLD Metal-kernel JIT compile under the generated profile on an
-// Apple M1-family / macOS 26.5.2 rig and reduced the allow-set to exactly these
-// two names by ablation (k3sm hack/spike/m8 findings-s1.md).
+// Apple M1-family / macOS 26.5.2 test Mac and reduced the allow-set to exactly these
+// two names by ablation.
 //
 // Three properties of that measurement are load-bearing here, because each one
 // forecloses a rule a reader would otherwise expect to find:
@@ -31,7 +31,7 @@ import "strings"
 //   - The filter binds the USER CLIENT, not the accelerator IOService. The
 //     designed-first candidate — a single
 //     (iokit-registry-entry-class-prefix "AGXAcceleratorG") prefix rule — MATCHES
-//     nothing: on that rig the IOService is AGXAcceleratorG13X but the object MLX
+//     nothing: on that test Mac the IOService is AGXAcceleratorG13X but the object MLX
 //     opens is AGXDeviceUserClient, so the prefix was derived from the wrong axis.
 //     Do not reinstate it.
 //   - Both names are FAMILY-independent. Neither carries a G13X/G14/G16 suffix, so

@@ -184,7 +184,7 @@ func WithTotalBytes(total TotalBytesFunc) PullerOption {
 // RECORDED residual, not fixed here: the ingest path (LoadImage and the image-load CLI)
 // writes the same store without traversing this function, so an operator
 // streaming a tarball can still fill the volume. That path is not a pull and its
-// admission is its own item's business.
+// admission is outside this function.
 func (p *Puller) admitFetch(ref string) error {
 	floor := p.pullFloor()
 	root := p.cache.Root()

@@ -41,7 +41,7 @@ import (
 // rewrite to make its guest answer for a different pod.
 //
 // The residual is honest: a pod_id field on GuestSpec would be the cleaner home,
-// and adding one is an apis change, tracked separately.
+// and adding one is a change to the apis module.
 //
 // # Who writes it
 //

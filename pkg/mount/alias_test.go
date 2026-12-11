@@ -63,13 +63,13 @@ func TestSameVolumeDifferentMountPathsShareOneDir(t *testing.T) {
 		if prepare != nil {
 			prepare(t, dataVol)
 		}
-		box := twoPathBox(&runtimev1.Volume{Name: "tools", EmptyDir: &runtimev1.EmptyDirVolumeSource{}}, "/yurei-project-tools", mainPath)
+		box := twoPathBox(&runtimev1.Volume{Name: "tools", EmptyDir: &runtimev1.EmptyDirVolumeSource{}}, "/project-tools", mainPath)
 		layout, err := Materialize(ctx, box, dataVol, "", nil)
 		if err != nil {
 			t.Fatalf("Materialize: %v", err)
 		}
 		// The init container fills the emptyDir through its own mount path...
-		if err := os.WriteFile(rebased(dataVol, "/yurei-project-tools", "bin-tool"), []byte("TOOL"), 0o755); err != nil {
+		if err := os.WriteFile(rebased(dataVol, "/project-tools", "bin-tool"), []byte("TOOL"), 0o755); err != nil {
 			t.Fatalf("write through the init container's mount path: %v", err)
 		}
 		// ...and the main container sees it at its own.
@@ -81,7 +81,7 @@ func TestSameVolumeDifferentMountPathsShareOneDir(t *testing.T) {
 		if err := os.WriteFile(rebased(dataVol, mainPath, "from-main"), []byte("M"), 0o644); err != nil {
 			t.Fatalf("write through %s: %v", mainPath, err)
 		}
-		if got, err := os.ReadFile(rebased(dataVol, "/yurei-project-tools", "from-main")); err != nil || string(got) != "M" {
+		if got, err := os.ReadFile(rebased(dataVol, "/project-tools", "from-main")); err != nil || string(got) != "M" {
 			t.Fatalf("read back through the init path = %q, %v", got, err)
 		}
 		// The mount path is a directory once followed (cd into it works).
@@ -92,7 +92,7 @@ func TestSameVolumeDifferentMountPathsShareOneDir(t *testing.T) {
 		for _, m := range layout.Mounts {
 			paths[m.Path] = true
 		}
-		for _, p := range []string{"/yurei-project-tools", mainPath} {
+		for _, p := range []string{"/project-tools", mainPath} {
 			if !paths[filepath.Join(dataVol, p)] {
 				t.Errorf("Layout.Mounts = %+v, missing %s", layout.Mounts, p)
 			}
@@ -107,7 +107,7 @@ func TestSameVolumeDifferentMountPathsShareOneDir(t *testing.T) {
 	// content: the nested mount path is still a directory reached through
 	// the existing parent, and the parent's content is left alone.
 	t.Run("emptyDir at a nested path under an existing parent", func(t *testing.T) {
-		emptyDirCase(t, "/opt/yurei", func(t *testing.T, dataVol string) {
+		emptyDirCase(t, "/opt/app", func(t *testing.T, dataVol string) {
 			if err := os.MkdirAll(filepath.Join(dataVol, "opt", "other"), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -233,7 +233,7 @@ func TestSameVolumeDifferentMountPathsShareOneDir(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dataVol, "opt", "tools", "image-file"), []byte("I"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		box := twoPathBox(&runtimev1.Volume{Name: "tools", EmptyDir: &runtimev1.EmptyDirVolumeSource{}}, "/yurei-project-tools", "/opt/tools")
+		box := twoPathBox(&runtimev1.Volume{Name: "tools", EmptyDir: &runtimev1.EmptyDirVolumeSource{}}, "/project-tools", "/opt/tools")
 		if _, err := Materialize(ctx, box, dataVol, "", nil); err == nil {
 			t.Fatal("Materialize replaced a non-empty directory with the alias")
 		}

@@ -34,7 +34,7 @@ var testPlatform = image.Platform{OS: "darwin", Architecture: "arm64"}
 //
 // # The counterfactual it pins
 //
-// The M8 lab session loaded an mlx-serve archive: `k3sm image df` measured its
+// A session on a real node loaded an mlx-serve archive: `k3sm image df` measured its
 // 1.5 GiB and `k3sm image ls` printed nothing, because the listing walked
 // Cache.Roots — the per-pod reachability set — and a freshly imported image has
 // no pod behind it. That is not a display bug; it is the listing answering a

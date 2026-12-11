@@ -30,7 +30,7 @@ func TestSymbolsResolve(t *testing.T) {
 	}
 }
 
-// TestResourceSymbolsResolve is the M2 half of the symbol-canary (acceptance check): it asserts the userspace-resource SPI the memory subsystem links
+// TestResourceSymbolsResolve is the resource half of the symbol canary: it asserts the userspace-resource SPI the memory subsystem links
 // — proc_pid_rusage (public, <libproc.h>) and memorystatus_control (private
 // jetsam SPI, no public header) — still resolves on the current macOS. As with
 // the libsandbox half, the load-bearing check is that canary_darwin.go LINKS; a
@@ -38,7 +38,7 @@ func TestSymbolsResolve(t *testing.T) {
 // accounting at runtime.
 func TestResourceSymbolsResolve(t *testing.T) {
 	if !resourceSymbolsResolve() {
-		t.Fatal("M2 resource SPI symbols (proc_pid_rusage / memorystatus_control) did not resolve (an OS update may have removed them)")
+		t.Fatal("resource SPI symbols (proc_pid_rusage / memorystatus_control) did not resolve (an OS update may have removed them)")
 	}
 }
 

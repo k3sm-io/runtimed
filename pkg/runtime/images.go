@@ -803,7 +803,7 @@ func newArtifactPuller(cache *image.Cache, index *image.FileIndex, flat image.Fl
 // after the call returns: the artifact record is a GC root until it is removed
 // (artifact.Views.Forget).
 //
-// pull_policy is carried on the wire but not consulted yet: every call resolves
+// pull_policy is carried on the wire but not consulted: every call resolves
 // the manifest, and only the layers not already cached are fetched.
 func (s *imagesService) PullArtifact(ctx context.Context, req *runtimev1.PullArtifactRequest) (*runtimev1.PullArtifactResponse, error) {
 	if err := ctx.Err(); err != nil {

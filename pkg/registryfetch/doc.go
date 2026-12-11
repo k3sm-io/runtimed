@@ -75,8 +75,8 @@ limitations under the License.
 // closed on a negative or over-cap size and sums without overflow. A zero
 // MaxBytes means no cap; a negative one is refused (ErrPartialCap). Sweep
 // removes old, unclaimed partials and old regular files under a foreign name
-// (which Admit would otherwise count forever), names every foreign entry on
-// PartialStore.Log, and unlinks relative to a descriptor of the directory
+// (which Admit would otherwise count forever), names foreign entries on
+// PartialStore.Log (the first 16, then one summary line for the rest), and unlinks relative to a descriptor of the directory
 // opened O_NOFOLLOW, so it never follows a link. Usage sums the same files
 // Admit counts, by stat alone. Remove deletes one digest's
 // partial and treats a missing one as success; the caller must hold the

@@ -564,7 +564,7 @@ func TestCreateVMPodVolumeSharePlan(t *testing.T) {
 	t.Run("no-share-root-under-workdir-run", func(t *testing.T) {
 		// A binder class mis-rooted inside <workRoot>/run — the daemon socket
 		// tree (netd.sock / runtimed.sock / run/keys) — must be refused: no
-		// share root may ever land in that tree (R7), even one that satisfies
+		// share root may ever land in that tree, even one that satisfies
 		// every other derivation rule.
 		vmb := &fakeVMBackend{available: true}
 		cfg, d := vmPodConfig(t, Deps{VMBackend: vmb})

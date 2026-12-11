@@ -244,7 +244,7 @@ func TestSysVSweepEligibleUser(t *testing.T) {
 		{279, "_k3sm", true},
 		{0, "_k3sm", false},
 		{0, "root", false},
-		{501, "miko", false},
+		{501, "jane", false},
 		{279, "_k3smx", false},
 	} {
 		if got := sysvSweepEligibleUser(tc.uid, tc.name); got != tc.want {

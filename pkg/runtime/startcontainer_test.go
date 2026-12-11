@@ -263,7 +263,7 @@ func TestContainerStartFailureIsTypedByCause(t *testing.T) {
 }
 
 // TestHostBinaryRoutesNeverReachTheReferenceParser pins the exemption the
-// InvalidImageName reason must not swallow: the M0 native sentinel and the
+// InvalidImageName reason must not swallow: the native sentinel and the
 // absolute-host-path convention name a HOST binary, so no reference is parsed
 // and no registry is consulted for either. The puller here fails everything, so
 // a row that reached it could not be green.

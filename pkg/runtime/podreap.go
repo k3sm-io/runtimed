@@ -1064,8 +1064,8 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 		}
 	}
 	// The previous run's pods that nothing re-attached may have left processes
-	// outside every recorded group: a setsid descendant whose parent exited
-	// (B1868). Each still runs under its pod's Seatbelt policy. Only processes
+	// outside every recorded group: a setsid descendant whose parent exited.
+	// Each still runs under its pod's Seatbelt policy. Only processes
 	// that started before this run are candidates, so a pod this run created
 	// under the same id is never touched; SIGKILL at once, as for the groups.
 	for _, podID := range sweepIDs {

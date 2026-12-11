@@ -312,7 +312,7 @@ func TestRefDigestIndexDecidesPresence(t *testing.T) {
 	// The load-bearing invariant. An index entry records that a reference
 	// RESOLVED; it never asserts that anything still needs those bytes. If it
 	// could protect them, a node would accumulate every image it ever pulled and
-	// the disk-pressure GC (B130b) would have nothing to reclaim — and a mutable
+	// the disk-pressure GC would have nothing to reclaim — and a mutable
 	// tag re-pointed by a registry would get to choose what survives.
 	t.Run("an_index_entry_does_not_protect_its_blobs_from_the_gc", func(t *testing.T) {
 		cache, idx := newIndexedCache(t)

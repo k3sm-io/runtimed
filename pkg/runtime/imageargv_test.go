@@ -35,7 +35,7 @@ import (
 //
 // # The counterfactual it pins
 //
-// A rig run on 2026-08-30 measured both halves of the same
+// A run on a real node measured both halves of the same
 // image: mlx-serve's own ENTRYPOINT /bin/python3.12 failed
 // FAILURE_REASON_SIGNATURE_REJECTED with "no such file or directory", while the
 // byte-identical imported image invoked with a relative argv[0] ran to
@@ -55,7 +55,7 @@ import (
 //
 // The two host-binary arms are in the same table for the mutant that matters in
 // the other direction: a fix that resolved every argv[0] under the rootfs would
-// break the M0 native convention, and those rows go red the moment it does.
+// break the host-path native convention, and those rows go red the moment it does.
 func TestPulledImageAbsoluteArgvResolvesInRootfs(t *testing.T) {
 	// The image tree every pulled row materializes: a payload at bin/python3.12,
 	// which is the file an image-relative resolution finds and a host resolution
@@ -68,7 +68,7 @@ func TestPulledImageAbsoluteArgvResolvesInRootfs(t *testing.T) {
 	cases := []struct {
 		name string
 		// container builds the container spec under test. hostBin is an absolute
-		// path to a real file outside any pod rootfs — the host binary the M0
+		// path to a real file outside any pod rootfs — the host binary the
 		// conventions name.
 		container func(hostBin string) *runtimev1.Container
 		// entrypoint is the image config's ENTRYPOINT for the pulled rows (the
@@ -117,7 +117,7 @@ func TestPulledImageAbsoluteArgvResolvesInRootfs(t *testing.T) {
 			want:       func(rootfs, _ string) string { return filepath.Join(rootfs, "bin/python3.12") },
 		},
 		{
-			// M0 native sentinel: command[0] is a HOST path, taken verbatim.
+			// Native sentinel: command[0] is a HOST path, taken verbatim.
 			name: "native_sentinel_absolute_command",
 			container: func(hostBin string) *runtimev1.Container {
 				return &runtimev1.Container{Name: "main", Image: NativeImage, Command: []string{hostBin}}
@@ -126,7 +126,7 @@ func TestPulledImageAbsoluteArgvResolvesInRootfs(t *testing.T) {
 			hostBinary: true,
 		},
 		{
-			// M0 absolute-host-path convention: the image reference IS the binary.
+			// Absolute-host-path convention: the image reference IS the binary.
 			name: "host_path_convention_image_is_the_binary",
 			container: func(hostBin string) *runtimev1.Container {
 				return &runtimev1.Container{Name: "main", Image: hostBin}

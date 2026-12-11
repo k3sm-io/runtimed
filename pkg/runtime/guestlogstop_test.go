@@ -188,7 +188,7 @@ func TestVMContainerOutputDuringStopReachesItsLog(t *testing.T) {
 		p := addVMPod(t, rt, "pod-stop-output", containers...)
 		paths := startStopFollowers(ctx, t, rt, p, g, containers...)
 
-		// The guest's whole stop happens inside StopVM, as on the rig: the stop
+		// The guest's whole stop happens inside StopVM, as on a real node: the stop
 		// signal, the trap's output, the end of each stream.
 		vmb.stopHook = func(string) {
 			close(g.stop)

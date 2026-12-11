@@ -36,7 +36,7 @@ var namespacePattern = regexp.MustCompile(`^[a-z0-9][-a-z0-9]{0,61}\*$`)
 // ValidateNamespaces checks a share line's namespace list, or a delegation's
 // cap: at most maxGrantNamespaces names, each an RFC 1123 label (what
 // Kubernetes allows for a namespace) or a prefix pattern ending in a single
-// '*' (yurei-p-*), with no name repeated. An empty list is valid and means
+// '*' (ops-p-*), with no name repeated. An empty list is valid and means
 // node-wide.
 func ValidateNamespaces(nss []string) error {
 	if len(nss) > maxGrantNamespaces {

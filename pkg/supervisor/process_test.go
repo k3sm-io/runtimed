@@ -309,7 +309,7 @@ func TestEnvCarriesThrough(t *testing.T) {
 	}
 }
 
-// TestNodeNetwork covers the M1 single-node PodNetwork.
+// TestNodeNetwork covers the single-node PodNetwork.
 func TestNodeNetwork(t *testing.T) {
 	cases := []struct {
 		name string

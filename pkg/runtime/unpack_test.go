@@ -381,7 +381,7 @@ func TestUnpackPolicyFollowsTheResolvedBackend(t *testing.T) {
 }
 
 // TestResolveBinaryMergesTheImageConfig pins the wiring of
-// image.MergeRunSpec into the OCI route — the replacement for the M1 placeholder
+// image.MergeRunSpec into the OCI route — the replacement for the earlier placeholder
 // that made argv literally command+args.
 //
 // Two rows are RED AT main in the strongest sense: a container with args and no

@@ -26,7 +26,7 @@ import (
 )
 
 func TestExposeGrantParseRoundTrip(t *testing.T) {
-	in := "rw /Users/dev/Code\nexpose uid=501 user=miko namespaces=yurei-system,tools access=read-write\nexpose uid=502 user=dev namespaces=dev access=read\n"
+	in := "rw /Users/dev/Code\nexpose uid=501 user=jane namespaces=ops-system,tools access=read-write\nexpose uid=502 user=dev namespaces=dev access=read\n"
 	f, err := ParseFile(strings.NewReader(in))
 	if err != nil {
 		t.Fatal(err)
@@ -47,25 +47,25 @@ func TestExposeGrantRefusals(t *testing.T) {
 	for _, line := range []string{
 		"expose uid=20 user=staffer namespaces=a access=read",        // system uid
 		"expose uid=501 user=mi/ko namespaces=a access=read",         // bad name
-		"expose uid=501 user=miko namespaces= access=read",           // no namespace
-		"expose uid=501 user=miko namespaces=Bad_NS access=read",     // not a label
-		"expose uid=501 user=miko namespaces=a access=write",         // bad access
-		"expose uid=501 user=miko namespaces=a",                      // short
-		"expose user=miko uid=501 namespaces=a access=read",          // order
-		"expose uid=501 user=miko namespaces=../x access=read-write", // traversal
+		"expose uid=501 user=jane namespaces= access=read",           // no namespace
+		"expose uid=501 user=jane namespaces=Bad_NS access=read",     // not a label
+		"expose uid=501 user=jane namespaces=a access=write",         // bad access
+		"expose uid=501 user=jane namespaces=a",                      // short
+		"expose user=jane uid=501 namespaces=a access=read",          // order
+		"expose uid=501 user=jane namespaces=../x access=read-write", // traversal
 	} {
 		if _, err := ParseFile(strings.NewReader(line + "\n")); !errors.Is(err, ErrInvalidEntry) {
 			t.Errorf("%q: err = %v, want ErrInvalidEntry", line, err)
 		}
 	}
-	if _, err := Parse(strings.NewReader("expose uid=501 user=miko namespaces=a access=read\n")); err == nil {
+	if _, err := Parse(strings.NewReader("expose uid=501 user=jane namespaces=a access=read\n")); err == nil {
 		t.Error("a user file accepted an exposure grant")
 	}
 }
 
 func TestExposeDirValidatesComponents(t *testing.T) {
-	got, err := ExposeDir("/var/lib/k3sm", "yurei-system", "yureid-0", "sockets")
-	if err != nil || got != "/var/lib/k3sm/expose/yurei-system/yureid-0/sockets" {
+	got, err := ExposeDir("/var/lib/k3sm", "ops-system", "svcd-0", "sockets")
+	if err != nil || got != "/var/lib/k3sm/expose/ops-system/svcd-0/sockets" {
 		t.Fatalf("ExposeDir = %q, %v", got, err)
 	}
 	for _, c := range [][4]string{
@@ -98,22 +98,22 @@ func exposeBox(ns string, x *runtimev1.ExposeVolumeSource, mount *runtimev1.Volu
 }
 
 func TestAuthorizeExposures(t *testing.T) {
-	grants := []ExposeGrant{{UID: 501, User: "miko", Namespaces: []string{"yurei-system"}, ReadWrite: true}, {UID: 502, User: "dev", Namespaces: []string{"dev"}}}
+	grants := []ExposeGrant{{UID: 501, User: "jane", Namespaces: []string{"ops-system"}, ReadWrite: true}, {UID: 502, User: "dev", Namespaces: []string{"dev"}}}
 	names := func(uid uint32) (string, error) {
 		switch uid {
 		case 501:
-			return "miko", nil
+			return "jane", nil
 		case 502:
 			return "dev", nil
 		}
 		return "", errors.New("no such uid")
 	}
-	x := &runtimev1.ExposeVolumeSource{User: "miko", Uid: 501, ReadWrite: true}
-	got, err := AuthorizeExposures(grants, exposeBox("yurei-system", x, nil), "/var/lib/k3sm", names)
+	x := &runtimev1.ExposeVolumeSource{User: "jane", Uid: 501, ReadWrite: true}
+	got, err := AuthorizeExposures(grants, exposeBox("ops-system", x, nil), "/var/lib/k3sm", names)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].Dir != "/var/lib/k3sm/expose/yurei-system/app-0/sockets" || !got[0].ReadWrite || got[0].UID != 501 {
+	if len(got) != 1 || got[0].Dir != "/var/lib/k3sm/expose/ops-system/app-0/sockets" || !got[0].ReadWrite || got[0].UID != 501 {
 		t.Fatalf("got %+v (the unmounted volume must be ignored)", got)
 	}
 	for name, c := range map[string]struct {
@@ -122,12 +122,12 @@ func TestAuthorizeExposures(t *testing.T) {
 		mount *runtimev1.VolumeMount
 	}{
 		"ungranted namespace": {"other", x, nil},
-		"renamed account":     {"yurei-system", &runtimev1.ExposeVolumeSource{User: "mikoold", Uid: 501, ReadWrite: true}, nil},
-		"recycled uid":        {"yurei-system", &runtimev1.ExposeVolumeSource{User: "miko", Uid: 503}, nil},
-		"system uid":          {"yurei-system", &runtimev1.ExposeVolumeSource{User: "root", Uid: 0}, nil},
+		"renamed account":     {"ops-system", &runtimev1.ExposeVolumeSource{User: "janeold", Uid: 501, ReadWrite: true}, nil},
+		"recycled uid":        {"ops-system", &runtimev1.ExposeVolumeSource{User: "jane", Uid: 503}, nil},
+		"system uid":          {"ops-system", &runtimev1.ExposeVolumeSource{User: "root", Uid: 0}, nil},
 		"over the cap":        {"dev", &runtimev1.ExposeVolumeSource{User: "dev", Uid: 502, ReadWrite: true}, nil},
-		"subPath":             {"yurei-system", x, &runtimev1.VolumeMount{Name: "sockets", MountPath: "/m", SubPath: "s"}},
-		"readOnly mount":      {"yurei-system", x, &runtimev1.VolumeMount{Name: "sockets", MountPath: "/m", ReadOnly: true}},
+		"subPath":             {"ops-system", x, &runtimev1.VolumeMount{Name: "sockets", MountPath: "/m", SubPath: "s"}},
+		"readOnly mount":      {"ops-system", x, &runtimev1.VolumeMount{Name: "sockets", MountPath: "/m", ReadOnly: true}},
 		"bad namespace":       {"../etc", x, nil},
 	} {
 		if _, err := AuthorizeExposures(grants, exposeBox(c.ns, c.x, c.mount), "/var/lib/k3sm", names); !errors.Is(err, ErrNotExposed) {

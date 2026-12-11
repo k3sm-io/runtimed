@@ -84,7 +84,7 @@ const (
 )
 
 // smokeBootBudget bounds one whole leg (spawn -> boot -> Health). It is far above
-// the ~0.7 s the chain measures on a warm rig and exists only so a wedged lab
+// the ~0.7 s the chain measures on a warm test Mac and exists only so a wedged lab
 // fails the test rather than the go-test binary's own 10-minute panic.
 const smokeBootBudget = 90 * time.Second
 
@@ -96,7 +96,7 @@ const smokeBootBudget = 90 * time.Second
 // CLAIM about the machine; this is the daemon's own five-term conjunction —
 // darwin, macOS >= 26, +[VZVirtualMachine isSupported], the helper resolves, and
 // that helper's signature is valid and carries
-// com.apple.security.virtualization. A rig where the claim holds and the probe
+// com.apple.security.virtualization. A test Mac where the claim holds and the probe
 // does not is the interesting case (an unsigned or mis-signed helper, or a
 // malformed entitlements plist, which AMFI accepts into a validly signed binary
 // carrying no entitlements at all), and it must fail LEGIBLY here rather than as
@@ -337,7 +337,7 @@ func TestIntegrationVMBootSmokeLifecycle(t *testing.T) {
 		// CreateVM writes into is the directory the machine attaches under the
 		// k3sm.spec tag. It decodes with unknown fields rejected, exactly as
 		// the guest init reads it — a spec the guest would refuse must fail
-		// here, on a rig, rather than on the next lab's first real guest.
+		// here, on a test Mac, rather than on the next lab's first real guest.
 		podDir, err := rt.podDir(podID)
 		if err != nil {
 			t.Fatalf("podDir: %v", err)
@@ -357,7 +357,7 @@ func TestIntegrationVMBootSmokeLifecycle(t *testing.T) {
 		}
 		// The CONTAINERS reached the share too. The lab guest runs
 		// none of them — it answers Health and nothing else, by design — so this
-		// is deliberately a spec assertion and not a workload one: on a real rig
+		// is deliberately a spec assertion and not a workload one: on a real test Mac
 		// the file the guest mounts must name the pod's own containers, because
 		// an empty list is the pre-d11 state the guest init refuses outright.
 		if len(gs.GetContainers()) != 1 || gs.GetContainers()[0].GetName() != "main" {

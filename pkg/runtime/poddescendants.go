@@ -30,8 +30,8 @@ import (
 // reap) and by process tree (supervisor.TrackTree, which follows parent links).
 // Neither reaches a process that called setsid (POSIX_SPAWN_SETSID) and whose
 // parent then exited: it has its own session and group, and launchd is its
-// parent. Yureisha's agentd leader spawns its worker exactly that way, and such
-// workers outlived every pod recreate (B1868).
+// parent. A supervising agent's leader process spawns its worker exactly that
+// way, and such workers outlived every pod recreate.
 //
 // What such a process cannot leave is its Seatbelt policy. Every process a pod
 // starts inherits the pod's policy, and neither setsid nor reparenting changes

@@ -310,7 +310,7 @@ func TestPullPolicyHonored(t *testing.T) {
 
 	// NoLocalIndex is the explicit "this caller keeps no record" binding (the
 	// daemon's own binding is the on-disk FileIndex). It reports every reference
-	// absent, so IfNotPresent degrades to the pre-M12 pull-through (safe) and
+	// absent, so IfNotPresent degrades to the pull-through that predates the on-disk index (safe) and
 	// Never has nothing to run — the cold-node behavior, which must stay
 	// reachable and unchanged.
 	t.Run("no_local_index_reports_absent", func(t *testing.T) {

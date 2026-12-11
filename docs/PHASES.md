@@ -3,7 +3,7 @@ repo: runtimed
 schema: phases/v1
 current_phase: M7
 updated: 2026-10-18
-updated_by: M21 encode (docs/m21-plan.md, the cooperative node budget; runtimed slice)
+updated_by: M21 encode (the cooperative node budget; runtimed slice)
 
 phases:
   - id: M0
@@ -258,7 +258,7 @@ phases:
             desc: pkg/runtime/exec.go — Exec runs the requested argv INSIDE the pod's existing confinement domain by reusing the M2.3 exec-shim seam (sandbox.Backend.WrapCommand → supervisor.RunLaunchSequence confine → setgid/initgroups/setuid → sandbox_apply → execve the user's argv instead of the pod entrypoint), so an exec is a fresh equally-confined process and cannot escape the sandbox. Spawned via os/exec (transient, NOT the kqueue-reaped pod-supervision path; the reaper is per-pid so no double-reap), stdin/stdout/stderr streamed over the bidi gRPC stream (Send serialized), tty honored via an in-tree darwin pty (pty_darwin.go: /dev/ptmx + TIOCPTYGRANT/UNLK/GNAME via x/sys/unix; pty_other.go fails closed) with terminal-resize (TIOCSWINSZ); exit code returned as ExecResult (signal → 128+signo). The container's securityContext/env/workingDir are re-resolved from the retained containerProc.spec
           - id: M2.7-d2
             done: true
-            desc: pkg/runtime/exec.go — PortForward dials the pod's lo0 pod IP (darwin-net M2.1 alias; loopback on-node) at the requested port and proxies bytes both directions over the stream, multiplexing connections by connection_id; clean teardown closes all conns + reader goroutines on stream end / ctx cancel. Attach follows a RUNNING container's combined output live (logBuffer gains a bounded follower seam, drop-on-slow so the supervisor log pump never blocks) + delivers the exit code; interactive stdin/tty attach is reported Unimplemented (native pods are posix_spawn'd with stdin NOT retained — documented limitation, kubectl exec is the interactive path) rather than faked. B282 write-back 2026-09-13: the in-memory logBuffer is gone; every container's stdout and stderr are two pipes pumped through pkg/crilog into <PodBox.log_directory>/<container>/<n>.log in the CRI log format (16 KiB P/F chunking, 0600), ContainerStatus.log_path and last_termination_state.log_path name the files, ReopenContainerLog swaps the fd for the node's rotation, GetLogs is Unimplemented (the node reads the file as the kubelet does), and Attach is live-only as upstream CRI attach (the retention-free fanout replaced the bounded replay)
+            desc: pkg/runtime/exec.go — PortForward dials the pod's lo0 pod IP (darwin-net M2.1 alias; loopback on-node) at the requested port and proxies bytes both directions over the stream, multiplexing connections by connection_id; clean teardown closes all conns + reader goroutines on stream end / ctx cancel. Attach follows a RUNNING container's combined output live (logBuffer gains a bounded follower seam, drop-on-slow so the supervisor log pump never blocks) + delivers the exit code; interactive stdin/tty attach is reported Unimplemented (native pods are posix_spawn'd with stdin NOT retained — documented limitation, kubectl exec is the interactive path) rather than faked. Write-back 2026-09-13: the in-memory logBuffer is gone; every container's stdout and stderr are two pipes pumped through pkg/crilog into <PodBox.log_directory>/<container>/<n>.log in the CRI log format (16 KiB P/F chunking, 0600), ContainerStatus.log_path and last_termination_state.log_path name the files, ReopenContainerLog swaps the fd for the node's rotation, GetLogs is Unimplemented (the node reads the file as the kubelet does), and Attach is live-only as upstream CRI attach (the retention-free fanout replaced the bounded replay)
         acceptance:
           - id: M2.7-a1
             met: true
@@ -367,7 +367,7 @@ phases:
             desc: pkg/sandbox + pkg/runtime — FAIL-CLOSED backend dispatch (the verifiable safety fix). sandbox.SelectBackend now takes the REQUESTED backend (SandboxProfile.backend): a requested vm backend that is UNavailable returns the typed ErrBackendUnavailable (FAIL CLOSED — NEVER downgrades to the weaker Seatbelt rung, on which a Linux image cannot even exec); UNSPECIFIED (the host-process default) walks the existing host-OS-gated Seatbelt ladder (degrade-UP-only, unchanged); an explicit Seatbelt pin is honored-or-refused. pkg/runtime.createPod threads sp.GetBackend() and queries the registered vm backend's Available() (was hardcoded vmAvailable=false, discarding the selected rung) and ROUTES a selected vm rung to createVMPod, which bypasses the host-process Mach-O steps (resolveBinary / gateSignature+ad-hoc-codesign / SBPL SandboxApply / lo0 networking) — meaningless for a Linux guest. The host-process path is byte-unchanged
         acceptance:
           - id: M5.1-a1
-            met: true  # 2026-09-01 — a linux/arm64 image boots to Running under the vm backend on the entitled rig: M11.2-a9's committed live smoke plus the k3sm M11 lab gate (M11-lab 26/0/1, 2026-09-01)
+            met: true  # 2026-09-01 — a linux/arm64 image boots to Running under the vm backend on the entitled test Mac: M11.2-a9's committed live smoke plus the k3sm M11 lab gate (M11-lab 26/0/1, 2026-09-01)
             check: a Linux image runs under the vm backend on a capable, entitled host (Backend.Available() reports present only when VZ + the entitlement are available) — the live boot
             method: integration
           - id: M5.1-a2
@@ -407,7 +407,7 @@ phases:
             desc: convert this repo's raw t.Skip integration sites to the apis-hosted k3smtest.SkipUnless(t, cap) helper over the owned capability taxonomy (root/lo0/utun/pf/clang/apple-gpu/macos-26/network); the lint scope is integration ∥ e2e tags and no raw t.Skip remains in those files
           - id: M7.1-d3
             done: false
-            desc: README.md — a "part of k3sm" front-door header (badges, the one-line pitch, a pointer to the workspace) refreshing the pre-launch scaffold copy
+            desc: README.md — a "part of k3sm" front-door header (badges, the one-line pitch, a pointer to the project overview) refreshing the pre-launch scaffold copy
         acceptance:
           - id: M7.1-a1
             met: false
@@ -432,33 +432,31 @@ phases:
         size: L
         depends_on: [runtimed:M11.2-d7]
         strategy: hard cut
-        strategy_rationale: additive — the new SandboxProfile booleans (allow_gpu, allow_internet_egress) default false so an old runtimed ignores them and an old provider never sets them (no provider↔runtimed phased exception); the proto fields are carved from the reserved bands in apis:M8.1; the host-process Seatbelt path and existing golden SBPL fixtures stay byte-green. One signed binary. RE-HOME NOTE (2026-07-11): the OCI-layer unpacker (formerly the M8.2-d0 deliverable here) moved to runtimed M11.2-d7 with the Linux-layer re-sequencing — this sub-phase CONSUMES it via the depends edge above; edge NARROWED 2026-08-29 to the d7 deliverable ONLY (operator-directed re-sequencing, m11-plan R25) — d1–d5 need only d7's output, so M8.2 does NOT wait on the rest of the M11.2 wave; its materialize-then-exec acceptance moved with it (now M11.2-a6).
+        strategy_rationale: additive — the new SandboxProfile booleans (allow_gpu, allow_internet_egress) default false so an old runtimed ignores them and an old provider never sets them (no provider↔runtimed phased exception); the proto fields are carved from the reserved bands in apis:M8.1; the host-process Seatbelt path and existing golden SBPL fixtures stay byte-green. One signed binary. RE-HOME NOTE (2026-07-11): the OCI-layer unpacker (formerly the M8.2-d0 deliverable here) moved to runtimed M11.2-d7 with the Linux-layer re-sequencing — this sub-phase CONSUMES it via the depends edge above; edge NARROWED 2026-08-29 to the d7 deliverable ONLY (operator-directed re-sequencing) — d1–d5 need only d7's output, so M8.2 does NOT wait on the rest of the M11.2 wave; its materialize-then-exec acceptance moved with it (now M11.2-a6).
         deliverables:
           - id: M8.2-d1
             done: true  # orchestrate/M8.2 wave, 2026-08-29
             desc: >-
-              pkg/sandbox/metal.go — the Metal SBPL allow-set behind allow_gpu. PRIMARY (m8-plan R22,
-              amended 2026-08-29, operator-directed): Apple's own practice — a single prefix rule
+              pkg/sandbox/metal.go — the Metal SBPL allow-set behind allow_gpu. PRIMARY (amended 2026-08-29, operator-directed): Apple's own practice — a single prefix rule
               (iokit-registry-entry-class-prefix "AGXAcceleratorG") plus the S1-derived mach-lookup +
               shader-cache scope, covering AGX user-client class variation M1→M4 WITHOUT a per-family
               table; golden fixture — ONE prefix-rule golden. FALLBACK (S1-evaluated, adopted only if the
-              prefix rule under- or over-scopes on the lab rig): the per-chip-family data table (AGX
+              prefix rule under- or over-scopes on the lab Mac): the per-chip-family data table (AGX
               user-client class names vary M1→M4) with per-family golden SBPL fixtures in
-              pkg/sandbox/testdata, launch families SCOPED to the dev-mac's own family for v1 (Resolution
-              15). Res. 14's fail-closed control SURVIVES as the OPERATIVE control: metal.go's per-family
+              pkg/sandbox/testdata, launch families SCOPED to the dev-mac's own family for v1 (the fail-closed control below
+              survives). The fail-closed control SURVIVES as the OPERATIVE control: metal.go's per-family
               Go-side data + the sandbox_gpu_supported advertisement gate remain the gate for whether a
               family's GPU surface is reachable; the SBPL prefix is a static ceiling, not a family
               approximation — an unknown/absent family FAILS CLOSED (sandbox_gpu_supported=false +
               metal.go errors on a family miss on the fallback path; on the prefix-rule path fail-closed
               keys on the functional probe of M8.2-d4). The shader-cache write scope stays
               CONTRACT-BOUNDED (per-pod redirect or an enumerated narrow subpath) NOT denial-log-derived
-              (Resolution 11). Emitted in the existing rule order (allows → protected denies → narrow
+              (a decision to bound it by contract). Emitted in the existing rule order (allows → protected denies → narrow
               re-allows)
           - id: M8.2-d2
             done: true  # orchestrate/M8.2 wave, 2026-08-29
             desc: >-
-              pkg/sandbox — the egress branch behind allow_internet_egress, RE-FOUNDED 2026-08-29 (m8-plan
-              R21, operator-directed) as the API contract, NOT an SBPL filter: per-IP SBPL scoping does not
+              pkg/sandbox — the egress branch behind allow_internet_egress, RE-FOUNDED 2026-08-29 (operator-directed) as the API contract, NOT an SBPL filter: per-IP SBPL scoping does not
               compile on macOS 26 (probe-verified through the real execshim/libsandbox path —
               sbpl.go:382-411, where network filters accept only localhost/* hosts). runtimed CONSUMES
               allow_internet_egress (which IMPLIES allow_network — the pairing is enforced in
@@ -469,21 +467,21 @@ phases:
               allow_internet_egress is set, the implies-pairing holds, and the emitted stanza matches the
               golden and COMPILES (the TestIntegrationNetworkStanzaCompiles pattern). The range-based deny
               set, the tier-3 re-allows, and the kine-loopback deny are RETIRED from M8 (the SBPL half of
-              Resolution 12/13 is superseded): network-layer (PF) enforcement is a FILED FUTURE item (B188,
-              darwin-net-owned), NOT an M8 deliverable; Seatbelt is never claimed as network isolation
+              the earlier range-based network design is superseded): network-layer (PF) enforcement is a FILED FUTURE item
+              (darwin-net-owned), NOT an M8 deliverable; Seatbelt is never claimed as network isolation
           - id: M8.2-d3
             done: true  # orchestrate/M8.2 wave, 2026-08-29
-            desc: pkg/image — AdHocSignTree beside AdHocSign, run ONCE at pull/materialize time over the M11.2-d7 content-addressed tree (policy-keyed variant; the unpacker re-homed 2026-07-11); in-process Mach-O magic detection, signs only invalid/unsigned Mach-Os (ad-hoc signatures are content-addressed and survive clonefile — never de-CoW a clean file); CONTAINMENT-CHECKED (lstat, never follow symlinks/hardlinks, every candidate resolves under the rootfs) and STRUCTURALLY UNREACHABLE under REQUIRE_SIGNED/REQUIRE_NOTARIZED. gateSignature (pkg/runtime/pod.go) becomes check-then-sign-only-if-invalid — no unconditional -f re-sign, which would de-CoW argv[0] every start (Resolution 13) — and keeps verifying argv[0] only per start
+            desc: pkg/image — AdHocSignTree beside AdHocSign, run ONCE at pull/materialize time over the M11.2-d7 content-addressed tree (policy-keyed variant; the unpacker re-homed 2026-07-11); in-process Mach-O magic detection, signs only invalid/unsigned Mach-Os (ad-hoc signatures are content-addressed and survive clonefile — never de-CoW a clean file); CONTAINMENT-CHECKED (lstat, never follow symlinks/hardlinks, every candidate resolves under the rootfs) and STRUCTURALLY UNREACHABLE under REQUIRE_SIGNED/REQUIRE_NOTARIZED. gateSignature (pkg/runtime/pod.go) becomes check-then-sign-only-if-invalid — no unconditional -f re-sign, which would de-CoW argv[0] every start — and keeps verifying argv[0] only per start
           - id: M8.2-d4
             done: true  # orchestrate/M8.2 wave, 2026-08-29
             desc: pkg/sandbox (or pkg/runtime) — GPUFacts population for GetRuntimeInfoResponse.gpu (field 100, apis:M8.1). Sysctls + a FUNCTIONAL Metal compile+dispatch probe (cgo-isolated in *_darwin.go), NOT a nil-check — the probe DISCRIMINATES the VZ paravirtual Metal device (MTLCreateSystemDefaultDevice is non-nil in VZ guests incl. GitHub macOS runners, so a VM node must never advertise GPU); populates iogpu_wired_limit_bytes with the explicit 0-sentinel (kernel default, not "unknown"), recommended_max_working_set_bytes (the MTLDevice working-set ceiling), and sandbox_gpu_supported scoped to the currently selected backend
           - id: M8.2-d5
             done: true  # orchestrate/M8.2 wave, 2026-08-29
-            desc: pkg/supervisor — CONTINGENT / PRE-AUTHORIZED (Resolution 18, default NOT built). Spike S3(5) verifies the S5-engine winner's process model against the sampler's leader-PID-only coverage (pod.go containerPIDs); IF the engine forks, a proc_listpids(PROC_PGRP_ONLY, …) pgid-enumeration deliverable (public libproc, the rusage_darwin.go pattern + an internal/spicanary entry) is pre-authorized. Default disposition — pin the winner single-process at M8.4
+            desc: pkg/supervisor — CONTINGENT / PRE-AUTHORIZED (default NOT built). Spike S3(5) verifies the S5-engine winner's process model against the sampler's leader-PID-only coverage (pod.go containerPIDs); IF the engine forks, a proc_listpids(PROC_PGRP_ONLY, …) pgid-enumeration deliverable (public libproc, the rusage_darwin.go pattern + an internal/spicanary entry) is pre-authorized. Default disposition — pin the winner single-process at M8.4
         acceptance:
           - id: M8.2-a1
             met: true  # 2026-08-29 — orchestrator-verified (goldens + mutations)
-            check: golden SBPL tests assert the generated profile — allow_gpu on/off (the prefix-rule allow-set; per-family goldens only on the R22 fallback path), the egress/network stanza byte-pinned (documented-ceiling form), and adversarially-formatted profiles rejected by the s-expression-aware Validate
+            check: golden SBPL tests assert the generated profile — allow_gpu on/off (the prefix-rule allow-set; per-family goldens only on the per-family fallback path), the egress/network stanza byte-pinned (documented-ceiling form), and adversarially-formatted profiles rejected by the s-expression-aware Validate
             method: unit
           - id: M8.2-a2
             met: true  # 2026-08-29 — orchestrator-verified (goldens + mutations)
@@ -494,7 +492,7 @@ phases:
             check: GPUFacts population is unit-proven over a fake probe seam — the VZ-paravirtual discrimination (functional-probe verdict false ⇒ metal_available=false and the node-facing fields cleared), the iogpu_wired_limit_bytes 0-sentinel, recommended_max_working_set_bytes pass-through, and sandbox_gpu_supported scoped to the currently selected backend
             method: unit
           - id: M8.2-a4
-            met: true  # 2026-08-30 run5 on the apple-gpu rig: TestIntegrationMetalMatmulUnderProfile RAN fatal-not-skip (K3SM_CI_REQUIRE) — matmul MATMUL_OK + denied_without_allow_gpu + the full generation leg (GENERATE_OK 69 tok); absence counterfactual FAILs as designed
+            met: true  # 2026-08-30 run5 on the Apple GPU test Mac: TestIntegrationMetalMatmulUnderProfile RAN fatal-not-skip (K3SM_CI_REQUIRE) — matmul MATMUL_OK + denied_without_allow_gpu + the full generation leg (GENERATE_OK 69 tok); absence counterfactual FAILs as designed
             check: a real MLX matmul (full inference round-trip) runs under the generated allow_gpu profile on a GPU dev-mac (integration tier, k3smtest.SkipUnless(t, "apple-gpu"))
             method: integration
 
@@ -558,7 +556,7 @@ phases:
           provider↔runtimed gRPC contract today: the Container proto has no restart_policy field and
           translate.go:507 drops it. The field is added in apis:M10.2 (wave 1, consumer-first: runtimed
           ships the tolerant reader first), NEVER a k3sm.io/* annotation. subPath is a self-contained
-          hard-cut materialization addition (B77). One signed binary.
+          hard-cut materialization addition. One signed binary.
         depends_on:
           - apis:M10.2
         deliverables:
@@ -567,7 +565,7 @@ phases:
             desc: pkg/supervisor + pkg/runtime — native sidecar process lifecycle keyed on the new apis Container.restart_policy field (apis:M10.2): a long-running initContainer with restartPolicy:Always is STARTED before the main containers and STAYS RUNNING during them (rather than run-to-completion), and pod teardown stops sidecars in REVERSE start order after the main containers exit. Consumer-first tolerant reader — a container with restart_policy unset behaves exactly as an M2 init/regular container (no behavior change until the provider sets the field)
           - id: M10.2-d2
             done: true
-            desc: pkg/mount — subPath volume materialization (B77) — volumeMounts[].subPath mounts a SUB-DIRECTORY of the source volume at the mount path (not the whole volume), rebased under the pod data volume like every other mount (no mount namespace), with the same "../" escape rejection as M2.2 Materialize so a subPath cannot climb out of its source
+            desc: pkg/mount — subPath volume materialization — volumeMounts[].subPath mounts a SUB-DIRECTORY of the source volume at the mount path (not the whole volume), rebased under the pod data volume like every other mount (no mount namespace), with the same "../" escape rejection as M2.2 Materialize so a subPath cannot climb out of its source
         acceptance:
           - id: M10.2-a1
             met: true
@@ -585,7 +583,7 @@ phases:
     status: done  # 2026-09-01 (M11 validation): every M11.2 deliverable and acceptance is now true — a2/a3 closed once their d3-owned blockers landed, a5 verified on the GOWORK=off module view. The runtimed slice of the vm path is proven on hardware by the k3sm M11-core/M11-lab gates (21/0 and 26/0).
     depends_on: []
     notes: >-
-      The XL heart of M11 (docs/m11-plan.md — authoritative). ABSORBS AND SUPERSEDES the
+      The XL heart of M11 . ABSORBS AND SUPERSEDES the
       M5.1-d2 lab remainder (live VM boot, k3sm-vmhost, the OCI-Linux-rootfs→bootable-root
       builder, VM metering, entitlement split). Hard cut: everything is additive beside
       the fail-closed SANDBOX_BACKEND_VM fork; the host-process spine stays byte-green.
@@ -593,7 +591,7 @@ phases:
       cmd/k3sm-vmhost — the shipped k3sm product binary NEVER links it, enforced by a
       go-list-deps canary in hack/ci.sh (the symbol-canary precedent);
       internal/spicanary stays byte-unchanged (VZ is public — the M5.1-d1 statement).
-      RE-SEQUENCED PRE-LAUNCH (2026-07-11, docs/m11-plan.md R16): this wave ships
+      RE-SEQUENCED PRE-LAUNCH (2026-07-11): this wave ships
       functional-EXPERIMENTAL at v0.1; run out of ledger order with recorded rationale —
       the M10 remainder is hardware-gated and not a dependency. The OCI-layer unpacker is
       OWNED HERE as M11.2-d7 (re-homed from the MLX milestone; built FIRST within this
@@ -607,38 +605,38 @@ phases:
         depends_on: [apis:M11.1]
         deliverables:
           - id: M11.2-d0
-            done: true  # 2026-07-23, B99 (runtimed#38) — platform selection + ErrNoPlatformMatch shipped; ledger write-back 2026-08-30
-            desc: "Image platform selection (B99 — /go-drainable now): pure PlatformPolicy{Backend, HostRosetta, GuestRosetta, Override} → ordered Candidates() in pkg/image/platform.go (native: darwin/arm64 [+darwin/amd64 iff host Rosetta]; vm: linux/arm64 variant \"\"≡v8 [+linux/amd64 iff guest Rosetta]; Override ⇒ exactly that platform). RemoteFetch becomes candidate-aware: remote.Get → explicit index traversal in candidate order (skip attestation manifests) → single-manifest os/arch verified → sentinel ErrNoPlatformMatch carrying the image's available platforms. Structurally removes ggcr's implicit linux/amd64 default (the latent bug at pull.go:86). Resolved platform recorded via ImageManifest.platform/index_digest. Deliberate divergence registered: upstream runs a mismatched single-manifest image to an exec-format crash; k3sm refuses at pull (divergent-by-design)."
+            done: true  # 2026-07-23, runtimed#38 — platform selection + ErrNoPlatformMatch shipped; ledger write-back 2026-08-30
+            desc: "Image platform selection: pure PlatformPolicy{Backend, HostRosetta, GuestRosetta, Override} → ordered Candidates() in pkg/image/platform.go (native: darwin/arm64 [+darwin/amd64 iff host Rosetta]; vm: linux/arm64 variant \"\"≡v8 [+linux/amd64 iff guest Rosetta]; Override ⇒ exactly that platform). RemoteFetch becomes candidate-aware: remote.Get → explicit index traversal in candidate order (skip attestation manifests) → single-manifest os/arch verified → sentinel ErrNoPlatformMatch carrying the image's available platforms. Structurally removes ggcr's implicit linux/amd64 default (the latent bug at pull.go:86). Resolved platform recorded via ImageManifest.platform/index_digest. Deliberate divergence registered: upstream runs a mismatched single-manifest image to an exec-format crash; k3sm refuses at pull (divergent-by-design)."
           - id: M11.2-d1
-            done: true  # 2026-08-30, B100 (runtimed#76) — Linux dialect over the d7 substrate; whiteouts/collision-fail-closed/ChainID snapshots/ownership sidecar/MergeRunSpec
-            desc: "Linux rootfs builder (B100; EXTENDS the M11.2-d7 unpacker in-wave — d7 builds first): OCI whiteouts (.wh.*/.wh..wh..opq), hardlink safety (os.Root.Link, in-root targets), per-layer diffID re-verification before a ChainID-keyed snapshot commit (snapshots/<algo>/<chainid>/rootfs + meta.json, staged+os.Rename), PAX xattrs dropped by default (documented loss: security.capability), device/FIFO/socket skip+count, FAIL-CLOSED case/normalization-collision detection, ownership SIDECAR (path→uid,gid,mode,xattrs; guest apply order chown→chmod→setxattr — chown clears setuid). Snapshot store + vm pod rootfs dirs on a DEDICATED CASE-SENSITIVE APFS VOLUME, co-located (cross-volume clonefile degrades to byte-copy) — m11-plan Resolution 8. MergeRunSpec (image config merged per the k8s four-quadrant table + $(VAR) expansion; kubelet-verbatim runAsNonRoot numeric-USER rule) with the DISCRIMINATOR: absolute-path image ⇒ M0 host-binary convention; OCI ref ⇒ pull+unpack+merge — replaces the resolveBinary M1 placeholder (shippable native-path increment)."
+            done: true  # 2026-08-30, runtimed#76 — Linux dialect over the d7 substrate; whiteouts/collision-fail-closed/ChainID snapshots/ownership sidecar/MergeRunSpec
+            desc: "Linux rootfs builder (EXTENDS the M11.2-d7 unpacker in-wave — d7 builds first): OCI whiteouts (.wh.*/.wh..wh..opq), hardlink safety (os.Root.Link, in-root targets), per-layer diffID re-verification before a ChainID-keyed snapshot commit (snapshots/<algo>/<chainid>/rootfs + meta.json, staged+os.Rename), PAX xattrs dropped by default (documented loss: security.capability), device/FIFO/socket skip+count, FAIL-CLOSED case/normalization-collision detection, ownership SIDECAR (path→uid,gid,mode,xattrs; guest apply order chown→chmod→setxattr — chown clears setuid). Snapshot store + vm pod rootfs dirs on a DEDICATED CASE-SENSITIVE APFS VOLUME, co-located (cross-volume clonefile degrades to byte-copy). MergeRunSpec (image config merged per the k8s four-quadrant table + $(VAR) expansion; kubelet-verbatim runAsNonRoot numeric-USER rule) with the DISCRIMINATOR: absolute-path image ⇒ M0 host-binary convention; OCI ref ⇒ pull+unpack+merge — replaces the resolveBinary M1 placeholder (shippable native-path increment)."
           - id: M11.2-d2
-            done: true  # 2026-08-31, B227+B228 (runtimed#90) — pkg/vmhost + cmd/k3sm-vmhost + pkg/guestagent + the vsock listener; CreateVM still returns ErrVMBootNotImplemented by design (the boot wiring is the hardware-gated wave)
-            desc: "pkg/vmhost + cmd/k3sm-vmhost (one per VM pod, dumb by design): reads vmhost.spec.json (guest/v1 proto-JSON), pure-Go MachineConfig assembly (table-tested anywhere) realized by a one-way vz_darwin.go translator — VZLinuxBootLoader (pinned kernel + initramfs), virtiofs root (all rootfs shares READ-ONLY AT THE VZ DEVICE; guest composes writability via overlay), NAT-only virtio-net (deterministic MAC from pod_id; never bridged), one vsock device, Rosetta share when enabled, virtio console → size-capped console.log (deleted with the pod), entropy, balloon attached-unused. Proxies the RUNTIMED-PRIVATE run/vm/<pod>/agent.sock (NOT the poddir; no pod SBPL ever allows any agent.sock — table-tested invariant) ↔ guest vsock; vmhost never parses the gRPC. machineRunner fake for -race lifecycle tests (TestMachineConfigFromSpec, TestLifecycleStateMachine, TestProxyRelayShutdown — named, not say-so). ENTITLEMENT: only vmhost carries com.apple.security.virtualization (dev = ad-hoc codesign --entitlements; release = human-gated B110). Available() retarget is ADDITIVE: macOS≥26 ∧ vzSupported ∧ vmhost present ∧ statically entitled ∧ SecStaticCodeCheckValidity — one probe, both consumers (SelectBackend + the B1 condition). Seatbelt confinement of vmhost itself decided by spike S1(4)/S3(6), else documented residual."
+            done: true  # 2026-08-31, runtimed#90 — pkg/vmhost + cmd/k3sm-vmhost + pkg/guestagent + the vsock listener; CreateVM still returns ErrVMBootNotImplemented by design (the boot wiring is the hardware-gated wave)
+            desc: "pkg/vmhost + cmd/k3sm-vmhost (one per VM pod, dumb by design): reads vmhost.spec.json (guest/v1 proto-JSON), pure-Go MachineConfig assembly (table-tested anywhere) realized by a one-way vz_darwin.go translator — VZLinuxBootLoader (pinned kernel + initramfs), virtiofs root (all rootfs shares READ-ONLY AT THE VZ DEVICE; guest composes writability via overlay), NAT-only virtio-net (deterministic MAC from pod_id; never bridged), one vsock device, Rosetta share when enabled, virtio console → size-capped console.log (deleted with the pod), entropy, balloon attached-unused. Proxies the RUNTIMED-PRIVATE run/vm/<pod>/agent.sock (NOT the poddir; no pod SBPL ever allows any agent.sock — table-tested invariant) ↔ guest vsock; vmhost never parses the gRPC. machineRunner fake for -race lifecycle tests (TestMachineConfigFromSpec, TestLifecycleStateMachine, TestProxyRelayShutdown — named, not say-so). ENTITLEMENT: only vmhost carries com.apple.security.virtualization (dev = ad-hoc codesign --entitlements; release = human-gated). Available() retarget is ADDITIVE: macOS≥26 ∧ vzSupported ∧ vmhost present ∧ statically entitled ∧ SecStaticCodeCheckValidity — one probe, both consumers (SelectBackend + the B1 condition). Seatbelt confinement of vmhost itself decided by spike S1(4)/S3(6), else documented residual."
           - id: M11.2-d3
-            done: true  # 2026-08-31, B108+B111 (runtimed#100/#101/#102/#103, k3sm#250) — pkg/guestartifacts pin+ensure+per-boot locator, the reproducible guest-kernel build (dual-anchor PGP first mint, two-run IDENTICAL), the published linux-guest v6.18.48-k3sm.1 release, and the daemon wiring on both node paths. Desc reconciled same day: the shipped acquisition is FETCH-FROM-RELEASE at daemon start (the goreleaser-bundling clause moved to the packaging item), and the dev override is structural (the flag exists only on the dev subcommand tree) rather than a launchd-detection refusal.
-            desc: "Guest artifacts (B108 mechanism / B111 producer, delegated): EnsureGuestArtifacts — daemon-start ensure, never lazy-on-first-pod (the M7.1-d1 no-runtime-fetch posture; kernel+initramfs stay out of the bottle for size and are fetched from the k3sm-io/linux-guest release at install/start under verify-then-use; air-gap = pre-seed); sha256 pinned in code under the composite kernelver-configver identity, verify-then-delete-on-mismatch, per-boot locator re-verification (no OS code-signing backstop on a VZ-booted kernel), sha-keyed N-1 retention re-verified on touch; VMArtifactsAvailable condition + the k3sm.io/vm-artifacts label. initramfs = cpio-wrapped k3sm-guest-init (pure-Go newc writer, byte-deterministic: zeroed mtimes/uid/gid, sorted entries — golden-tested), composed by the guest-initramfs CLI and published with the kernel; the pin covers the released pair. The dev artifacts dir is dev-subcommand-only by construction (no such flag on server/agent, flag-set-tested)."
+            done: true  # 2026-08-31, runtimed#100/#101/#102/#103, k3sm#250 — pkg/guestartifacts pin+ensure+per-boot locator, the reproducible guest-kernel build (dual-anchor PGP first mint, two-run IDENTICAL), the published linux-guest v6.18.48-k3sm.1 release, and the daemon wiring on both node paths. Desc reconciled same day: the shipped acquisition is FETCH-FROM-RELEASE at daemon start (the goreleaser-bundling clause moved to the packaging item), and the dev override is structural (the flag exists only on the dev subcommand tree) rather than a launchd-detection refusal.
+            desc: "Guest artifacts (mechanism, with the producer delegated): EnsureGuestArtifacts — daemon-start ensure, never lazy-on-first-pod (the M7.1-d1 no-runtime-fetch posture; kernel+initramfs stay out of the bottle for size and are fetched from the k3sm-io/linux-guest release at install/start under verify-then-use; air-gap = pre-seed); sha256 pinned in code under the composite kernelver-configver identity, verify-then-delete-on-mismatch, per-boot locator re-verification (no OS code-signing backstop on a VZ-booted kernel), sha-keyed N-1 retention re-verified on touch; VMArtifactsAvailable condition + the k3sm.io/vm-artifacts label. initramfs = cpio-wrapped k3sm-guest-init (pure-Go newc writer, byte-deterministic: zeroed mtimes/uid/gid, sorted entries — golden-tested), composed by the guest-initramfs CLI and published with the kernel; the pin covers the released pair. The dev artifacts dir is dev-subcommand-only by construction (no such flag on server/agent, flag-set-tested)."
           - id: M11.2-d4
-            done: true  # 2026-08-30, B102 (runtimed#75) — pkg/guestinit plan producers + cmd/k3sm-guest-init + the portable PID1 reaper (-race suite); linux cross-build in repo ci
-            desc: "pkg/guestinit + cmd/k3sm-guest-init (B102): pure plan producers (mount plans incl. per-container /etc bind set + musl-safe search list, Rosetta binfmt line — flags POCF, F-rationale recorded, user resolution, sidecar apply (the PLAN step only: the in-guest ownership apply itself landed 2026-09-24 via runtimed#163 after triage runtimed#161 found ownership.jsonl written but never applied), tmpfs-upper size bound) darwin-testable; the PID1 reaper + Stop(grace) state machine GOOS-PORTABLE behind a proc seam with a NAMED -race suite (the milestone's most concurrency-sensitive code); cmd/ is the thin GOOS=linux CGO=0 executor. Boot: mounts → guest-spec.json → per-container overlay (virtiofs lower RO + bounded tmpfs upper, metacopy=on) → sidecar → binfmt → hostname → /etc binds into EVERY container rootfs (chroot shadows guest /etc — kubelet contract) → eth0 DHCP (pure-Go; the agent-Health lease is the SINGLE live-address authority — the 'runtimed reconciles from the attachment' comments in vm.go/guest.go are retired; closes darwin-net M5.2 caveat (a)) → init then main containers (cgroup2 leaf, chroot, workdir, k8s uid/gid precedence, fsGroup supplemental + idmapped volume mounts) → reap → Stop: TERM→grace→KILL→sync→poweroff. Guest link MTU ≤1380 if cross-node is ever claimed. Cross-build + vet lane wired into runtimed's per-CI gate."
+            done: true  # 2026-08-30, runtimed#75 — pkg/guestinit plan producers + cmd/k3sm-guest-init + the portable PID1 reaper (-race suite); linux cross-build in repo ci
+            desc: "pkg/guestinit + cmd/k3sm-guest-init: pure plan producers (mount plans incl. per-container /etc bind set + musl-safe search list, Rosetta binfmt line — flags POCF, F-rationale recorded, user resolution, sidecar apply (the PLAN step only: the in-guest ownership apply itself landed 2026-09-24 via runtimed#163 after triage runtimed#161 found ownership.jsonl written but never applied), tmpfs-upper size bound) darwin-testable; the PID1 reaper + Stop(grace) state machine GOOS-PORTABLE behind a proc seam with a NAMED -race suite (the milestone's most concurrency-sensitive code); cmd/ is the thin GOOS=linux CGO=0 executor. Boot: mounts → guest-spec.json → per-container overlay (virtiofs lower RO + bounded tmpfs upper, metacopy=on) → sidecar → binfmt → hostname → /etc binds into EVERY container rootfs (chroot shadows guest /etc — kubelet contract) → eth0 DHCP (pure-Go; the agent-Health lease is the SINGLE live-address authority — the 'runtimed reconciles from the attachment' comments in vm.go/guest.go are retired; closes darwin-net M5.2 caveat (a)) → init then main containers (cgroup2 leaf, chroot, workdir, k8s uid/gid precedence, fsGroup supplemental + idmapped volume mounts) → reap → Stop: TERM→grace→KILL→sync→poweroff. Guest link MTU ≤1380 if cross-node is ever claimed. Cross-build + vet lane wired into runtimed's per-CI gate."
           - id: M11.2-d5
-            done: true  # 2026-07-29, B106 (runtimed#40) — virtiofs share plans + share-set invariants; ledger write-back 2026-08-30 (fsGroup/idmap request plumbing only; the guest-side apply stays S3(2)-contingent)
-            desc: "Volumes into guests (B106): hybrid share model — projected/Secret/ConfigMap/downwardAPI via the EXISTING mount.Materialize → dedicated READ-ONLY k3sm.proj share (RO at the VZ device); emptyDir default under the RW k3sm.vols share; medium:Memory = guest tmpfs with sizeLimit (never crosses virtiofs). Share-set invariants table-tested: per-pod roots inside the owning pod dir; pairwise-disjoint (k3sm.vols never an ancestor of the projected tree); per-container bind visibility; credentials never on a RW share. fsGroup = guest-side idmapped mounts (mount_setattr MOUNT_ATTR_IDMAP: host _k3sm owner → effective container uid/fsGroup — zero chown anywhere; fsGroupChangePolicy moot) CONTINGENT on spike S3(2) — Apple's virtiofs device must advertise FUSE idmap support; kernel ≥6.12 is necessary-not-sufficient; NO chmod fallback is encoded (banned dual path — if S3 disproves idmap, a human-reviewed re-plan). ALL guest hostPath (Directory shares AND File snapshots) FAIL-CLOSED REJECTED until human-gated B98 lands; /var/lib/k3sm denied unconditionally."
+            done: true  # 2026-07-29, runtimed#40 — virtiofs share plans + share-set invariants; ledger write-back 2026-08-30 (fsGroup/idmap request plumbing only; the guest-side apply stays S3(2)-contingent)
+            desc: "Volumes into guests: hybrid share model — projected/Secret/ConfigMap/downwardAPI via the EXISTING mount.Materialize → dedicated READ-ONLY k3sm.proj share (RO at the VZ device); emptyDir default under the RW k3sm.vols share; medium:Memory = guest tmpfs with sizeLimit (never crosses virtiofs). Share-set invariants table-tested: per-pod roots inside the owning pod dir; pairwise-disjoint (k3sm.vols never an ancestor of the projected tree); per-container bind visibility; credentials never on a RW share. fsGroup = guest-side idmapped mounts (mount_setattr MOUNT_ATTR_IDMAP: host _k3sm owner → effective container uid/fsGroup — zero chown anywhere; fsGroupChangePolicy moot) CONTINGENT on spike S3(2) — Apple's virtiofs device must advertise FUSE idmap support; kernel ≥6.12 is necessary-not-sufficient; NO chmod fallback is encoded (banned dual path — if S3 disproves idmap, a human-reviewed re-plan). ALL guest hostPath (Directory shares AND File snapshots) FAIL-CLOSED REJECTED until a human-gated hostPath allowlist design lands; /var/lib/k3sm denied unconditionally."
           - id: M11.2-d6
-            done: true  # 2026-08-30, B101 (runtimed#74) + B107 (runtimed#77) — vm Exec/Logs bridge over the private agent.sock + the stats/kill-reason fork (agent truth, no ticker)
-            desc: "vm-pod verbs + metering (B101/B107): Exec/GetLogs/ListPodStats route vm pods to a guest/v1 client on the private agent.sock behind an injectable transport seam (bufconn — full RPC round-trips, no VM); Exec asserts exit-code round-trip + stream demux/close. Stats ON DEMAND at ListPodStats (or ≥30s heartbeat), NEVER the 1 Hz supervisor tick (no OOM race — VZ memorySize is the hypervisor-enforced ceiling); agent unreachable ⇒ stats omitted + condition, never zeros-as-data; agent responses are UNTRUSTED guest data (bounded reads, no host transitions beyond that pod's status). OOMKilled derives from agent ContainerEvents ONLY — the host rusage sampler never emits it for a vm pod; vmhost proc_pid_rusage feeds node-level accounting only (the B24 three-figures doctrine extended). LIFECYCLE-ACROSS-RESTART contract (m11-plan Resolution 5): vmhost dies with the daemon; Stop(grace) clamped inside the plist ExitTimeOut:45 (+Warn); the startup reconcile sweeps orphaned vmhosts + stale VM pod dirs; boot deadline (VM created → Health within N s else legible pod failure); RestartContainer on a vm pod → typed UNIMPLEMENTED (provider recreates the pod under CrashLoopBackOff); PGDATA crash-consistency documented (WAL recovery). B282 write-back 2026-09-13: the vm GetLogs relay is retired; a per-container guest log follower (Logs follow=true, resuming by since_time across vsock loss) writes the guest's entries into the same on-disk CRI file, so vm pods have the same log files, rotation and --previous as native pods; the guest Capture chunks with LogEntry.partial and advertises the additive log-partial capability."
+            done: true  # 2026-08-30, runtimed#74 + runtimed#77 — vm Exec/Logs bridge over the private agent.sock + the stats/kill-reason fork (agent truth, no ticker)
+            desc: "vm-pod verbs + metering: Exec/GetLogs/ListPodStats route vm pods to a guest/v1 client on the private agent.sock behind an injectable transport seam (bufconn — full RPC round-trips, no VM); Exec asserts exit-code round-trip + stream demux/close. Stats ON DEMAND at ListPodStats (or ≥30s heartbeat), NEVER the 1 Hz supervisor tick (no OOM race — VZ memorySize is the hypervisor-enforced ceiling); agent unreachable ⇒ stats omitted + condition, never zeros-as-data; agent responses are UNTRUSTED guest data (bounded reads, no host transitions beyond that pod's status). OOMKilled derives from agent ContainerEvents ONLY — the host rusage sampler never emits it for a vm pod; vmhost proc_pid_rusage feeds node-level accounting only (the three-figures doctrine extended). LIFECYCLE-ACROSS-RESTART contract: vmhost dies with the daemon; Stop(grace) clamped inside the plist ExitTimeOut:45 (+Warn); the startup reconcile sweeps orphaned vmhosts + stale VM pod dirs; boot deadline (VM created → Health within N s else legible pod failure); RestartContainer on a vm pod → typed UNIMPLEMENTED (provider recreates the pod under CrashLoopBackOff); PGDATA crash-consistency documented (WAL recovery). Write-back 2026-09-13: the vm GetLogs relay is retired; a per-container guest log follower (Logs follow=true, resuming by since_time across vsock loss) writes the guest's entries into the same on-disk CRI file, so vm pods have the same log files, rotation and --previous as native pods; the guest Capture chunks with LogEntry.partial and advertises the additive log-partial capability."
           - id: M11.2-d7
             done: true  # runtimed#72, 2026-08-29 — a6 green unprivileged (materialize-then-exec)
-            desc: "OCI-layer unpacker (the SUBSTRATE — built FIRST within this wave; re-homed here 2026-07-11 from the MLX slice, verbatim scope; m11-plan R17): pkg/image — a per-image unpacked content-addressed tree (digest+policy-keyed), applied via a containment-checked tar apply (symlink/hardlink-safe, com.apple.quarantine-xattr discipline per clone.go, same-APFS-volume placement per cache.go), wired into pkg/runtime.createPod via MaterializeTree. Today only compressed layer blobs exist under blobs/<algo>/<hex> and resolveBinary is the M1 materialization placeholder — this is the substrate d1 (Linux rootfs builder) extends in-wave, the MLX tree-signing walks (that slice consumes it via its depends edge), and the images milestone's native semantics consume."
+            desc: "OCI-layer unpacker (the SUBSTRATE — built FIRST within this wave; re-homed here 2026-07-11 from the MLX slice, verbatim scope): pkg/image — a per-image unpacked content-addressed tree (digest+policy-keyed), applied via a containment-checked tar apply (symlink/hardlink-safe, com.apple.quarantine-xattr discipline per clone.go, same-APFS-volume placement per cache.go), wired into pkg/runtime.createPod via MaterializeTree. Today only compressed layer blobs exist under blobs/<algo>/<hex> and resolveBinary is the M1 materialization placeholder — this is the substrate d1 (Linux rootfs builder) extends in-wave, the MLX tree-signing walks (that slice consumes it via its depends edge), and the images milestone's native semantics consume."
           - id: M11.2-d8
             done: true  # 2026-08-31 — GuestNetworker seam landed; the netcfg parameter was REMOVED from createPod/createVMPod so the type assertion is the sole production source (two authorities for one value had no stated precedence)
-            desc: "Guest-network consumer seam (the runtimed half of B6; filed 2026-08-30 — the deliverable M11.4-d4 has nothing to plug into, which is exactly what re-blocked B6): pkg/runtime.Deps.Network gains an OPTIONAL consumer interface mirroring the existing NetworkReconciler pattern — GuestNetworker{ GuestNetwork(podID string) (sandbox.GuestNetworkConfig, bool) } — type-asserted at createPod so the vm branch fetches the provider-produced config instead of server.go's literal sandbox.GuestNetworkConfig{}. NO new proto field (m11-plan R3 honored: the provider is the producer/mapper), NO new Deps field, fake on both sides. sandbox.GuestNetworkConfig additionally gains STRUCTURED Nameservers/Searches/Options alongside the rendered ResolvConf: guest/v1 GuestSpec.resolv_conf is structured precisely so the guest can render it musl-safely (alpine ignores options ndots), and a rendered-string-only carrier would force the host to re-parse its own output — the round-trip the proto exists to prevent. Teardown stays PROVIDER-side via releasePodNetwork (M10.1's no-auto-release rule: runtimed must not release what it did not allocate; two owners is how double-release ships)."
+            desc: "Guest-network consumer seam (the runtimed half of B6; filed 2026-08-30 — the deliverable M11.4-d4 has nothing to plug into, which is exactly what re-blocked B6): pkg/runtime.Deps.Network gains an OPTIONAL consumer interface mirroring the existing NetworkReconciler pattern — GuestNetworker{ GuestNetwork(podID string) (sandbox.GuestNetworkConfig, bool) } — type-asserted at createPod so the vm branch fetches the provider-produced config instead of server.go's literal sandbox.GuestNetworkConfig{}. NO new proto field (the provider is the producer/mapper), NO new Deps field, fake on both sides. sandbox.GuestNetworkConfig additionally gains STRUCTURED Nameservers/Searches/Options alongside the rendered ResolvConf: guest/v1 GuestSpec.resolv_conf is structured precisely so the guest can render it musl-safely (alpine ignores options ndots), and a rendered-string-only carrier would force the host to re-parse its own output — the round-trip the proto exists to prevent. Teardown stays PROVIDER-side via releasePodNetwork (M10.1's no-auto-release rule: runtimed must not release what it did not allocate; two owners is how double-release ships)."
           - id: M11.2-d9
-            done: true  # 2026-08-31 — the live-boot spine: CreateVM spawns/supervises/tears down one k3sm-vmhost per vm pod; unit-gated by a8 and proven live by a9's committed, re-runnable smoke on the entitled rig
-            desc: "The LIVE-BOOT SPINE (FILED WITH THE DELIVERABLE 2026-08-31 — the d8-gap class: pkg/vmhost's package doc already cited this work as 'a separate deliverable' and the frontmatter carried no row for it, so the one thing that made every other M11.2 deliverable reachable had no ledger entry). pkg/sandbox.CreateVM stops being ErrVMBootNotImplemented: it marshals the pod's VMHostSpec against guestv1+protojson DIRECTLY (never importing pkg/vmhost — that would drag Code-Hex/vz into the daemon and dissolve the entitlement split; the two ends meet at guest/v1, which is versioned for exactly this), creates the pod-contained share roots VZ refuses to attach when absent (found by the live smoke, not by review), spawns ONE k3sm-vmhost via pkg/supervisor's existing primitives (posix_spawn SETSID + signal-mask reset + combined-output capture + the sole KqueueReaper), and waits for readiness. READINESS IS A REAL guest/v1 Health ROUND TRIP, never a socket dial — the helper binds agent.sock BEFORE the machine exists, so a connect would report every pod Running the instant its helper started — and the poll RACES Process.Done() so a helper that dies pre-ready fails in milliseconds carrying its own stderr tail instead of burning the deadline and naming the wrong cause. Deadline 30s, DERIVED: S1 measured 165ms median create->token; the d9 live smoke measured the whole spawn->Health chain at 668-707ms over five runs, so ~40x the observed worst case covers multi-pod contention while staying bounded. Every failure stays FAILURE_REASON_SANDBOX_SETUP at the enum level and names its sub-cause in the message (artifacts-missing / spec-write-failed / helper-not-found / spawn-failed / helper-died-pre-ready + stderr tail / agent-never-ready / canceled) plus the pod's console.log path. ARTIFACTS come through an INJECTED locator seam (VMSpec carries no kernel/initramfs paths); unset ⇒ FAIL CLOSED with ErrGuestArtifactsUnavailable rather than booting an unpinned kernel off a guessed path — the production feeder stays d3/B111. TEARDOWN SHIPS IN THE SAME SLICE, because a boot with no stop is a leak: DeletePod grows a vm branch (its two-phase container teardown iterates a containerProc list a vm pod does not have, so without it a delete silently left a live machine), Runtime.Close grows the carve-out OPPOSITE the host-pod rule (host processes survive a daemon restart BY DESIGN; a vmhost must not — helpers are stopped CONCURRENTLY because serial stops blow launchd's 45s ExitTimeOut at two vm pods), a SEPARATE vm-only orphan store + sweep kills helpers a kill -9'd daemon left holding live machines (ALWAYS KILL, NEVER ADOPT — the exact opposite of podreap's keep-alive policy, which is why it is deliberately not that code path, with the same pgid+immutable-start exact-instance identity discipline), and a post-ready exit watch fails a pod whose helper dies so a hypervisor crash cannot wedge it at Running. ONE GRACE BUDGET across the process boundary: cmd/k3sm-vmhost gains -stop-grace, the daemon computes the same clamp and never escalates on a shorter timer (the two-independently-clocked-timers power cut); the mirrored bounds are pinned by pkg/vmhost.TestStopGraceBoundsAreSingleValued. RestartContainer forks to typed UNIMPLEMENTED at the TOP, before any .proc touch (the d6 contract). CONFINEMENT DECIDED BY MEASUREMENT (m11-plan R22 admits either, as a NAMED choice): the helper runs UNCONFINED. Spawning it under the pod's own Generate() profile was built and run on the entitled rig and refused twice — `ls: <work-dir>/run/vm/<pod>: Operation not permitted` (the profile denies the run tree the agent socket must live in, BY DESIGN so no pod SBPL can ever allow an agent.sock) and, with the socket moved into the re-allowed pod dir to isolate the second leg, `VZErrorDomain Code=1 \"Failed to issue Fuse sandbox extension.\"` (a confined process cannot issue the virtiofs extension VZ needs — exactly the device surface S1(5) disclaimed). Both denials + the residual are recorded verbatim at spawnVMHost, alongside the R19(c) publisher-identity/CDHash residual Available()'s designated-requirement check does not cover. Also closes two adjacent defects the design review found in landed code: vmhost.Lifecycle.Run now force-stops a machine a cancelled Start left half-booted, and a C-LEVEL guard (pkg/sandbox/vmshim_guard_test.go) pins vm_darwin.m's load-bearing entry-point count across the .m/.h pair and scans it for VM-construction selectors — the Go import guard is blind to cgo, and that file already links Virtualization into the daemon."
+            done: true  # 2026-08-31 — the live-boot spine: CreateVM spawns/supervises/tears down one k3sm-vmhost per vm pod; unit-gated by a8 and proven live by a9's committed, re-runnable smoke on the entitled test Mac
+            desc: "The LIVE-BOOT SPINE (FILED WITH THE DELIVERABLE 2026-08-31 — the d8-gap class: pkg/vmhost's package doc already cited this work as 'a separate deliverable' and the frontmatter carried no row for it, so the one thing that made every other M11.2 deliverable reachable had no ledger entry). pkg/sandbox.CreateVM stops being ErrVMBootNotImplemented: it marshals the pod's VMHostSpec against guestv1+protojson DIRECTLY (never importing pkg/vmhost — that would drag Code-Hex/vz into the daemon and dissolve the entitlement split; the two ends meet at guest/v1, which is versioned for exactly this), creates the pod-contained share roots VZ refuses to attach when absent (found by the live smoke, not by review), spawns ONE k3sm-vmhost via pkg/supervisor's existing primitives (posix_spawn SETSID + signal-mask reset + combined-output capture + the sole KqueueReaper), and waits for readiness. READINESS IS A REAL guest/v1 Health ROUND TRIP, never a socket dial — the helper binds agent.sock BEFORE the machine exists, so a connect would report every pod Running the instant its helper started — and the poll RACES Process.Done() so a helper that dies pre-ready fails in milliseconds carrying its own stderr tail instead of burning the deadline and naming the wrong cause. Deadline 30s, DERIVED: S1 measured 165ms median create->token; the d9 live smoke measured the whole spawn->Health chain at 668-707ms over five runs, so ~40x the observed worst case covers multi-pod contention while staying bounded. Every failure stays FAILURE_REASON_SANDBOX_SETUP at the enum level and names its sub-cause in the message (artifacts-missing / spec-write-failed / helper-not-found / spawn-failed / helper-died-pre-ready + stderr tail / agent-never-ready / canceled) plus the pod's console.log path. ARTIFACTS come through an INJECTED locator seam (VMSpec carries no kernel/initramfs paths); unset ⇒ FAIL CLOSED with ErrGuestArtifactsUnavailable rather than booting an unpinned kernel off a guessed path — the production feeder stays d3. TEARDOWN SHIPS IN THE SAME SLICE, because a boot with no stop is a leak: DeletePod grows a vm branch (its two-phase container teardown iterates a containerProc list a vm pod does not have, so without it a delete silently left a live machine), Runtime.Close grows the carve-out OPPOSITE the host-pod rule (host processes survive a daemon restart BY DESIGN; a vmhost must not — helpers are stopped CONCURRENTLY because serial stops blow launchd's 45s ExitTimeOut at two vm pods), a SEPARATE vm-only orphan store + sweep kills helpers a kill -9'd daemon left holding live machines (ALWAYS KILL, NEVER ADOPT — the exact opposite of podreap's keep-alive policy, which is why it is deliberately not that code path, with the same pgid+immutable-start exact-instance identity discipline), and a post-ready exit watch fails a pod whose helper dies so a hypervisor crash cannot wedge it at Running. ONE GRACE BUDGET across the process boundary: cmd/k3sm-vmhost gains -stop-grace, the daemon computes the same clamp and never escalates on a shorter timer (the two-independently-clocked-timers power cut); the mirrored bounds are pinned by pkg/vmhost.TestStopGraceBoundsAreSingleValued. RestartContainer forks to typed UNIMPLEMENTED at the TOP, before any .proc touch (the d6 contract). CONFINEMENT DECIDED BY MEASUREMENT (either choice was admissible, as a NAMED choice): the helper runs UNCONFINED. Spawning it under the pod's own Generate() profile was built and run on the entitled test Mac and refused twice — `ls: <work-dir>/run/vm/<pod>: Operation not permitted` (the profile denies the run tree the agent socket must live in, BY DESIGN so no pod SBPL can ever allow an agent.sock) and, with the socket moved into the re-allowed pod dir to isolate the second leg, `VZErrorDomain Code=1 \"Failed to issue Fuse sandbox extension.\"` (a confined process cannot issue the virtiofs extension VZ needs — exactly the device surface S1(5) disclaimed). Both denials + the residual are recorded verbatim at spawnVMHost, alongside the publisher-identity/CDHash residual Available()'s designated-requirement check does not cover. Also closes two adjacent defects the design review found in landed code: vmhost.Lifecycle.Run now force-stops a machine a cancelled Start left half-booted, and a C-LEVEL guard (pkg/sandbox/vmshim_guard_test.go) pins vm_darwin.m's load-bearing entry-point count across the .m/.h pair and scans it for VM-construction selectors — the Go import guard is blind to cgo, and that file already links Virtualization into the daemon."
           - id: M11.2-d10
             done: true  # 2026-08-31 — the guest-spec writer: CreateVM composes and commits guest-spec.json into the k3sm.spec share root before the spawn, so pkg/guestinit finally has a producer
-            desc: "The GUEST-SPEC WRITER (FILED WITH THE DELIVERABLE 2026-08-31 — the d9/d8 unfiled-gap class: pkg/guestinit has read guest-spec.json since it was written, d9 shipped the share root EMPTY with a comment deferring the file to 'the guest-provisioning slice', and no ledger row named that slice). pkg/sandbox gains buildGuestSpec — a pure, OS-independent composer from VMSpec + its virtiofs share plan + its GuestNetworkConfig onto guestv1.GuestSpec — and writeGuestSpec, which commits it atomically (temp+rename, mode 0444) into the pod's k3sm.spec share root inside the d9 boot flow, BEFORE the helper is spawned. Three mappings are load-bearing. (1) The DNS configuration crosses from the STRUCTURED triple ONLY: GuestNetworkConfig carries it twice and reading the rendered string would re-parse the host's own output to refill the message the proto shape exists to keep structured, so a config carrying only the rendered string yields NO resolv_conf (asserted, because the bug is invisible in a golden). (2) agent_port and rosetta are MIRRORED from VMAgentVsockPort and VMHostRosettaShareSupported — the constants that already decide them — so the pair of specs one host writes together cannot disagree the way guest.proto forbids (R26 keeps rosetta false; the composer mirrors, it does not decide). (3) The share plan is PER-CONTAINER and guest/v1's mount list is POD-LEVEL, so the mapping is a checked FLATTENING: identical requests collapse, two containers wanting different sources at one guest path is a fail-closed rejection, a claim mounted whole becomes a virtiofs device at its mount path, and a volume inside a pooled share needs a staging mount whose exposure residual is RECORDED on guestShareStageRoot (guestinit re-exposes every pod mount in every container) rather than papered over. Tamper-evidence is the write-then-spawn ORDERING plus the VZ device flag (vmhost.forcedReadOnlyTags forces k3sm.spec read-only); 0444 is defence in depth against a host-side accident, never the enforcement point. VMSpec gains Hostname / FSGroup / Containers ([]VMContainer) on the existing plain-data decoupling seam. PRODUCER GAP, stated rather than hidden: NOTHING STAMPS Containers YET — createVMPod holds the PodBox, the image config and pkg/image.MergeRunSpec, so the container-resolution mapper is its own deliverable — and the composer deliberately does NOT reject an empty container list, because guestinit.Plan is the right refuser (it is PID 1 of a VM that exists to run exactly this pod). Until that mapper lands a vm pod's written spec carries no containers and the guest refuses it with its own reason."
+            desc: "The GUEST-SPEC WRITER (FILED WITH THE DELIVERABLE 2026-08-31 — the d9/d8 unfiled-gap class: pkg/guestinit has read guest-spec.json since it was written, d9 shipped the share root EMPTY with a comment deferring the file to 'the guest-provisioning slice', and no ledger row named that slice). pkg/sandbox gains buildGuestSpec — a pure, OS-independent composer from VMSpec + its virtiofs share plan + its GuestNetworkConfig onto guestv1.GuestSpec — and writeGuestSpec, which commits it atomically (temp+rename, mode 0444) into the pod's k3sm.spec share root inside the d9 boot flow, BEFORE the helper is spawned. Three mappings are load-bearing. (1) The DNS configuration crosses from the STRUCTURED triple ONLY: GuestNetworkConfig carries it twice and reading the rendered string would re-parse the host's own output to refill the message the proto shape exists to keep structured, so a config carrying only the rendered string yields NO resolv_conf (asserted, because the bug is invisible in a golden). (2) agent_port and rosetta are MIRRORED from VMAgentVsockPort and VMHostRosettaShareSupported — the constants that already decide them — so the pair of specs one host writes together cannot disagree the way guest.proto forbids (rosetta stays false; the composer mirrors, it does not decide). (3) The share plan is PER-CONTAINER and guest/v1's mount list is POD-LEVEL, so the mapping is a checked FLATTENING: identical requests collapse, two containers wanting different sources at one guest path is a fail-closed rejection, a claim mounted whole becomes a virtiofs device at its mount path, and a volume inside a pooled share needs a staging mount whose exposure residual is RECORDED on guestShareStageRoot (guestinit re-exposes every pod mount in every container) rather than papered over. Tamper-evidence is the write-then-spawn ORDERING plus the VZ device flag (vmhost.forcedReadOnlyTags forces k3sm.spec read-only); 0444 is defence in depth against a host-side accident, never the enforcement point. VMSpec gains Hostname / FSGroup / Containers ([]VMContainer) on the existing plain-data decoupling seam. PRODUCER GAP, stated rather than hidden: NOTHING STAMPS Containers YET — createVMPod holds the PodBox, the image config and pkg/image.MergeRunSpec, so the container-resolution mapper is its own deliverable — and the composer deliberately does NOT reject an empty container list, because guestinit.Plan is the right refuser (it is PID 1 of a VM that exists to run exactly this pod). Until that mapper lands a vm pod's written spec carries no containers and the guest refuses it with its own reason."
           - id: M11.2-d11
             done: true  # 2026-08-31 — FILED WITH THE DELIVERABLE (the d8/d9/d10 unfiled-gap class): createVMPod stamps VMSpec.Containers through the REAL image-config merge (four quadrants, $(VAR), the runAsNonRoot rule), so the written guest spec finally carries the pod's containers. The vm path now pulls (the merge needs a verified image config) but deliberately does not materialize per-container trees. Fail-closed rows: absolute-path/host-binary image (no host binary can run in a guest), non-numeric image USER with no runAsUser (the guest/v1 user-string gap — carried by the filed additive-carve item), native sidecar (a never-exiting init bit would hang the boot forever). Proven by the boot-contract test: the real CreateVM writes the spec, the real guest-init plans it, and the asserted argv/env/tags are merge-derived values the fixture never handed the composer
             desc: "The vm container mapper: createVMPod resolves each container (init + regular, order preserved) through image.MergeRunSpec and resolveCredential onto sandbox.VMContainer — argv/env/workdir from the merge only (never the host-process containerEnv, whose TMPDIR/DYLD entries are macOS facts), numeric identity or fail closed, the rootfs share tag read off the share plan never restated. Gate: pkg/runtime.TestVMPodBootContractSatisfiesGuestInit + the resolveVMContainers tables."
@@ -649,7 +647,7 @@ phases:
             method: unit
             test: pkg/image.TestManifestListPlatformSelection + pkg/image.TestLinuxRootfsWhiteoutOpaqueApply
           - id: M11.2-a2
-            met: true  # 2026-09-01 (M11 validation): the clauses the 2026-08-31 note named as outstanding have LANDED with d3 and were re-run green on an arm64 rig — pkg/guestartifacts TestEnsureGuestArtifacts{,IsIdempotent,CleansPartialDownloads,FetchTimeout,Retention} cover the artifact-ensure clause (corrupted-byte reject, retention, partial-download cleanup). vmhost half re-confirmed: TestMachineConfigFromSpec, TestLifecycleStateMachine, TestVMAvailableRequiresEntitledHelper all ok.
+            met: true  # 2026-09-01 (M11 validation): the clauses the 2026-08-31 note named as outstanding have LANDED with d3 and were re-run green on an arm64 test Mac — pkg/guestartifacts TestEnsureGuestArtifacts{,IsIdempotent,CleansPartialDownloads,FetchTimeout,Retention} cover the artifact-ensure clause (corrupted-byte reject, retention, partial-download cleanup). vmhost half re-confirmed: TestMachineConfigFromSpec, TestLifecycleStateMachine, TestVMAvailableRequiresEntitledHelper all ok.
             check: "vmhost MachineConfig golden + lifecycle state machine (machineRunner fake) + proxy relay shutdown races under -race; Available() additive-conjunction table incl. broken-signature ⇒ unavailable; artifact ensure: corrupted-byte mismatch-reject, retention, launchd-mode --guest-artifacts-dir refusal (fake fetcher, zero network)"
             method: unit
             test: pkg/vmhost.TestMachineConfigFromSpec + pkg/vmhost.TestLifecycleStateMachine + pkg/sandbox.TestVMAvailableRequiresEntitledHelper
@@ -682,13 +680,13 @@ phases:
             method: unit
             test: pkg/sandbox.TestCreateVMWritesTheMachineDescription + pkg/sandbox.TestCreateVMSurfacesAPreReadyHelperDeath + pkg/sandbox.TestStopAllVMsFansOut + pkg/sandbox.TestVMReapDecision + pkg/runtime.TestCreateVMPodAssemblesARunningPod + pkg/runtime.TestDeleteVMPodStopsTheHelper + pkg/runtime.TestCloseStopsVMHelpersButNotHostPods + pkg/runtime.TestVMHelperExitFailsTheRunningPod + pkg/vmhost.TestStopGraceBoundsAreSingleValued + pkg/sandbox.TestVMShimHasNoVMConstruction
           - id: M11.2-a9
-            met: true  # 2026-08-31 — the live smoke is a RUNNABLE ARTIFACT, not a report: all three legs green on the entitled rig (leg 1 create->Health->Running 1.02s; leg 2 delete->helper exit + socket gone via the ESCALATION arm; leg 3 kill -9 of a real daemon subprocess -> helper survives (SETSID) -> the next Runtime's sweep kills it and clears the run dir), and green again under -race. It is NOT auto-greened: it skips unless K3SM_CAP_VZ=1 AND the built helper probes Available().
-            check: "the live vm-boot smoke, on a declared VZ lab: a REAL k3sm-vmhost built and ad-hoc-signed from this tree with the shipped vmhost.entitlements, a REAL Virtualization machine booted from a lab-declared kernel plus an initramfs COMPOSED AT TEST TIME from testdata/vmsmokeguest (never a committed binary; every artifact's sha256 logged), driven by a REAL in-process runtime.Runtime. Leg 1: CreatePod reaches RUNNING through a genuine guest/v1 Health handshake, then a SECOND Health round trip through the daemon's own GuestDialer proves the socket the helper bound is the socket Exec/GetLogs reaches. Leg 2: DeletePod drives the ESCALATION arm (the lab guest ignores SIGTERM by design), the helper pid provably exits and agent.sock is gone. Leg 3: a re-executed daemon SUBPROCESS boots the pod and is SIGKILLed, its helper is asserted to SURVIVE (else the leg is vacuous), and a fresh Runtime's ReapOrphanedPods kills it and clears the run dir. t.Cleanup SIGKILLs the helper process group on every exit path. Gated by k3smtest.SkipUnless(VZ) BEFORE anything is built, plus an Available() PROBE that FATALs rather than skips on a rig that declared VZ but carries an unusable helper. Deliberately NOT behind the integration build tag — a lab-only gate that stops COMPILING is a gate nobody notices is broken (the TestIntegrationMetalMatmulUnderProfile precedent)."
+            met: true  # 2026-08-31 — the live smoke is a RUNNABLE ARTIFACT, not a report: all three legs green on the entitled test Mac (leg 1 create->Health->Running 1.02s; leg 2 delete->helper exit + socket gone via the ESCALATION arm; leg 3 kill -9 of a real daemon subprocess -> helper survives (SETSID) -> the next Runtime's sweep kills it and clears the run dir), and green again under -race. It is NOT auto-greened: it skips unless K3SM_CAP_VZ=1 AND the built helper probes Available().
+            check: "the live vm-boot smoke, on a declared VZ lab: a REAL k3sm-vmhost built and ad-hoc-signed from this tree with the shipped vmhost.entitlements, a REAL Virtualization machine booted from a lab-declared kernel plus an initramfs COMPOSED AT TEST TIME from testdata/vmsmokeguest (never a committed binary; every artifact's sha256 logged), driven by a REAL in-process runtime.Runtime. Leg 1: CreatePod reaches RUNNING through a genuine guest/v1 Health handshake, then a SECOND Health round trip through the daemon's own GuestDialer proves the socket the helper bound is the socket Exec/GetLogs reaches. Leg 2: DeletePod drives the ESCALATION arm (the lab guest ignores SIGTERM by design), the helper pid provably exits and agent.sock is gone. Leg 3: a re-executed daemon SUBPROCESS boots the pod and is SIGKILLed, its helper is asserted to SURVIVE (else the leg is vacuous), and a fresh Runtime's ReapOrphanedPods kills it and clears the run dir. t.Cleanup SIGKILLs the helper process group on every exit path. Gated by k3smtest.SkipUnless(VZ) BEFORE anything is built, plus an Available() PROBE that FATALs rather than skips on a test Mac that declared VZ but carries an unusable helper. Deliberately NOT behind the integration build tag — a lab-only gate that stops COMPILING is a gate nobody notices is broken (the TestIntegrationMetalMatmulUnderProfile precedent)."
             method: integration
             test: pkg/runtime.TestIntegrationVMBootSmokeLifecycle + pkg/runtime.TestIntegrationVMBootSmokeOrphanSweep
           - id: M11.2-a10
             met: true  # 2026-08-31 — FILED WITH THE DELIVERABLE (a1-a9 name no guest-spec-producer test). All named tests green under -race with the full suite; the live smoke's new post-boot assertion rides the existing env-gated leg 1 and skips with it. Non-vacuity: the structured-resolver row FAILS if the composer is made to read GuestNetworkConfig.ResolvConf, and the ordering row FAILS if the write is moved after the spawn — each was checked by mutation, then restored.
-            check: "the guest boot spec, both ends: a fully-populated VMSpec composes to a committed guest-spec.json golden (compared DECODED with unknown fields REJECTED — protojson varies its whitespace on purpose, so a byte golden would be flaky about nothing); the composed spec is fed to the REAL pkg/guestinit.Plan and every virtiofs source that plan would mount is a tag the share plan declared, each container's rootfs lower is its own declared tag, and init containers order first; a GuestNetworkConfig carrying ONLY the rendered resolv.conf string yields an EMPTY resolv_conf (no string re-parsing path exists) and an absent guest network still plans; a bind or rootfs tag the share plan does not carry, a duplicated share tag, two containers claiming one guest path, and a non-integer emptyDir size limit each fail CLOSED before any spawn; the written file lands in the k3sm.spec share root mode 0444 and already exists at the first post-spawn observation point; agent_port and rosetta equal the VMHostSpec's. Live rig: the spec on the real share root decodes strictly post-boot (rides the env-gated smoke leg 1)."
+            check: "the guest boot spec, both ends: a fully-populated VMSpec composes to a committed guest-spec.json golden (compared DECODED with unknown fields REJECTED — protojson varies its whitespace on purpose, so a byte golden would be flaky about nothing); the composed spec is fed to the REAL pkg/guestinit.Plan and every virtiofs source that plan would mount is a tag the share plan declared, each container's rootfs lower is its own declared tag, and init containers order first; a GuestNetworkConfig carrying ONLY the rendered resolv.conf string yields an EMPTY resolv_conf (no string re-parsing path exists) and an absent guest network still plans; a bind or rootfs tag the share plan does not carry, a duplicated share tag, two containers claiming one guest path, and a non-integer emptyDir size limit each fail CLOSED before any spawn; the written file lands in the k3sm.spec share root mode 0444 and already exists at the first post-spawn observation point; agent_port and rosetta equal the VMHostSpec's. Live test Mac: the spec on the real share root decodes strictly post-boot (rides the env-gated smoke leg 1)."
             method: unit
             test: pkg/sandbox.TestGuestSpecGolden + pkg/sandbox.TestGuestSpecRoundTripsThroughGuestInit + pkg/sandbox.TestBuildGuestSpecReadsOnlyTheStructuredResolver + pkg/sandbox.TestBuildGuestSpecFailsClosed + pkg/sandbox.TestBuildGuestSpecMapsTheSharePlan + pkg/sandbox.TestCreateVMWritesTheGuestSpec + pkg/sandbox.TestCreateVMRefusesAnUncomposableSpec + pkg/runtime.TestIntegrationVMBootSmokeLifecycle
 
@@ -697,9 +695,9 @@ phases:
     status: todo
     depends_on: []
     notes: >-
-      docs/m12-plan.md is authoritative (Phase C encoded from it). CONSUMES M11.2-d7 (the
-      OCI-layer unpacker — re-homed 2026-07-11) + the MLX slice's tree signing + queue items
-      B99 (platform selection) and B100
+      The milestone plan governed this encoding (Phase C encoded from it). CONSUMES M11.2-d7 (the
+      OCI-layer unpacker — re-homed 2026-07-11) + the MLX slice's tree signing + the
+      platform-selection and Linux-rootfs-builder items
       (snapshot store + MergeRunSpec + the OCI-ref discriminator) — those surfaces are
       owned THERE; an M12 builder finding itself editing them stops and reports. Hard cut.
     subphases:
@@ -710,10 +708,10 @@ phases:
         deliverables:
           - id: M12.1-d1
             done: false
-            desc: "Local image index: ref→resolved-digest keyed (reference × platform, per ImageManifest.platform/index_digest); self-authenticating on read-through. Serves IfNotPresent/Never decisions, the image CLI's ls (queue item B117 links this package in-process), and the cache GC's refcounting. RE-SCOPED 2026-07-30 (operator ratification): this deliverable owns the IMAGE BUCKET SCHEMA only, not the whole store. The store itself is a context-neutral pkg/metastore (queue item B128) exporting transaction plumbing; the pod bucket is written exclusively by a pkg/runtime-owned writer, because pkg/runtime PRODUCES pod facts and the GC consumes them — owning the store here would force pkg/runtime to import pkg/image, an inversion. PREREQUISITE, previously unfiled: the declared key does not exist — runtime.proto still reserves the 100-149 band and ImageManifest has no platform/index_digest fields (queue item B127 carves them). COMMIT MECHANISM SUBSTITUTED: bbolt, not staged+os.Rename — the GC's reachability walk may span a pull commit and needs a stable snapshot, which a whole-file rewrite cannot give a concurrent reader. Note bbolt grows monotonically without returning freed pages, on the volume kine's state.db shares. The store is root-owned 0700 with an SBPL directory deny single-sourced from pkg/sandbox (a pod that can write GC roots re-introduces attacker-controlled provenance). B100's per-snapshot meta.json + ownership sidecar stay PER-TREE and do not merge in — they ride a separate case-sensitive APFS volume, so one bbolt file cannot sit beside both."
+            desc: "Local image index: ref→resolved-digest keyed (reference × platform, per ImageManifest.platform/index_digest); self-authenticating on read-through. Serves IfNotPresent/Never decisions, the image CLI's ls (which links this package in-process), and the cache GC's refcounting. RE-SCOPED 2026-07-30 (operator ratification): this deliverable owns the IMAGE BUCKET SCHEMA only, not the whole store. The store itself is a context-neutral pkg/metastore exporting transaction plumbing; the pod bucket is written exclusively by a pkg/runtime-owned writer, because pkg/runtime PRODUCES pod facts and the GC consumes them — owning the store here would force pkg/runtime to import pkg/image, an inversion. PREREQUISITE, previously unfiled: the declared key does not exist — runtime.proto still reserves the 100-149 band and ImageManifest has no platform/index_digest fields (a separate change carves them). COMMIT MECHANISM SUBSTITUTED: bbolt, not staged+os.Rename — the GC's reachability walk may span a pull commit and needs a stable snapshot, which a whole-file rewrite cannot give a concurrent reader. Note bbolt grows monotonically without returning freed pages, on the volume kine's state.db shares. The store is root-owned 0700 with an SBPL directory deny single-sourced from pkg/sandbox (a pod that can write GC roots re-introduces attacker-controlled provenance). The Linux rootfs builder's per-snapshot meta.json + ownership sidecar stay PER-TREE and do not merge in — they ride a separate case-sensitive APFS volume, so one bbolt file cannot sit beside both."
           - id: M12.1-d2
             done: false
-            desc: "Puller honors the stamped policy: Always=re-resolve; IfNotPresent=index-hit with ZERO registry traffic (a warm cache runs offline); Never=fail-if-absent with NO pull attempt; UNSPECIFIED=legacy pull-through. Pull failures are CLASSIFIED for the provider's waiting-reason taxonomy (invalid ref / auth / not-found / platform mismatch) and NEVER fail CreatePod wholesale — the container parks Waiting (queue item B119 consumes the classification)."
+            desc: "Puller honors the stamped policy: Always=re-resolve; IfNotPresent=index-hit with ZERO registry traffic (a warm cache runs offline); Never=fail-if-absent with NO pull attempt; UNSPECIFIED=legacy pull-through. Pull failures are CLASSIFIED for the provider's waiting-reason taxonomy (invalid ref / auth / not-found / platform mismatch) and NEVER fail CreatePod wholesale — the container parks Waiting (a separate change consumes the classification)."
           - id: M12.1-d3
             done: false
             desc: "Tree signing is ADHOC_OK-gated exactly like the single-binary gate (under require-signed/require-notarized: NEVER sign, check as-pulled — no silent signature downgrade); the per-binary gate fires on the post-merge argv[0]; signature policy becomes pod-selectable with ADHOC_OK the default. SBPL invariant: the per-pod clonefiled rootfs lives UNDER the pod's data volume (covered by the existing re-allow) — never a read-allow over the shared snapshot store."
@@ -732,10 +730,10 @@ phases:
     strategy: phased (multi-node launchd rolling restart)
     depends_on:
       - apis:M15.1
-    note: "Authoritative input: docs/m15-plan.md (workspace) — Phase C encodes ONLY from that doc. M15.0 (the spike, B267 → runtimed#132) is DONE and its answers are binding: the standalone Command Line Tools Swift toolchain builds the helper (no Xcode.app), the framework's guest init has exec/stdio/signals/pty/stats/mounts/DNS but no multi-subscriber attach (the helper implements Attach itself, R5), PID 1 in the container is the workload (the boot rung discriminates on the guest kernel version string, R9), an ext4 root is built from k3sm's own unpacked tree in 49 ms (R3), the framework has no idmapped mounts so ownership is baked at build (R3), an unentitled launch throws a catchable error, the helper idles at 34.9 MiB RSS beside k3sm-vmhost's 25.9 MiB on the same experiment (R8), and the k3sm-built kernel from the framework's config boots it (R12). The helper is a parallel implementation of pkg/vmhost's invariants, not reuse (kept identical by the shared refusal rungs), and a host-side PARSER of guest-influenced bytes where k3sm-vmhost is a relay — named, hardened, and confined (R4/R10). 2026-09-24: the d4 phrase 'sidecar apply' covered only the write side when this row flipped done; the guest-side ownership apply landed separately with the B-item that found the gap. Amended 2026-10-10: SANDBOX_BACKEND_CONTAINER_VM is 6; M19 (the wasm RuntimeClass) took 5 first (docs/m19-plan.md R1)."
+    note: "Encoded from the milestone plan. M15.0 (the spike, runtimed#132) is DONE and its answers are binding inputs: the standalone Command Line Tools Swift toolchain builds the helper (no Xcode.app), the framework's guest init has exec/stdio/signals/pty/stats/mounts/DNS but no multi-subscriber attach (the helper implements Attach itself), PID 1 in the container is the workload (the boot rung discriminates on the guest kernel version string), an ext4 root is built from k3sm's own unpacked tree in 49 ms, the framework has no idmapped mounts so ownership is baked at build, an unentitled launch throws a catchable error, the helper idles at 34.9 MiB RSS beside k3sm-vmhost's 25.9 MiB on the same experiment, and the k3sm-built kernel from the framework's config boots it. The helper is a parallel implementation of pkg/vmhost's invariants, not reuse (kept identical by the shared refusal rungs), and a host-side PARSER of guest-influenced bytes where k3sm-vmhost is a relay — named, hardened, and confined. 2026-09-24: the d4 phrase 'sidecar apply' covered only the write side when this row flipped done; the guest-side ownership apply landed separately with the B-item that found the gap. Amended 2026-10-10: SANDBOX_BACKEND_CONTAINER_VM is 6; M19 (the wasm RuntimeClass) took 5 first ."
     subphases:
       - id: M15.0
-        title: spike — a Swift helper boots a Linux container VM on the Containerization package (B267)
+        title: spike — a Swift helper boots a Linux container VM on the Containerization package
         status: done
         completed: 2026-09-09
         strategy: hard cut
@@ -747,7 +745,7 @@ phases:
         acceptance:
           - id: M15.0-a1
             met: true
-            check: "hack/acceptance/B267.sh PASS on the named machine: boots under an ad-hoc-signed single-entitlement helper, uname -sm = Linux aarch64; SIGTERM exit within the 30 s bound, no orphan after kill -9, fresh boot after; the REC table recorded in the workspace run log"
+            check: "hack/acceptance/B267.sh PASS on the named machine: boots under an ad-hoc-signed single-entitlement helper, uname -sm = Linux aarch64; SIGTERM exit within the 30 s bound, no orphan after kill -9, fresh boot after; the REC table recorded in the run log"
             method: lab
       - id: M15.2
         title: ContainerVMBackend + GuestBackend generalization + the ext4 root cache + k3sm-cvmhost + the guest pins
@@ -763,16 +761,16 @@ phases:
             desc: "pkg/image: the CONTAINER_VM case added to backendPlatforms AND UnpackPolicyFor (the mirrored pair); the ext4 root cache as a NEW protected-prefix store subdir beside BlobsSubdir (in the SBPL deny-set), images written only from the digest-verified blob pipeline, a stored digest re-checked on every hit; key = (manifest digest, platform, dialect, uid, gid, fsGroup) because ownership is baked at build."
           - id: M15.2-d3
             done: false
-            desc: "cmd/k3sm-cvmhost: the Swift package on the Containerization package at a pinned tag (Package.resolved committed with a one-line why), the SwiftPM codegen plugin (protoc-gen-swift/-grpc-swift checksum-pinned, apis's .proto files the only input, a regenerate-and-diff ci stage), the entitlements file (one entitlement, ad-hoc signed), the GuestAgent server on the per-pod socket translating onto the framework's guest init, its OWN Attach implementation (subscribe-then-snapshot replay, detach≠kill, concurrent subscribers) tested against the Go guest agent's fixtures, and the R5 lifetime contract (dies with the daemon, Stop within the grace, orphan sweep, boot deadline)."
+            desc: "cmd/k3sm-cvmhost: the Swift package on the Containerization package at a pinned tag (Package.resolved committed with a one-line why), the SwiftPM codegen plugin (protoc-gen-swift/-grpc-swift checksum-pinned, apis's .proto files the only input, a regenerate-and-diff ci stage), the entitlements file (one entitlement, ad-hoc signed), the GuestAgent server on the per-pod socket translating onto the framework's guest init, its OWN Attach implementation (subscribe-then-snapshot replay, detach≠kill, concurrent subscribers) tested against the Go guest agent's fixtures, and the lifetime contract (dies with the daemon, Stop within the grace, orphan sweep, boot deadline)."
           - id: M15.2-d4
             done: false
-            desc: "the helper's confinement decision written into docs/privilege-model.md (Seatbelt-confined to its pod's shares, its socket, and the Virtualization mach services — or the residual documented the way m11 S1(4) requires); the binary-level link guard (otool -L + nm over the built k3sm-runtimed asserting no Containerization/Virtualization linkage) beside the existing go-list-deps guard."
+            desc: "the helper's confinement decision written into docs/privilege-model.md (Seatbelt-confined to its pod's shares, its socket, and the Virtualization mach services — or the residual documented as the M11 spike S1(4) requires); the binary-level link guard (otool -L + nm over the built k3sm-runtimed asserting no Containerization/Virtualization linkage) beside the existing go-list-deps guard."
           - id: M15.2-d5
             done: false
             desc: "pkg/guestartifacts: the container-vm pins (the k3sm-built kernel from the framework's config, published as a second series; the mirrored vminit image by digest) ensured at daemon start CONCURRENTLY with the vm artifacts under one shared DefaultFetchTimeout (a fake-slow-fetcher test pins the bound); ConditionContainerVMBackendAvailable (darwin ∧ the framework's own @available floor ∧ VZVirtualMachine.isSupported ∧ the helper resolves with a valid static signature carrying the entitlement ∧ the pinned assets verify; never a probe for the container CLI); the two docs/CONTAINER-VM-GUEST.md frontmatter pins filled and the version_sync.py//kernel-delta readers added; hack/mirror-container-vm-guest.sh (operator-run, digest-verified)."
           - id: M15.2-d6
             done: false
-            desc: "packaging (m15-plan R7): the Swift build+sign block and a second entitlement grep in hack/release/stage.sh, ContainerVMHostName in pkg/install/artifacts.go RequiredSiblings, the .goreleaser.yaml archive src line, the Swift/CLT build dependency in the formula rendered by hack/sync-formula.sh (never the deleted brews: stub), and a Swift NOTICE step (go-licenses cannot see Swift)."
+            desc: "packaging : the Swift build+sign block and a second entitlement grep in hack/release/stage.sh, ContainerVMHostName in pkg/install/artifacts.go RequiredSiblings, the .goreleaser.yaml archive src line, the Swift/CLT build dependency in the formula rendered by hack/sync-formula.sh (never the deleted brews: stub), and a Swift NOTICE step (go-licenses cannot see Swift)."
         acceptance:
           - id: M15.2-a1
             met: false
@@ -783,7 +781,7 @@ phases:
     status: todo
     strategy: hard cut
     depends_on: []
-    note: "Authoritative input: docs/m18-plan.md (workspace), adopting docs/menubar-plan.md Amendment A A13. runtimed owns one M18 deliverable; the milestone is tracked in k3sm."
+    note: "Encoded from the milestone plan. runtimed owns one M18 deliverable; the milestone is tracked in k3sm."
     subphases:
       - id: M18.2
         title: the exec shim's launch mode takes the pod environment over the stdin launch spec
@@ -794,33 +792,33 @@ phases:
         deliverables:
           - id: M18.2-d1
             done: false
-            desc: "B476 — launch mode spawns the shim with no DYLD_* in its environ and the pod still receives the k3sm-computed insert; a pod-set DYLD_INSERT_LIBRARIES naming a pod-rootfs dylib does not load into the shim (red before, green after)."
+            desc: "launch mode spawns the shim with no DYLD_* in its environ and the pod still receives the k3sm-computed insert; a pod-set DYLD_INSERT_LIBRARIES naming a pod-rootfs dylib does not load into the shim (red before, green after)."
         acceptance:
           - id: M18.2-a1
             met: false
-            check: "go test ./pkg/sandbox -run TestLaunchModeCarriesPodEnvInSpec passes, and the rig negative case shows the dylib's constructor marker absent from the shim."
+            check: "go test ./pkg/sandbox -run TestLaunchModeCarriesPodEnvInSpec passes, and the negative case on a test Mac shows the dylib's constructor marker absent from the shim."
             method: integration
   - id: M19
     title: wasm RuntimeClass — the runtime side (k3sm-wasmhost, the wasmtime engine seam, the native-spine wasm pod)
     status: todo
     strategy: "phased (named exception: multi-node launchd rolling restart)"
     depends_on: []
-    note: "Authoritative input: docs/m19-plan.md (workspace); the M19.0 spike's answers supersede the R-series where they conflict. A wasm pod is a native pod whose process is the k3sm-wasmhost sibling (R2). The engine is wasmtime via wasmtime-go (cgo) in a pinned fork under a documented replace (R6). runtimed owns the spike and M19.2. Amendment A (2026-10-10): the module signature check is opt-in per pod under adhoc-ok (B503, M19.2-d4); require-signed and require-notarized stay refused."
+    note: "Encoded from the milestone plan; the M19.0 spike's answers supersede the earlier design decisions where they conflict. A wasm pod is a native pod whose process is the k3sm-wasmhost sibling. The engine is wasmtime via wasmtime-go (cgo) in a pinned fork under a documented replace. runtimed owns the spike and M19.2. Update (2026-10-10): the module signature check is opt-in per pod under adhoc-ok (M19.2-d4); require-signed and require-notarized stay refused."
     subphases:
       - id: M19.0
-        title: spike — wasmtime-go v49 under the exec-shim chain (B494)
+        title: spike — wasmtime-go v49 under the exec-shim chain
         status: todo
         strategy: hard cut
         depends_on: []
-        note: "The ten questions (a)..(j) of m19-plan §Spike questions, run on a lab Mac as _k3sm; results are folded into the plan by the orchestrator."
+        note: "The ten spike questions (a)..(j), run on a lab Mac as _k3sm; results are folded into the plan by the orchestrator."
         deliverables:
           - id: M19.0-d1
             done: false
-            desc: "B494 — the spike: conf.h features and the libwasmtime.a sha256 against the upstream c-api asset (a), a WASI p1 hello under crilog (b), a wasi:http component on a post-sandbox pod-IP listener (c), Cranelift under Seatbelt for both signing variants (d), peak footprint/cold start/size (e), the sampler fires before StoreLimits (f), a wasi/wasm32 pull (g), SIGTERM and trap delivery (h), the p1 sock_accept preopen (i), -race viability (j); hack/acceptance/B494.sh --check parses the committed results table and ships red/green fixtures."
+            desc: "the spike: conf.h features and the libwasmtime.a sha256 against the upstream c-api asset (a), a WASI p1 hello under crilog (b), a wasi:http component on a post-sandbox pod-IP listener (c), Cranelift under Seatbelt for both signing variants (d), peak footprint/cold start/size (e), the sampler fires before StoreLimits (f), a wasi/wasm32 pull (g), SIGTERM and trap delivery (h), the p1 sock_accept preopen (i), -race viability (j); hack/acceptance/B494.sh --check parses the committed results table and ships red/green fixtures."
         acceptance:
           - id: M19.0-a1
             met: false
-            check: "runtimed/hack/acceptance/B494.sh --check exits 0 against the committed results table in docs/m19-plan.md with every row (a)..(j) carrying a verdict and an evidence sha256"
+            check: "runtimed/hack/acceptance/B494.sh --check exits 0 against the committed results table with every row (a)..(j) carrying a verdict and an evidence sha256"
             method: integration
       - id: M19.2
         title: the wasm backend on the native spine — pkg/wasmhost, cmd/k3sm-wasmhost, SelectBackend, platform rows, refusals
@@ -828,20 +826,20 @@ phases:
         strategy: hard cut
         depends_on:
           - apis:M19.1
-        note: "The native spine is reused verbatim (R2); the argv rewrite is built by one builder/parser pair in pkg/wasmhost shared with cmd/k3sm-wasmhost, and the wasmtime implementation is cgo-only behind that seam, imported by the helper alone (R5, R6). Wasm pods run only under SIGNATURE_POLICY_ADHOC_OK and are refused under REQUIRE_SIGNED and REQUIRE_NOTARIZED (R3); under adhoc-ok a pod that sets PodBox.wasm_signature gets a cosign key-based module check in resolveBinary on every start, bound to the digest that is materialized, and is refused with FAILURE_REASON_SIGNATURE_REJECTED when it fails (R3, Amendment A, B503). The footprint sampler is the sole OOMKilled authority and StoreLimits is a runaway backstop above the pod limit (R8). Platform rows wasi/wasm32 plus aliases with UnpackPolicyFor(WASM) = SemanticsNative (R4); the backend requires Seatbelt AND the helper and refuses on loss (R1, R7). exec, interactive attach, ephemeral containers, exec probes and hooks are refused with FailedPrecondition + FAILURE_REASON_UNSUPPORTED (R9)."
+        note: "The native spine is reused verbatim; the argv rewrite is built by one builder/parser pair in pkg/wasmhost shared with cmd/k3sm-wasmhost, and the wasmtime implementation is cgo-only behind that seam, imported by the helper alone. Wasm pods run only under SIGNATURE_POLICY_ADHOC_OK and are refused under REQUIRE_SIGNED and REQUIRE_NOTARIZED; under adhoc-ok a pod that sets PodBox.wasm_signature gets a cosign key-based module check in resolveBinary on every start, bound to the digest that is materialized, and is refused with FAILURE_REASON_SIGNATURE_REJECTED when it fails . The footprint sampler is the sole OOMKilled authority and StoreLimits is a runaway backstop above the pod limit. Platform rows wasi/wasm32 plus aliases with UnpackPolicyFor(WASM) = SemanticsNative; the backend requires Seatbelt AND the helper and refuses on loss. exec, interactive attach, ephemeral containers, exec probes and hooks are refused with FailedPrecondition + FAILURE_REASON_UNSUPPORTED."
         deliverables:
           - id: M19.2-d1
             done: false
-            desc: "B496 — pkg/wasmhost: the Engine interface, the LaunchSpec builder/parser pair shared with cmd/k3sm-wasmhost, a fake engine for unit tests, the import guard TestWasmtimeIsNotReachableFromTheDaemon with its converse leg at CGO_ENABLED=1, and the build-time canary (nm symbols, conf.h features, LC_BUILD_VERSION)."
+            desc: "pkg/wasmhost: the Engine interface, the LaunchSpec builder/parser pair shared with cmd/k3sm-wasmhost, a fake engine for unit tests, the import guard TestWasmtimeIsNotReachableFromTheDaemon with its converse leg at CGO_ENABLED=1, and the build-time canary (nm symbols, conf.h features, LC_BUILD_VERSION)."
           - id: M19.2-d2
             done: false
-            desc: "B497 — cmd/k3sm-wasmhost and pkg/wasmhost/wasmtime (cgo, *_darwin.go) via the pinned fork github.com/k3sm-io/wasmtime-go/v49 under a documented replace; WASI p1 for core modules, WASI 0.2 (+ wasi:http incoming) for components; real-engine tests run through the spawned binary under a build tag."
+            desc: "cmd/k3sm-wasmhost and pkg/wasmhost/wasmtime (cgo, *_darwin.go) via the pinned fork github.com/k3sm-io/wasmtime-go/v49 under a documented replace; WASI p1 for core modules, WASI 0.2 (+ wasi:http incoming) for components; real-engine tests run through the spawned binary under a build tag."
           - id: M19.2-d3
             done: false
-            desc: "B498 — sandbox.FindWasmHost + WasmHostName; the SelectBackend case (WASM requires Seatbelt AND the helper, refuse on loss); the backendPlatforms rows (wasi/wasm32 + aliases) and UnpackPolicyFor(WASM) = SemanticsNative; the argv rewrite in startContainer; ConditionWasmBackendAvailable; the R3 fail-closed rows that need no verifier (a wasm pod under REQUIRE_SIGNED or REQUIRE_NOTARIZED is refused before the argv rewrite) and the R9 exec/attach refusals; the StoreLimits backstop above the pod limit; a golden SBPL equality test."
+            desc: "sandbox.FindWasmHost + WasmHostName; the SelectBackend case (WASM requires Seatbelt AND the helper, refuse on loss); the backendPlatforms rows (wasi/wasm32 + aliases) and UnpackPolicyFor(WASM) = SemanticsNative; the argv rewrite in startContainer; ConditionWasmBackendAvailable; the fail-closed rows that need no verifier (a wasm pod under REQUIRE_SIGNED or REQUIRE_NOTARIZED is refused before the argv rewrite) and the exec/attach refusals; the StoreLimits backstop above the pod limit; a golden SBPL equality test."
           - id: M19.2-d4
             done: false
-            desc: "B503 — the opt-in cosign key-based module check (Amendment A): pkg/image.FetchSignature (a raw fetch of the signature artifact for the resolved digest, bypassing ingest and the platform policy; mirrors and cluster registries are transport, never identity; no-signature / unreachable / mismatched as distinct outcomes), the stdlib-only pkg/image/cosign verifier (every layer a candidate, payload digest-checked, strict base64 DER ECDSA P-256 over SHA-256 of the exact payload, critical.type and critical.image.docker-manifest-digest checked, RSA/Ed25519 rejected, 8 layers / 64 KiB / 4 KiB bounds), consumed through a consumer-defined ModuleVerifier in resolveBinary between Puller.Pull and MaterializeTree on every container start regardless of Fetched or the pull policy; the reap record carries wasm_signature; a positive (digest, key fingerprint) verification record for restarts with the registry unreachable; FAILURE_REASON_SIGNATURE_REJECTED with a pinned message per cause; a guard test that pkg/wasmhost imports neither pkg/image nor go-containerregistry."
+            desc: "the opt-in cosign key-based module check (the 2026-10-10 amendment): pkg/image.FetchSignature (a raw fetch of the signature artifact for the resolved digest, bypassing ingest and the platform policy; mirrors and cluster registries are transport, never identity; no-signature / unreachable / mismatched as distinct outcomes), the stdlib-only pkg/image/cosign verifier (every layer a candidate, payload digest-checked, strict base64 DER ECDSA P-256 over SHA-256 of the exact payload, critical.type and critical.image.docker-manifest-digest checked, RSA/Ed25519 rejected, 8 layers / 64 KiB / 4 KiB bounds), consumed through a consumer-defined ModuleVerifier in resolveBinary between Puller.Pull and MaterializeTree on every container start regardless of Fetched or the pull policy; the reap record carries wasm_signature; a positive (digest, key fingerprint) verification record for restarts with the registry unreachable; FAILURE_REASON_SIGNATURE_REJECTED with a pinned message per cause; a guard test that pkg/wasmhost imports neither pkg/image nor go-containerregistry."
         acceptance:
           - id: M19.2-a1
             met: false
@@ -861,7 +859,7 @@ phases:
     strategy: hard cut
     depends_on:
       - apis:M21
-    note: "Authoritative input: docs/m21-plan.md (workspace); its BINDING block governs. The Seatbelt read allow is a sandbox widening reviewed by the sandbox-security persona; the page sits outside every protected work-dir tree so a pod that did not opt in keeps a byte-identical profile. The runtime daemon, not the provider, pushes the budget into vm guests, so the provider to runtime contract does not change. Hard cut; ships as the last item of the next release after v0.1.7."
+    note: "Encoded from the milestone plan. The Seatbelt read allow is a sandbox widening reviewed by the sandbox-security persona; the page sits outside every protected work-dir tree so a pod that did not opt in keeps a byte-identical profile. The runtime daemon, not the provider, pushes the budget into vm guests, so the provider to runtime contract does not change. Hard cut; ships as the last item of the next release after v0.1.7."
     subphases:
       - id: M21.5
         title: the budget page read allow
@@ -910,7 +908,7 @@ phases:
         acceptance:
           - id: M21.11-a1
             met: false
-            check: "go test ./pkg/supervisor -run TestPcontrolMarkOnlyOnBatchBand passes; the kernel still finds a victim under compressor exhaustion on the rig"
+            check: "go test ./pkg/supervisor -run TestPcontrolMarkOnlyOnBatchBand passes; the kernel still finds a victim under compressor exhaustion on the test Mac"
             method: integration
 ---
 
@@ -925,7 +923,7 @@ phases:
 runtimed's M0 contribution is the **validated Seatbelt host-path prototype**
 (`prototypes/seatbelt-hostpath/`): a Foundation-linked arm64 binary runs at its real host path under
 a default-deny SBPL profile — sees `/System`, links the dyld cache, is denied `/Users`, writes only
-its pod dir. This is the load-bearing proof for the no-chroot runtime model (DESIGN §3, §5a). No
+its pod dir. This is the load-bearing proof for the no-chroot runtime model (the k3sm design's pod-model section). No
 `pkg/` code yet — M0 execution used the provider's in-process HostProcess runtime in the `k3sm` repo.
 
 ## M1 — Native image runtime (library form) ✅
@@ -1119,7 +1117,7 @@ provider side was already fake-proven in M2.5).
   code returns as `ExecResult` (signal → `128+signo`).
 - ✅ `M2.7-d2` `PortForward` dials the pod's **lo0 pod IP** (darwin-net M2.1 alias; loopback on-node) at
   the requested port and proxies bytes both ways, multiplexing by `connection_id` with clean teardown.
-  `Attach` follows a **running** container's live output (live-only since B282 on 2026-09-13; the
+  `Attach` follows a **running** container's live output (live-only since 2026-09-13; the
   retention moved to the on-disk CRI log files written by `pkg/crilog`) and delivers the exit code; interactive
   **stdin/tty attach is `Unimplemented`** (native pods are `posix_spawn`'d with stdin **not retained** —
   a documented limitation, `kubectl exec` is the interactive path) rather than faked.
@@ -1153,7 +1151,7 @@ fields and serve the two RPCs `apis:M2.2` appended.
   the sampler; the re-spawn supervision is detached from the RPC ctx so it outlives the call. Unknown
   pod/container → structured `NOT_FOUND`. `restart_count` + `last_termination_state` join the
   `ContainerStatus` mirror.
-- ✅ B171 write-back (2026-09-26) `pkg/runtime/stopcontainer.go`: serve **`StopContainer`**, the CRI
+- ✅ Write-back (2026-09-26) `pkg/runtime/stopcontainer.go`: serve **`StopContainer`**, the CRI
   terminal kill of ONE container (what the kubelet issues when a postStart hook fails). It shares
   RestartContainer's eligibility chain (`refuseIneligible`: unknown pod/container → `NOT_FOUND`, vm pod →
   `UNSUPPORTED` with an embedded `Unimplemented` (RestartContainer's vm branch moved from `INTERNAL` to the
@@ -1163,13 +1161,13 @@ fields and serve the two RPCs `apis:M2.2` appended.
   reaper, write the terminated state (one `FinishedAt`, via the shared `terminatedStateLocked`) and publish
   the one MODIFIED; `restart_count`, the log file and `last_termination_state` are untouched —
   `pkg/runtime.TestStopContainerTerminatesWithoutRespawn`.
-- ✅ B409 write-back (2026-09-26) `pkg/runtime/attach.go`: a pod re-attached after a daemon restart
+- ✅ Write-back (2026-09-26) `pkg/runtime/attach.go`: a pod re-attached after a daemon restart
   **recompiles its sandbox profile** from the spec and this daemon's posture (`compileProfile`, extracted
   from createPod, fed by the pure halves `mount.CredentialPaths` and `volume.Binder.Plan` that Materialize
   and Bind now call) and adopts only when it hashes to the `ProfileSHA256` each container recorded at
   spawn (an additive podreap field; a drifted posture or an older record refuses with
   `ErrNothingToAttach`, so the pod is created afresh). RestartContainer and StopContainer then act on
-  ONE container of the attached pod (`refuseIneligible` loses its adopted arm; Exec stays refused, B408);
+  ONE container of the attached pod (`refuseIneligible` loses its adopted arm; Exec stays refused);
   a killed adopted instance's `last_termination_state` is `ExitStatusUnknown`/-1 in either reaper
   ordering, and StartContainer on a container that died while the daemon was down keeps the log-dir
   restart count and records the dead run as `last_termination_state` —
@@ -1308,8 +1306,7 @@ README header); no runtime/proto/datastore change. One signed binary.
   `k3smtest.SkipUnless(t, cap)` helper over the owned capability taxonomy
   (`root`/`lo0`/`utun`/`pf`/`clang`/`apple-gpu`/`macos-26`/`network`); the lint scope is `integration ∥ e2e`
   tags and **no raw `t.Skip`** remains in those files.
-- ⬜ `M7.1-d3` `README.md`: a **"part of k3sm"** front-door header (badges, one-line pitch, a workspace
-  pointer) refreshing the pre-launch scaffold copy.
+- ⬜ `M7.1-d3` `README.md`: a **"part of k3sm"** front-door header (badges, one-line pitch, a pointer to the project overview) refreshing the pre-launch scaffold copy.
 
 **Acceptance (exit gate)**
 - ⬜ `M7.1-a1` the PR CI workflow runs **green** on GitHub Actions (macos-15 arm64, `CGO_ENABLED=1`) with the
@@ -1321,9 +1318,9 @@ README header); no runtime/proto/datastore change. One signed binary.
 **Cross-repo dep:** `apis:M8.1` (the `SandboxProfile` booleans `allow_gpu = 102` / `allow_internet_egress
 = 103` and the `GetRuntimeInfoResponse.gpu = 100` `GPUFacts` message, all carved from the reserved bands).
 DAG: `M8.1 apis → M8.2 runtimed`. runtimed owns **M8.2 (size L)** — the heaviest M8 sub-phase; product
-design `k3sm/docs/DESIGN.md` §5a/§5c, security posture `docs/privilege-model.md`.
+design in k3sm's DESIGN document (§5a/§5c), security posture in its privilege-model document.
 **Entry (amended 2026-08-29, operator-directed):** the M11.2 edge is **narrowed to the
-`runtimed:M11.2-d7` deliverable only** (d1–d5 need only d7's output — m11-plan R25), so M8.2 does not wait
+`runtimed:M11.2-d7` deliverable only** (d1–d5 need only d7's output), so M8.2 does not wait
 on the rest of the M11.2 wave; entry is **additionally gated on the recorded S1/S2/S3 findings**
 (`k3sm:M8.0`, lab-run).
 
@@ -1344,22 +1341,22 @@ the spec text is preserved here for the historical record only.
   placeholder, so the **whole M8 product path is blocked on this substrate**; `d3` `AdHocSignTree` walks
   and clonefiles from it.
 - ⬜ `M8.2-d1` `pkg/sandbox/metal.go`: the Metal SBPL allow-set behind `allow_gpu`.
-  **PRIMARY (R22 — amended 2026-08-29, operator-directed):** Apple's own practice — a single **prefix
+  **PRIMARY (amended 2026-08-29, operator-directed):** Apple's own practice — a single **prefix
   rule** (`(iokit-registry-entry-class-prefix "AGXAcceleratorG")`) plus the S1-derived **mach-lookup +
   shader-cache scope**, covering AGX user-client class variation M1→M4 **without** a per-family table;
   **one prefix-rule golden** fixture. **FALLBACK (S1-evaluated, adopted only if the prefix rule under- or
-  over-scopes on the lab rig):** the **per-chip-family data table** (AGX user-client class names vary
+  over-scopes on the lab Mac):** the **per-chip-family data table** (AGX user-client class names vary
   M1→M4) with **per-family goldens** in `pkg/sandbox/testdata`, launch families **scoped to the dev-mac's
-  own** for v1 (**Res. 15**). **Res. 14's fail-closed control SURVIVES as the OPERATIVE control:**
+  own** for v1 (the fail-closed rule below). **The fail-closed control SURVIVES as the OPERATIVE control:**
   `metal.go`'s per-family Go-side data + the `sandbox_gpu_supported` advertisement gate remain the gate for
   whether a family's GPU surface is reachable; the SBPL prefix is a **static ceiling, not a family
   approximation** — an **unknown/absent family fails closed** (`sandbox_gpu_supported=false` + `metal.go`
   errors on a family miss on the **fallback** path; on the **prefix-rule** path fail-closed keys on the
   **functional probe** of `M8.2-d4`). The shader-cache write scope stays **contract-bounded** (per-pod
-  redirect or an enumerated narrow subpath), **not** denial-log-derived (**Res. 11**). Emitted in the
+  redirect or an enumerated narrow subpath), **not** denial-log-derived (bounded by contract). Emitted in the
   existing rule order (allows → protected denies → narrow re-allows).
 - ⬜ `M8.2-d2` `pkg/sandbox`: the egress branch behind `allow_internet_egress` — **RE-FOUNDED 2026-08-29
-  (m8-plan R21, operator-directed) as the API contract, not an SBPL filter.** Per-IP SBPL scoping **does
+  (operator-directed) as the API contract, not an SBPL filter.** Per-IP SBPL scoping **does
   not compile on macOS 26** (probe-verified through the real execshim/`libsandbox` path —
   `sbpl.go:382-411`, where network filters accept only `localhost`/`*` hosts). runtimed **consumes**
   `allow_internet_egress` (which **implies `allow_network`** — the pairing is enforced in
@@ -1369,27 +1366,27 @@ the spec text is preserved here for the historical record only.
   **re-scoped** to what is expressible — network forms appear **only** when `allow_network ∨
   allow_internet_egress` is set, the implies-pairing holds, and the emitted stanza matches the golden
   **and compiles** (the `TestIntegrationNetworkStanzaCompiles` pattern). The range-based deny set, the
-  tier-3 re-allows, and the kine-loopback deny are **retired from M8** (the SBPL half of **Res. 12**/
-  **Res. 13** is superseded): **network-layer (PF) enforcement is a FILED FUTURE item (B188,
-  darwin-net-owned), NOT an M8 deliverable**; Seatbelt is never claimed as network isolation.
+  tier-3 re-allows, and the kine-loopback deny are **retired from M8** (the SBPL half of the earlier
+  range-based network design is superseded): **network-layer (PF) enforcement is a FILED FUTURE item
+  (darwin-net-owned), NOT an M8 deliverable**; Seatbelt is never claimed as network isolation.
 - ⬜ `M8.2-d3` `pkg/image`: **`AdHocSignTree`** beside `AdHocSign`, run **once at materialize time** over
   the **`M11.2-d7`** content-addressed tree; **containment-checked** (lstat, never follow symlinks/hardlinks) and
   **structurally unreachable** under `REQUIRE_SIGNED`/`REQUIRE_NOTARIZED`. `gateSignature`
   (`pkg/runtime/pod.go`) becomes **check-then-sign-only-if-invalid** (no unconditional `-f` re-sign — it
-  would de-CoW `argv[0]` every start) and keeps verifying `argv[0]` only per start (**Res. 13**).
+  would de-CoW `argv[0]` every start) and keeps verifying `argv[0]` only per start .
 - ⬜ `M8.2-d4` **`GPUFacts`** population (field `100`): sysctls + a **functional** Metal compile+dispatch
   probe that **discriminates the VZ paravirtual device** (`MTLCreateSystemDefaultDevice` is non-nil in VZ
   guests incl. GitHub macOS runners — a VM node must never advertise GPU; a **functional compile+dispatch,
   not a nil-check**), the `iogpu` **0-sentinel** + `recommendedMaxWorkingSetSize`, and
   `sandbox_gpu_supported` scoped to the **currently selected backend**.
-- ⬜ `M8.2-d5` **contingent / pre-authorized** (`pkg/supervisor`, **Res. 18**, default **not** built): spike
+- ⬜ `M8.2-d5` **contingent / pre-authorized** (`pkg/supervisor`, default **not** built): spike
   `S3(5)` verifies the S5-engine process model against the sampler's **leader-PID-only** coverage; a
   **pgid-enumeration** deliverable (`proc_listpids(PROC_PGRP_ONLY, …)`) is **pre-authorized** if the engine
   forks (default — pin the winner single-process at M8.4).
 
 **Acceptance (exit gate)**
 - ⬜ `M8.2-a1` **golden SBPL tests** — `allow_gpu` on/off (the prefix-rule allow-set; per-family goldens
-  only on the R22 fallback path), the **egress/network stanza byte-pinned** (documented-ceiling form), and
+  only on the per-family fallback path), the **egress/network stanza byte-pinned** (documented-ceiling form), and
   adversarial formatting rejected by the s-expr-aware `Validate`.
 - ⬜ `M8.2-a2` **`AdHocSignTree` table test** with a fake signer + hardlink/symlink escape cases (non-Mach-O
   skip, already-signed skip, policy gating).
@@ -1415,8 +1412,8 @@ the exec-shim confinement seam — live `kubectl exec`/`port-forward` (M2.7); an
 fallback only, transitional), `RestartContainer` re-execs a container via the `startContainer` path
 (liveness restart), and `ListPodStats` maps the sampler footprint onto the `PodStats` wire types (M2.8).
 
-**Two milestone-gate items remain outside runtimed's per-repo `status: done`** (ROADMAP §phase-gate #2/#3,
-the orchestrator's responsibility): the workspace `k3sm/hack/acceptance/m2.sh` **root e2e** (real
+**Two milestone-gate items remain outside runtimed's per-repo `status: done`** (the milestone gate's items 2 and 3,
+owned by the release process): the `k3sm` repo's `hack/acceptance/m2.sh` **root e2e** (real
 signals/uid/registry/OOM under a real memory limit), and the **Wave-3 `k3sm` provider wiring** — serve the
 kubelet Summary endpoint from `ListPodStats`, drive `RestartContainer` from the liveness-probe runner,
 implement the `CredentialResolver` (docker-config Secret → `image.RegistryCredential`) and the
@@ -1435,13 +1432,13 @@ pod-dir teardown (`removePodDir` only touches `<Root>/pods/<id>` — ReclaimPoli
 the PV mount root to the pod's SBPL scope via the new `sandbox.GenerateOptions.WritePaths`/`ReadPaths`,
 validated against the M2.2 protected deny-set (M3.1). **Outside runtimed's per-repo `status: done`** (the
 orchestrator's milestone gate): the multi-node join/mesh/NodePort/provisioner work in `k3sm` +
-`darwin-net`, the workspace `k3sm/hack/acceptance/m3.sh` root/lab e2e (live Seatbelt-confined PV write +
+`darwin-net`, the `k3sm` repo's `hack/acceptance/m3.sh` root/lab e2e (live Seatbelt-confined PV write +
 real `clonefile` seed), and the Wave-3 `k3sm` provider wiring (the local-path provisioner that creates the
 PV/PVC objects + the `TemplateResolver`, if a class carries a seed template). M5 adds the
 Virtualization.framework `vm` backend for Linux images.
 
 ## M11 — Linux containers & multi-arch (runtimed slice) 🔩⬜
-The XL heart of M11 (`docs/m11-plan.md` is authoritative; encoded 2026-07-10). **Absorbs and
+The XL heart of M11 (encoded 2026-07-10). **Absorbs and
 supersedes the `M5.1-d2` lab remainder** (live VM boot, `k3sm-vmhost`, the OCI-rootfs→bootable-root
 builder, VM metering, entitlement split). **Hard cut** — additive beside the fail-closed
 `SANDBOX_BACKEND_VM` fork; the host-process spine stays byte-green; **no VM outlives the binary
@@ -1455,22 +1452,22 @@ cut truthful for the two new cross-process contracts). `Code-Hex/vz` confined to
 slice consumes it via its `depends_on: [runtimed:M11.2]` edge). RE-SEQUENCED PRE-LAUNCH per the
 authoritative plan doc — ships functional-EXPERIMENTAL at v0.1.
 **Deliverables** — see the frontmatter `M11.2-d0…d9` for the binding detail: d0 platform selection
-(B99, drainable now — fixes the silent linux/amd64 default); d1 Linux rootfs builder + ownership
-sidecar + case-sensitive-APFS snapshot volume + `MergeRunSpec` (B100 — also completes the native
+(drainable now — fixes the silent linux/amd64 default); d1 Linux rootfs builder + ownership
+sidecar + case-sensitive-APFS snapshot volume + `MergeRunSpec` (also completes the native
 image path); d2 `pkg/vmhost`/`cmd/k3sm-vmhost` (Code-Hex/vz; entitled helper; additive `Available()`
 retarget incl. `SecStaticCodeCheckValidity`; private `agent.sock`); d3 guest artifacts (install-time
 ensure, sha-in-code, retention, `VMArtifactsAvailable`; dev-only `--guest-artifacts-dir` refused
-under launchd; producer = human-gated B111); d4 `pkg/guestinit` + `cmd/k3sm-guest-init` (GOOS-portable
+under launchd; producer = human-gated); d4 `pkg/guestinit` + `cmd/k3sm-guest-init` (GOOS-portable
 `-race`'d PID1 reaper; per-container /etc binds; Rosetta binfmt; DHCP with agent-Health as the single
 live-address authority); d5 volumes (share-set invariants; fsGroup via idmapped mounts contingent on
-S3(2); **guest hostPath fail-closed until B98**); d6 vm-pod exec/logs/stats + the
+S3(2); **guest hostPath fail-closed until the hostPath allowlist design lands**); d6 vm-pod exec/logs/stats + the
 lifecycle-across-restart contract (Stop ≤ ExitTimeOut, orphan sweep, boot deadline,
 OOMKilled-from-events-only, restart = whole-pod recreate); d8 the guest-network consumer seam;
 **d9 the live-boot spine** — `CreateVM` spawns, supervises and tears down one `k3sm-vmhost` per vm
 pod, with readiness as a real `guest/v1` `Health` round trip raced against the helper's exit, one
 grace budget shared across the process boundary (`-stop-grace`), a vm-only always-kill orphan sweep,
 and the helper running **unconfined** as a measured choice (both Seatbelt denials recorded).
-**Packaging deliverables** (with k3sm M11.4, m11-plan Resolution 9): goreleaser second build entry
+**Packaging deliverables** (with k3sm M11.4): goreleaser second build entry
 (`dir:`-based; `cmd/k3sm-vmhost` stays here), archive membership + install path, the bidirectional
 entitlement assert ("vmhost carries exactly `com.apple.security.virtualization`, never the
 code-running trio"), the brew source-build entitlement step, release-time initramfs composition.
@@ -1478,13 +1475,13 @@ code-running trio"), the brew source-build entitlement step, release-time initra
 **Acceptance (exit gate)** — frontmatter `M11.2-a1…a9`; the *multi-pod / Rosetta / virtiofs-idmap*
 legs stay the M11.5 lab gate (`hack/lab/m11.sh`), never auto-greened. The single-pod boot leg is no
 longer only lab-gated: d9's `a8` proves the spine unit-side against fakes, and it was additionally
-run live on an entitled rig. That live run is now a COMMITTED, RE-RUNNABLE artifact rather than a
+run live on an entitled test Mac. That live run is now a COMMITTED, RE-RUNNABLE artifact rather than a
 report — `a9`, `pkg/runtime.TestIntegrationVMBootSmoke*`, which skips unless `K3SM_CAP_VZ=1` and the
 helper it builds probes `Available()`:
 `K3SM_CAP_VZ=1 K3SM_VM_SMOKE_KERNEL=<Image> [K3SM_VM_SMOKE_MODULES=<a.ko:b.ko>] go test ./pkg/runtime/ -run TestIntegrationVMBootSmoke -v`.
 
 ## M18 — k3sm.app: the runtime side ⬜
-`docs/m18-plan.md` is authoritative; the milestone is tracked in k3sm. runtimed's one deliverable
+The milestone is tracked in k3sm. runtimed's one deliverable
 is the exec shim's launch mode taking the pod environment over the stdin launch spec, as serve mode
 already does, so no `DYLD_*` reaches the shim's own environ and the shim runs under the hardened
 runtime without a dyld entitlement.
@@ -1492,26 +1489,26 @@ runtime without a dyld entitlement.
 ### M18.2 — the exec shim's launch mode over the stdin spec ⬜
 
 ## M19 — wasm RuntimeClass: the runtime side ⬜
-`docs/m19-plan.md` is authoritative; the spike's answers supersede its R-series where they conflict.
+The spike's answers supersede the earlier design decisions where they conflict.
 A wasm pod is a native pod whose process is the `k3sm-wasmhost` sibling: the native spine (SBPL, the
 exec-shim chain, the sampler, `crilog`, the reap record) is reused verbatim, and the one wasm-specific
 step is an argv rewrite built by a `LaunchSpec` builder/parser pair in `pkg/wasmhost`. The engine is
 wasmtime via wasmtime-go (cgo) in a pinned fork under a documented `replace`, reachable only from the
 helper. Wasm runs only under `SIGNATURE_POLICY_ADHOC_OK`, where a pod may opt into a cosign key-based check of
-its module image that refuses when it fails (Amendment A); the sampler alone decides `OOMKilled`, and
+its module image that refuses when it fails (the 2026-10-10 amendment); the sampler alone decides `OOMKilled`, and
 exec/attach are refused. Strategy: phased (multi-node launchd rolling restart).
 
 ### M19.0 — spike ⬜
-- ⬜ `M19.0-d1` B494 — the ten-question wasmtime-go v49 spike (a)..(j) and the `B494.sh --check` gate.
+- ⬜ `M19.0-d1` the ten-question wasmtime-go v49 spike (a)..(j) and the `B494.sh --check` gate.
 
 ### M19.2 — the wasm backend on the native spine ⬜
-- ⬜ `M19.2-d1` B496 — `pkg/wasmhost`: `Engine`, the `LaunchSpec` pair, a fake engine, the import guard, the canary.
-- ⬜ `M19.2-d2` B497 — `cmd/k3sm-wasmhost` and `pkg/wasmhost/wasmtime` via the pinned fork.
-- ⬜ `M19.2-d3` B498 — `FindWasmHost`, the `SelectBackend` case, platform rows, argv rewrite, condition, refusals, golden SBPL.
-- ⬜ `M19.2-d4` B503 — the opt-in cosign module check: `FetchSignature`, `pkg/image/cosign`, the check in `resolveBinary` on every start, the reap-record field, the verification record (Amendment A).
+- ⬜ `M19.2-d1` `pkg/wasmhost`: `Engine`, the `LaunchSpec` pair, a fake engine, the import guard, the canary.
+- ⬜ `M19.2-d2` `cmd/k3sm-wasmhost` and `pkg/wasmhost/wasmtime` via the pinned fork.
+- ⬜ `M19.2-d3` `FindWasmHost`, the `SelectBackend` case, platform rows, argv rewrite, condition, refusals, golden SBPL.
+- ⬜ `M19.2-d4` the opt-in cosign module check: `FetchSignature`, `pkg/image/cosign`, the check in `resolveBinary` on every start, the reap-record field, the verification record (the 2026-10-10 amendment).
 
 ## M21: the cooperative node budget, the runtime side ⬜
-`docs/m21-plan.md` (workspace) is authoritative. The runtime grants opted-in native pods a read of
+The milestone plan governed this encoding. The runtime grants opted-in native pods a read of
 the node budget page, carries the budget and real memory limits into vm guests, and marks only
 batch-band pods for the kernel's own kill. **Hard cut.**
 

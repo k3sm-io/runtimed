@@ -34,8 +34,8 @@ import (
 // that deny, so last-match-wins gives the pod its leaf and nothing beside it.
 func TestExposeProfileDeniesRootAllowsLeaf(t *testing.T) {
 	const (
-		leafA = "/var/lib/k3sm/expose/yurei-system/pod-a/sockets"
-		leafB = "/var/lib/k3sm/expose/yurei-system/pod-b/sockets"
+		leafA = "/var/lib/k3sm/expose/ops-system/pod-a/sockets"
+		leafB = "/var/lib/k3sm/expose/ops-system/pod-b/sockets"
 	)
 	sp := &runtimev1.SandboxProfile{DataVolumePath: "/var/lib/k3sm/pods/pod-a/rootfs"}
 	for _, tc := range []struct {

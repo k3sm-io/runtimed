@@ -131,7 +131,7 @@ func (f *fakeFree) count() int {
 	return f.calls
 }
 
-// TestDiskPressureReclaim is B130b's named GATE: the daemon-side disk-pressure
+// TestDiskPressureReclaim is the gate for the daemon-side disk-pressure
 // image GC.
 //
 // It asserts the four properties that make the trigger a trigger rather than a
@@ -211,7 +211,7 @@ func TestDiskPressureReclaim(t *testing.T) {
 
 	t.Run("a live pod's content is never in the delete set", func(t *testing.T) {
 		t.Parallel()
-		// The named gate carries the liveness assertion too, not only the trigger
+		// This test carries the liveness assertion too, not only the trigger
 		// mechanics: a GC that reclaims correctly and unroots a running pod while
 		// doing it has not passed. TestLivePodBlobsSurviveReclaim is the
 		// adversarial expansion of this one line.

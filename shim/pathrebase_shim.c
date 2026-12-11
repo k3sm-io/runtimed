@@ -115,9 +115,17 @@
  * container exec'ing a path under one of its mounts runs the materialized
  * copy, not the host path; the shadow plan is applied to the rebased target.
  *
+ * A copy can be Required (pkg/shadowset Entry.Required): the Xcode tools
+ * (xcodebuild, actool, ibtool, ibtoold) hang or fail without a message naming
+ * the cause when run from the host, so an exec of one with no usable copy is
+ * REFUSED (stderr message, errno set, never run) instead of falling back to
+ * the host binary. The refusal applies only on a node with a shadow set
+ * (K3SM_SHADOW_DIR) and only when the copy was looked up.
+ *
  * When K3SM_SHADOW_DIR is unset or not absolute, or the directory or the copy
  * is not root-owned, of the right type (no symlink) and free of group/other
- * write bits, no shadow rewrite happens (the rebase still does).
+ * write bits, no shadow rewrite happens (the rebase still does), and a
+ * Required host is refused as above.
  *
  * Restricted-child report (a third job, configured by
  *   K3SM_SHIM_REPORT  - an absolute file in the pod data volume

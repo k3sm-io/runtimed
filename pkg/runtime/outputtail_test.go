@@ -194,7 +194,7 @@ func TestCRITailSkipsTheCutFragmentAndBadFrames(t *testing.T) {
 // the end of its line, and the rendered tail always keeps the message rules.
 func FuzzParseCRILine(f *testing.F) {
 	for _, s := range []string{
-		"2026-11-22T10:00:00.000000000Z stderr F yurei-agentd install-tree: refused io-error",
+		"2026-11-22T10:00:00.000000000Z stderr F svc-agentd install-tree: refused io-error",
 		"2026-11-22T10:00:00.000000000Z stdout P partial",
 		"2026-11-22T10:00:00.000000000Z stdout F",
 		"2026-11-22T10:00:00.000000000Z stdout F ",
@@ -222,7 +222,7 @@ func FuzzParseCRILine(f *testing.F) {
 // whose lengths and partial flags come from shape, as the two pumps would
 // deliver them, and the rendered tail must keep the message rules.
 func FuzzOutputTailRecord(f *testing.F) {
-	f.Add([]byte("yurei-agentd install-tree: refused io-error"), []byte{0x40})
+	f.Add([]byte("svc-agentd install-tree: refused io-error"), []byte{0x40})
 	f.Add([]byte("a\x1b[31mb\x00c\xff\xfe\u200b\ufeff\U000e0041\ue000d"), []byte{3, 5, 7, 2})
 	f.Add(bytes.Repeat([]byte("noise line xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"), 200), []byte{0xff, 0x80, 0x01})
 	f.Add([]byte("\xe2\x80\xae\xe2\x80"), []byte{1, 1, 1, 1, 1})

@@ -58,7 +58,7 @@ func TestSeatbeltThroughVolumeAlias(t *testing.T) {
 			{Name: "tools", EmptyDir: &runtimev1.EmptyDirVolumeSource{}},
 		},
 		InitContainers: []*runtimev1.Container{{Name: "init", VolumeMounts: []*runtimev1.VolumeMount{
-			{Name: "creds", MountPath: "/etc/creds"}, {Name: "tools", MountPath: "/yurei-project-tools"},
+			{Name: "creds", MountPath: "/etc/creds"}, {Name: "tools", MountPath: "/project-tools"},
 		}}},
 		Containers: []*runtimev1.Container{{Name: "main", VolumeMounts: []*runtimev1.VolumeMount{
 			{Name: "creds", MountPath: "/srv/creds"}, {Name: "tools", MountPath: "/opt/tools"},
@@ -68,7 +68,7 @@ func TestSeatbeltThroughVolumeAlias(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Materialize: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dataVol, "yurei-project-tools", "k"), []byte("tool"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dataVol, "project-tools", "k"), []byte("tool"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// The scope compileProfile passes.
@@ -128,7 +128,7 @@ func TestSeatbeltThroughVolumeAlias(t *testing.T) {
 				t.Fatalf("%s through the emptyDir alias: %v\n%s", step.name, err, out)
 			}
 		}
-		if _, err := os.Lstat(filepath.Join(dataVol, "yurei-project-tools", "w2")); !os.IsNotExist(err) {
+		if _, err := os.Lstat(filepath.Join(dataVol, "project-tools", "w2")); !os.IsNotExist(err) {
 			t.Errorf("the unlink through the alias did not reach the one directory: %v", err)
 		}
 	})

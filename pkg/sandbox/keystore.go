@@ -179,7 +179,7 @@ const keystoreStanzaHead = ";; KEYSTORE: every data-root name beginning " + keys
 // is outside it: in the state dir the token, tls, db and kubeconfig entries
 // meet only the whole-tree deny, which answers EPERM (or OK, for the access(2)
 // F_OK test) for a present name and ENOENT for an absent one, so a pod can
-// still tell which of those exist. That gap is tracked separately. Nor does
+// still tell which of those exist. That gap is open. Nor does
 // the stanza hide the names from a listing: a pod that can list a root (a
 // data root it holds a read grant on) reads the names there.
 //

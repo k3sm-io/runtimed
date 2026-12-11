@@ -31,7 +31,7 @@ import (
 	"k3sm.io/runtimed/pkg/sysvipc"
 )
 
-// The System V IPC sweeper (B1788).
+// The System V IPC sweeper.
 //
 // WHY. Seatbelt does not mediate shmget, semget or msgget: under a pod's
 // (deny default) profile they create objects, while every later use (attach,
@@ -108,7 +108,7 @@ type sysvSweeper struct {
 }
 
 // sysvSweepUser is the only account whose objects the sweeper touches: the
-// installed daemon's service user (k3sm's defaults.ServiceUser).
+// installed daemon's service user.
 const sysvSweepUser = supervisor.ServiceUser
 
 // sysvSweepGrace is how long an object must stand unchanged and unused before

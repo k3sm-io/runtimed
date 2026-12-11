@@ -396,7 +396,7 @@ func oneShot(t *testing.T, trigger string, swap func() error) (hook func(string)
 	}, ran
 }
 
-// TestFSGroupWalkDoesNotFollowASwappedPath is B1870's gate. A pod process
+// TestFSGroupWalkDoesNotFollowASwappedPath is the gate for the swapped-path walk. A pod process
 // swaps a directory, a file, or the rootfs itself for a symlink into another
 // pod's tree in the window between the walk reading an entry and changing it.
 // The pinned walk leaves the other tree's owner and mode untouched. The

@@ -56,7 +56,7 @@ type VMVolumePlan struct {
 // code as root), while the VZ device flag is applied host-side, outside the
 // guest's reach.
 //
-// R24(d): a PersistentVolumeClaim mounted by two pods yields the same host
+// A PersistentVolumeClaim mounted by two pods yields the same host
 // directory as a share device in both guests — a bidirectional cross-guest
 // channel, and the one documented exception to the vm boundary's per-pod
 // filesystem isolation ("…except through a deliberately shared RWX claim").

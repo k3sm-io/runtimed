@@ -179,7 +179,7 @@ func TestGuestSpecAgreesWithTheMachineDescription(t *testing.T) {
 	if gs.GetRosetta() != hs.GetRosetta() {
 		t.Errorf("GuestSpec.rosetta %v != VMHostSpec.rosetta %v", gs.GetRosetta(), hs.GetRosetta())
 	}
-	// R26 is in force: this node's helper attaches no Rosetta share, and the
+	// Rosetta sharing is off in this build: this node's helper attaches no Rosetta share, and the
 	// composer MIRRORS that constant rather than deciding for itself.
 	if gs.GetRosetta() != VMHostRosettaShareSupported {
 		t.Errorf("rosetta = %v, want the helper's own VMHostRosettaShareSupported %v",
