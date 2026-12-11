@@ -583,7 +583,7 @@ phases:
     status: done  # 2026-09-01 (M11 validation): every M11.2 deliverable and acceptance is now true — a2/a3 closed once their d3-owned blockers landed, a5 verified on the GOWORK=off module view. The runtimed slice of the vm path is proven on hardware by the k3sm M11-core/M11-lab gates (21/0 and 26/0).
     depends_on: []
     notes: >-
-      The XL heart of M11 . ABSORBS AND SUPERSEDES the
+      The XL heart of M11. ABSORBS AND SUPERSEDES the
       M5.1-d2 lab remainder (live VM boot, k3sm-vmhost, the OCI-Linux-rootfs→bootable-root
       builder, VM metering, entitlement split). Hard cut: everything is additive beside
       the fail-closed SANDBOX_BACKEND_VM fork; the host-process spine stays byte-green.
@@ -928,124 +928,124 @@ its pod dir. This is the load-bearing proof for the no-chroot runtime model (the
 
 ## M1 — Native image runtime (library form) ✅
 
-**Cross-repo deps:** `apis:M1.1` (runtime gRPC proto + image-manifest type + `PodBox` spec) must
+**Cross-repo deps:** `apis:M1` (runtime gRPC proto + image-manifest type + `PodBox` spec) must
 exist before runtimed implements against it. (In M1 runtimed is still imported by `k3sm` as a
 library; the gRPC *daemon split* is M2 — but it implements against the M1 proto so M2 is a
 relocation, not a redesign.) The in-process `RuntimeServer` (`pkg/runtime`) implements the full
 `apis runtime/v1` surface (`var _ runtimev1.RuntimeServer = (*Runtime)(nil)`), so M2 is a
-relocation. Streaming RPCs `Exec`/`Attach`/`PortForward` are stubbed `Unimplemented` here and served in M2.7.
+relocation. Streaming RPCs `Exec`/`Attach`/`PortForward` are stubbed `Unimplemented` here and served in M2.
 
-### M1.1 — OCI pull → cache → clonefile + ad-hoc sign ✅
+### M1 — OCI pull → cache → clonefile + ad-hoc sign ✅
 **Deliverables**
-- ✅ `M1.1-d1` `pkg/image`: OCI artifact pull into a content-addressed cache under `/var/lib/k3sm`
+- ✅ `pkg/image`: OCI artifact pull into a content-addressed cache under `/var/lib/k3sm`
   (`pull.go`+`cache.go`; go-containerregistry; a `FetchFunc` seam keeps pull testable offline).
-- ✅ `M1.1-d2` `pkg/image`: `clonefile` CoW materialization into the pod rootfs dir
+- ✅ `pkg/image`: `clonefile` CoW materialization into the pod rootfs dir
   (`clone_darwin.go` via `golang.org/x/sys/unix.Clonefile` behind the `Cloner` interface;
   EXDEV/ENOTSUP byte-copy fallback; post-materialize `com.apple.quarantine` assertion).
-- ✅ `M1.1-d3` `pkg/image`: ad-hoc `codesign -s - -f` on pull (hardened-runtime + library-validation
+- ✅ `pkg/image`: ad-hoc `codesign -s - -f` on pull (hardened-runtime + library-validation
   stripped so a later DYLD insert loads) + a signature-policy gate consuming
   `runtimev1.SignaturePolicy`, enforced before exec, fail-closed on `UNSPECIFIED`.
 
 **Acceptance (exit gate)**
-- ✅ `M1.1-a1` pull populates the cache; second pull is a cache hit — `pkg/image.TestPullCachesAndHits`
-- ✅ `M1.1-a2` materialization is APFS-CoW and idempotent — `TestIntegrationClonefileCoW` + `TestIntegrationMaterializeIdempotent`
-- ✅ `M1.1-a3` unsigned arm64 binary execs after ad-hoc sign; `require-signed` rejects it — `TestIntegrationAdHocSignAMFI`
+- ✅ pull populates the cache; second pull is a cache hit — `pkg/image.TestPullCachesAndHits`
+- ✅ materialization is APFS-CoW and idempotent — `TestIntegrationClonefileCoW` + `TestIntegrationMaterializeIdempotent`
+- ✅ unsigned arm64 binary execs after ad-hoc sign; `require-signed` rejects it — `TestIntegrationAdHocSignAMFI`
 
-### M1.2 — SBPL generation + confined spawn ✅
+### M1 — SBPL generation + confined spawn ✅
 **Deliverables**
-- ✅ `M1.2-d1` `pkg/sandbox`: default-deny SBPL generator (`sbpl.go`) — always `(deny default)` +
+- ✅ `pkg/sandbox`: default-deny SBPL generator (`sbpl.go`) — always `(deny default)` +
   `(import "system.sb")`, tightens the prototype (denies `/private/var/db` except the dyld cache,
   denies the shared pods root, scopes `file-write*` to the pod data volume) + CoreDNS-VIP egress.
-- ✅ `M1.2-d2` `pkg/sandbox`: swappable `Backend` interface + the NON-PLATFORM exec-shim impl
+- ✅ `pkg/sandbox`: swappable `Backend` interface + the NON-PLATFORM exec-shim impl
   (`cmd/k3sm-execshim` + `internal/execshim` libsandbox cgo), OS-version-gated and fail-closed.
-- ✅ `M1.2-d3` `pkg/supervisor`: `posix_spawn` (`POSIX_SPAWN_SETSID` own process group) under the
+- ✅ `pkg/supervisor`: `posix_spawn` (`POSIX_SPAWN_SETSID` own process group) under the
   profile, `kqueue(EVFILT_PROC)` as the sole reaper, combined-log pipe + status; `PodNetwork` seam.
 
 **Acceptance (exit gate)**
-- ✅ `M1.2-a1` spawned process reads `/System`, denied `/Users` — `TestGenerateDenySet` (golden) + `TestIntegrationConfinement` (live)
-- ✅ `M1.2-a2` generated SBPL always imports `system.sb`; rejects a profile without it — `TestGenerateGolden` + `TestValidate`
-- ✅ `M1.2-a3` no `sandbox-exec` call leaks outside `pkg/sandbox` — one `sandbox.Backend` interface; no `/usr/bin/sandbox-exec` call
+- ✅ spawned process reads `/System`, denied `/Users` — `TestGenerateDenySet` (golden) + `TestIntegrationConfinement` (live)
+- ✅ generated SBPL always imports `system.sb`; rejects a profile without it — `TestGenerateGolden` + `TestValidate`
+- ✅ no `sandbox-exec` call leaks outside `pkg/sandbox` — one `sandbox.Backend` interface; no `/usr/bin/sandbox-exec` call
 
 ## M2 — Daemon split + mounts + privilege drop + grace + resources + canary ✅
-**Cross-repo dep:** `apis:M2.1` (the additive `PodBox`/`Container` fields — volumes, volumeMounts,
+**Cross-repo dep:** `apis:M2` (the additive `PodBox`/`Container` fields — volumes, volumeMounts,
 securityContext, terminationGracePeriodSeconds, imagePullSecret — plus the matching `ContainerStatus`
 mirror fields, and the `GetRuntimeInfoResponse.api_version` handshake for the provider↔runtimed
 daemon split). All M2 sub-phases below are NET-NEW capabilities (not "wire an existing field"). Decomposed when M1 closes.
 
-### M2.1 — Daemon split + grow the SPI symbol-canary ✅
+### M2 — Daemon split + grow the SPI symbol-canary ✅
 **Deliverables**
-- ✅ `M2.1-d1` `cmd/k3sm-runtimed` + `pkg/runtime/grpcserver.go`: register the existing `*runtime.Runtime`
+- ✅ `cmd/k3sm-runtimed` + `pkg/runtime/grpcserver.go`: register the existing `*runtime.Runtime`
   with a gRPC server (`runtime.NewServer`) over the root unix socket (`runtime.Listen` — `0600` in a `0700`
-  dir, stale-socket removal) per `apis:M2.1` — a **relocation** (`var _ runtimev1.RuntimeServer` already
+  dir, stale-socket removal) per `apis:M2` — a **relocation** (`var _ runtimev1.RuntimeServer` already
   satisfied). The `api_version` negotiation surface is **struck**: the provider and its node's runtimed are
   the **same `k3sm` build restarted together** (same-binary, same-node hard cut), so there is no skew window
   — `GetRuntimeInfo` reports identity/health for diagnostics only. Lifecycle is ctx-driven (`Serve` →
   `GracefulStop` on ctx-cancel; no goroutine/fd leak; the sender closes the stop channel). The in-process
   path (k3sm imports `pkg/runtime` as a library) is unchanged — the provider selects in-proc vs daemon.
-- ✅ `M2.1-d2` `internal/spicanary`: grew the CI symbol-canary from `libsandbox`/`clonefile` to also
+- ✅ `internal/spicanary`: grew the CI symbol-canary from `libsandbox`/`clonefile` to also
   re-verify `memorystatus_control` (private jetsam SPI) / `proc_pid_rusage` (public `<libproc.h>`,
-  load-bearing for the M2.5 sampler) — both resolve from libSystem. **VZ is a PUBLIC framework and is
+  load-bearing for the M2 sampler) — both resolve from libSystem. **VZ is a PUBLIC framework and is
   explicitly NOT a canary case.**
 
 **Acceptance (exit gate)**
-- ✅ `M2.1-a1` the root daemon serves the full `runtime/v1` surface over the socket with clean ctx-driven
+- ✅ the root daemon serves the full `runtime/v1` surface over the socket with clean ctx-driven
   start/stop (no `api_version` negotiation — handshake struck) — `pkg/runtime.TestServerServesRuntimeSurfaceOverUnixSocket`
   + `TestServerServesOverBufconn` + `TestServerStopUnblocksServe` + `TestListenRemovesStaleSocket` (non-root
   unix socket + bufconn; real-root gRPC over the production socket is `m2.sh` on a capable host).
-- ✅ `M2.1-a2` the symbol-canary fails the **build** (hard link error) if the `libsandbox` /
+- ✅ the symbol-canary fails the **build** (hard link error) if the `libsandbox` /
   `memorystatus_control` / `proc_pid_rusage` exports disappear (`clonefile` is covered via
   `golang.org/x/sys/unix.Clonefile`) — `spicanary.TestSymbolsResolve` + `TestResourceSymbolsResolve`.
 
-### M2.2 — Volume-mount materialization + validated SBPL extra-path injection ✅
+### M2 — Volume-mount materialization + validated SBPL extra-path injection ✅
 **Deliverables**
-- ✅ `M2.2-d1` `pkg/mount`: `Materialize` renders configMap / secret / emptyDir / downwardAPI /
+- ✅ `pkg/mount`: `Materialize` renders configMap / secret / emptyDir / downwardAPI /
   projected-serviceAccountToken sources into the pod dir via a consumer-side `Resolver` seam (the proto
   carries only the source *reference*; the provider wires the apiserver-backed `Resolver`, tests a fake).
   No mount namespace ⇒ every mount path is **rebased under the pod data volume** (a `../` escape is
   rejected). Wired into `pkg/runtime.createPod`.
-- ✅ `M2.2-d2` `pkg/sandbox`: `Generate` **validates** every extra read/write path (and credential paths)
+- ✅ `pkg/sandbox`: `Generate` **validates** every extra read/write path (and credential paths)
   against a protected deny-set (`/Users`, `/private/var/db`, the pods-root, the dyld cryptex) →
   `ErrProtectedPath` (the pod's own data volume carved out); the protected `(deny ...)` blocks are emitted
   **after** the extra-path allows and the pod's own data-volume re-allow follows the pods-root deny
   (**SBPL last-match-wins**). hostPath roots outside the data volume are the provider's
   `extra_*_paths`, validated here.
-- ✅ `M2.2-d3` `pkg/sandbox`: secrets + the projected SA-token get a **read-only sub-scope** (`file-read*`
+- ✅ `pkg/sandbox`: secrets + the projected SA-token get a **read-only sub-scope** (`file-read*`
   + an explicit `file-write*` deny) emitted **last** so the deny wins inside the writable data volume.
 
 **Acceptance (exit gate)**
-- ✅ `M2.2-a1` each source materializes at its mount path inside the pod data volume with the resolved
+- ✅ each source materializes at its mount path inside the pod data volume with the resolved
   content — `pkg/mount.TestMaterializeAllSources` + `TestMaterializeSelectedKeysAndMode` +
   `pkg/runtime.TestCreatePodMaterializesVolumesAndDrops` (live read-by-pod is the `m2.sh` e2e).
-- ✅ `M2.2-a2` an extra path inside the protected deny-set is rejected; an allowed extra path does **not**
+- ✅ an extra path inside the protected deny-set is rejected; an allowed extra path does **not**
   override the protected denies (last-match-wins) — `pkg/sandbox.TestGenerateRejectsProtectedExtraPath` +
   `TestGenerateProtectedDeniesAfterExtraAllows`.
-- ✅ `M2.2-a3` the mounted secret/SA-token gets the read-only sub-scope in the generated SBPL —
+- ✅ the mounted secret/SA-token gets the read-only sub-scope in the generated SBPL —
   `pkg/sandbox.TestGenerateSecretReadOnlySubScope` (live write-deny is the `m2.sh` e2e).
 
-### M2.3 — securityContext privilege drop (runAsUser/runAsGroup/fsGroup) before `sandbox_apply` ✅
+### M2 — securityContext privilege drop (runAsUser/runAsGroup/fsGroup) before `sandbox_apply` ✅
 **Deliverables**
-- ✅ `M2.3-d1` `pkg/supervisor`: **NET-NEW** privilege drop. `RunLaunchSequence` drives the irreversible
+- ✅ `pkg/supervisor`: **NET-NEW** privilege drop. `RunLaunchSequence` drives the irreversible
   order `setgid → initgroups → setuid → sandbox_apply → exec` via a `LaunchSeam` (pure-Go, unit-testable);
   syscalls isolated in `privdrop_darwin.go` (`UnixDropper` via `x/sys/unix`; no `initgroups(3)` binding, so
   the supplemental-group list incl. `fsGroup` is set with `setgroups`). The drop runs in the exec-shim
   (`internal/execshim.RunPodLaunch`), never the daemon. Credential resolved in `pkg/runtime`.
-- ✅ `M2.3-d2` `pkg/supervisor`: `ChownForFSGroup` chowns the writable data volume to `fsGroup`, run
+- ✅ `pkg/supervisor`: `ChownForFSGroup` chowns the writable data volume to `fsGroup`, run
   **root-side** in `createPod` **before** `posix_spawn` → the exec-shim drop.
-- ✅ `M2.3-d3` docs: the root-in-Seatbelt fallback + the drop ordering are documented at the call site
+- ✅ docs: the root-in-Seatbelt fallback + the drop ordering are documented at the call site
   (`cmd/k3sm-execshim/main.go` package doc, `supervisor.RunLaunchSequence`); untrusted tenancy routes to
   the **M5 `vm` backend**.
 
 **Acceptance (exit gate)**
-- ✅ `M2.3-a1` the drop happens in the order `setgid → initgroups → setuid → sandbox_apply → exec` (fail-
+- ✅ the drop happens in the order `setgid → initgroups → setuid → sandbox_apply → exec` (fail-
   closed if any step errors) and the run-as uid/gid reaches the spawned shim —
   `pkg/supervisor.TestRunLaunchSequenceOrder` + `TestRunLaunchSequenceFailClosed` +
   `pkg/runtime.TestCreatePodMaterializesVolumesAndDrops` (live uid drop is the `m2.sh` e2e).
-- ✅ `M2.3-a2` with `fsGroup` set the writable mount root is group-owned by `fsGroup` and group-accessible,
+- ✅ with `fsGroup` set the writable mount root is group-owned by `fsGroup` and group-accessible,
   set before the drop — `pkg/supervisor.TestChownForFSGroup` (live arbitrary-gid chown is the `m2.sh` e2e).
 
-### M2.4 — terminationGracePeriodSeconds — SIGTERM → grace timer raced against the reaper → SIGKILL ✅
+### M2 — terminationGracePeriodSeconds — SIGTERM → grace timer raced against the reaper → SIGKILL ✅
 **Deliverables**
-- ✅ `M2.4-d1` `pkg/supervisor`: **NET-NEW** graceful stop. `supervisor.GracefulStop` (pure Go, signals
+- ✅ `pkg/supervisor`: **NET-NEW** graceful stop. `supervisor.GracefulStop` (pure Go, signals
   injected) sends `SIGTERM` then **races a per-PID grace timer against the `kqueue(EVFILT_PROC)` reaper**
   via `Process.Done()` — an early voluntary exit stops the timer (no leak) and **skips the SIGKILL**; the
   deadline (or ctx cancel) escalates to `SIGKILL`; grace 0 is an immediate `SIGKILL`. The kqueue reaper
@@ -1055,59 +1055,59 @@ daemon split). All M2 sub-phases below are NET-NEW capabilities (not "wire an ex
   is applied provider-side, since proto3 can't tell unset from an explicit 0).
 
 **Acceptance (exit gate)**
-- ✅ `M2.4-a1` SIGTERM-first; early exit within grace → no SIGKILL + timer stopped; deadline → SIGKILL;
+- ✅ SIGTERM-first; early exit within grace → no SIGKILL + timer stopped; deadline → SIGKILL;
   grace 0 → immediate SIGKILL — `pkg/supervisor.TestGracefulStop` + `pkg/runtime.TestDeletePodGracefulStop`
   (root-free fake signal/reaper seams; the live real-signal kill is the `m2.sh` e2e under root).
 
-### M2.5 — `proc_pid_rusage` memory sampler → OOMKilled + Summary API (best-effort CPU QoS) ✅
+### M2 — `proc_pid_rusage` memory sampler → OOMKilled + Summary API (best-effort CPU QoS) ✅
 **Deliverables**
-- ✅ `M2.5-d1` `pkg/supervisor`: **NET-NEW** cgo subsystem. `rusage_darwin.go` binds
+- ✅ `pkg/supervisor`: **NET-NEW** cgo subsystem. `rusage_darwin.go` binds
   `proc_pid_rusage(RUSAGE_INFO_V2)` → `ri_phys_footprint` behind the `Footprinter` interface
-  (`PhysFootprinter`; `rusage_other.go` stub off darwin), re-verified by the M2.1 symbol-canary.
+  (`PhysFootprinter`; `rusage_other.go` stub off darwin), re-verified by the M2 symbol-canary.
   `MemorySampler` (pure Go) sums the pod footprint ~1 Hz, fires `onBreach` **once**, exposes `Last()`, and
   stops on ctx cancel (`Done` closes — no leak). `pkg/runtime.oomKill` SIGKILLs on breach;
   `watchContainerExit` records the **`OOMKilled`** reason. The limit rides the `k3sm.io/memory-limit-bytes`
-  annotation (interim, pending the `apis:M2.2` typed field).
-- ✅ `M2.5-d2` `pkg/runtime`: `Runtime.PodMetrics` surfaces the footprint (`WorkingSetBytes`) as the
+  annotation (interim, pending the `apis:M2` typed field).
+- ✅ `pkg/runtime`: `Runtime.PodMetrics` surfaces the footprint (`WorkingSetBytes`) as the
   **Summary-API / kubectl top** source the provider wires to the kubelet Summary endpoint (Wave 3). CPU is
   **best-effort QoS** (`taskpolicy`/`setpriority`), **NOT CFS millicores**; QoS *application* is deferred
-  with the `apis:M2.2` CPU-limit field.
-- ✅ `M2.5-d3` `docs/resources.md`: `ri_phys_footprint` **≠ RSS** (resident + compressed + wired +
+  with the `apis:M2` CPU-limit field.
+- ✅ `docs/resources.md`: `ri_phys_footprint` **≠ RSS** (resident + compressed + wired +
   IOKit-mapped; the jetsam figure) — the limit + working set are in those units; CPU best-effort, not CFS.
 
 **Acceptance (exit gate)**
-- ✅ `M2.5-a1` a pod over its memory limit is SIGKILLed and its `ContainerStatus` reports `OOMKilled` —
+- ✅ a pod over its memory limit is SIGKILLed and its `ContainerStatus` reports `OOMKilled` —
   `pkg/supervisor.TestMemorySamplerOOMBreachFiresOnce` + `TestPhysFootprinterSelf` +
   `pkg/runtime.TestCreatePodOOMKilled` (fake rusage source; the live OOM under a real limit is the `m2.sh` e2e).
-- ✅ `M2.5-a2` the Summary API (`PodMetrics`) returns a non-zero working-set sourced from `ri_phys_footprint`
+- ✅ the Summary API (`PodMetrics`) returns a non-zero working-set sourced from `ri_phys_footprint`
   — `pkg/supervisor.TestMemorySamplerMetersWorkingSet` + `pkg/runtime.TestPodMetricsSurfacesFootprint`.
 
-### M2.6 — imagePullSecrets — registry auth confined to the pull client, policy before ad-hoc-sign ✅
+### M2 — imagePullSecrets — registry auth confined to the pull client, policy before ad-hoc-sign ✅
 **Deliverables**
-- ✅ `M2.6-d1` `pkg/image`: `RegistryCredential` is consumed **only** in the pull client
+- ✅ `pkg/image`: `RegistryCredential` is consumed **only** in the pull client
   (go-containerregistry `remote.WithAuth` on the fetch transport) — the `FetchFunc`/`Pull` seam carries it,
   it is **never** written to the cache or pod dir. The proto carries a `LocalObjectReference` list; the
   docker-config credential comes from the consumer-side `CredentialResolver` seam (the provider resolves
   the Secret; runtimed never reads the apiserver), mirroring `mount.Resolver`.
-- ✅ `M2.6-d2` `pkg/runtime`: `gateSignature` enforces the `SignaturePolicy` in the correct order —
+- ✅ `pkg/runtime`: `gateSignature` enforces the `SignaturePolicy` in the correct order —
   `adhoc-ok` signs then checks; `require-signed`/`require-notarized` check the **as-pulled** binary and
   **never** ad-hoc sign it (`codesign -s - -f` would strip notarization / downgrade a real authority);
   `UNSPECIFIED` fails closed.
 
 **Acceptance (exit gate)**
-- ✅ `M2.6-a1` a private image pulls with the `imagePullSecret` and the credential never lands on disk in
+- ✅ a private image pulls with the `imagePullSecret` and the credential never lands on disk in
   the pod dir — `pkg/runtime.TestCreatePodImagePullSecretConfinedToPuller` +
   `pkg/image.TestPullPassesCredentialToFetch` (the live private-registry pull is the `m2.sh` e2e).
-- ✅ `M2.6-a2` `require-notarized`/`require-signed` reject **before** (and instead of) ad-hoc signing;
+- ✅ `require-notarized`/`require-signed` reject **before** (and instead of) ad-hoc signing;
   `adhoc-ok` proceeds to sign-then-check — `pkg/runtime.TestGateSignatureOrdering` (fake signer, call-order).
 
-### M2.7 — serve `Exec`/`Attach`/`PortForward` RPCs (live `kubectl exec`/`port-forward`) ✅
+### M2 — serve `Exec`/`Attach`/`PortForward` RPCs (live `kubectl exec`/`port-forward`) ✅
 The three bidi streaming RPCs (stubbed `Unimplemented` since M1) are implemented in
 `pkg/runtime/exec.go`, closing the last gap for live `kubectl exec`/`port-forward` (the `k3sm`
-provider side was already fake-proven in M2.5).
+provider side was already fake-proven in M2).
 **Deliverables**
-- ✅ `M2.7-d1` `Exec` runs the requested argv **inside the pod's existing confinement domain** by
-  **reusing the M2.3 exec-shim seam** — `sandbox.Backend.WrapCommand` → `supervisor.RunLaunchSequence`
+- ✅ `Exec` runs the requested argv **inside the pod's existing confinement domain** by
+  **reusing the M2 exec-shim seam** — `sandbox.Backend.WrapCommand` → `supervisor.RunLaunchSequence`
   (confine → `setgid`/`initgroups`/`setuid` → `sandbox_apply` → `execve` the user's argv instead of the
   pod entrypoint), so an exec is a fresh, equally-confined process and **cannot escape** the sandbox. The
   transient process is spawned via `os/exec` (NOT the kqueue-reaped pod-supervision path; the reaper is
@@ -1115,7 +1115,7 @@ provider side was already fake-proven in M2.5).
   **tty** is honored via an in-tree darwin pty (`pty_darwin.go`: `/dev/ptmx` + `TIOCPTYGRANT`/`UNLK`/
   `GNAME` via `x/sys/unix`; `pty_other.go` fails closed) with terminal-resize (`TIOCSWINSZ`), and the exit
   code returns as `ExecResult` (signal → `128+signo`).
-- ✅ `M2.7-d2` `PortForward` dials the pod's **lo0 pod IP** (darwin-net M2.1 alias; loopback on-node) at
+- ✅ `PortForward` dials the pod's **lo0 pod IP** (darwin-net M2 alias; loopback on-node) at
   the requested port and proxies bytes both ways, multiplexing by `connection_id` with clean teardown.
   `Attach` follows a **running** container's live output (live-only since 2026-09-13; the
   retention moved to the on-disk CRI log files written by `pkg/crilog`) and delivers the exit code; interactive
@@ -1123,35 +1123,35 @@ provider side was already fake-proven in M2.5).
   a documented limitation, `kubectl exec` is the interactive path) rather than faked.
 
 **Acceptance (exit gate)**
-- ✅ `M2.7-a1` exec streams stdout + returns exit code 0, a command exiting N returns N, piped stdin
+- ✅ exec streams stdout + returns exit code 0, a command exiting N returns N, piped stdin
   reaches the command, and the exec goes through the `WrapCommand` confinement seam with the **same** pod
   SBPL profile — `pkg/runtime.TestExecRunsAndReturnsExitCode` + `TestExecStreamsStdin` +
   `TestOpenPTYAllocatesTTY` (the live Seatbelt-enforced exec is the `m2.sh` e2e).
-- ✅ `M2.7-a2` port-forward proxies bytes both ways through a local listener; attach streams a running
+- ✅ port-forward proxies bytes both ways through a local listener; attach streams a running
   container's output and rejects interactive stdin — `pkg/runtime.TestPortForwardProxiesBytes` +
   `TestAttachStreamsContainerOutput` + `TestAttachRejectsStdin`.
 
-### M2.8 — consume the `apis:M2.2` typed resource contract + serve `RestartContainer`/`ListPodStats` ✅
-The runtimed half of the M2.2 consumer swap: replace the M2.5 annotation seam with the typed `PodBox`
-fields and serve the two RPCs `apis:M2.2` appended.
+### M2 — consume the `apis:M2` typed resource contract + serve `RestartContainer`/`ListPodStats` ✅
+The runtimed half of the typed-contract consumer swap: replace the annotation seam with the typed `PodBox`
+fields and serve the two RPCs `apis:M2` appended.
 **Deliverables**
-- ✅ `M2.8-d1` `pkg/runtime/metrics.go`: `podMemoryLimitBytes` reads the typed **`PodBox.memory_limit_bytes`**
+- ✅ `pkg/runtime/metrics.go`: `podMemoryLimitBytes` reads the typed **`PodBox.memory_limit_bytes`**
   (the typed field **wins** when set) and falls back to the legacy `k3sm.io/memory-limit-bytes` annotation
   **only** when it is unset — a **transitional** fallback so there is **no transition window** regardless of
   land order (the `k3sm` provider starts writing the typed field in a sibling PR). `qos_class`/`rlimits` ride
   the same band but their **enforcement is deferred + documented** (`docs/resources.md`): CPU-QoS application
-  needs a contention-policy decision, and `setrlimit` must extend the M2.3 security-critical
+  needs a contention-policy decision, and `setrlimit` must extend the M2 security-critical
   `RunLaunchSequence` (a step ordered before `setuid`) with its own ordering test — neither is bolted on
   untested here.
-- ✅ `M2.8-d2` `pkg/runtime/restart.go`: serve **`RestartContainer`** — terminate the named container's
-  process group within the grace window (reuses the M2.4 `supervisor.GracefulStop`), wait for the kqueue
+- ✅ `pkg/runtime/restart.go`: serve **`RestartContainer`** — terminate the named container's
+  process group within the grace window (reuses the M2 `supervisor.GracefulStop`), wait for the kqueue
   reaper, then **re-spawn from the same spec via the existing `startContainer` path** (same SBPL profile +
-  M2.3 exec-shim uid drop + mounts), incrementing `restart_count` and recording `last_termination_state`. A
+  M2 exec-shim uid drop + mounts), incrementing `restart_count` and recording `last_termination_state`. A
   per-container `restarting` guard keeps the transient termination from flipping the pod phase / cancelling
   the sampler; the re-spawn supervision is detached from the RPC ctx so it outlives the call. Unknown
   pod/container → structured `NOT_FOUND`. `restart_count` + `last_termination_state` join the
   `ContainerStatus` mirror.
-- ✅ Write-back (2026-09-26) `pkg/runtime/stopcontainer.go`: serve **`StopContainer`**, the CRI
+- ✅ Update (2026-09-26) `pkg/runtime/stopcontainer.go`: serve **`StopContainer`**, the CRI
   terminal kill of ONE container (what the kubelet issues when a postStart hook fails). It shares
   RestartContainer's eligibility chain (`refuseIneligible`: unknown pod/container → `NOT_FOUND`, vm pod →
   `UNSUPPORTED` with an embedded `Unimplemented` (RestartContainer's vm branch moved from `INTERNAL` to the
@@ -1161,7 +1161,7 @@ fields and serve the two RPCs `apis:M2.2` appended.
   reaper, write the terminated state (one `FinishedAt`, via the shared `terminatedStateLocked`) and publish
   the one MODIFIED; `restart_count`, the log file and `last_termination_state` are untouched —
   `pkg/runtime.TestStopContainerTerminatesWithoutRespawn`.
-- ✅ Write-back (2026-09-26) `pkg/runtime/attach.go`: a pod re-attached after a daemon restart
+- ✅ Update (2026-09-26) `pkg/runtime/attach.go`: a pod re-attached after a daemon restart
   **recompiles its sandbox profile** from the spec and this daemon's posture (`compileProfile`, extracted
   from createPod, fed by the pure halves `mount.CredentialPaths` and `volume.Binder.Plan` that Materialize
   and Bind now call) and adopts only when it hashes to the `ProfileSHA256` each container recorded at
@@ -1172,30 +1172,30 @@ fields and serve the two RPCs `apis:M2.2` appended.
   ordering, and StartContainer on a container that died while the daemon was down keeps the log-dir
   restart count and records the dead run as `last_termination_state` —
   `pkg/runtime.TestRestartContainerOnAttachedPodRebuildsItsSandbox`.
-- ✅ `M2.8-d3` `pkg/runtime/stats.go`: serve **`ListPodStats`** — map the M2.5 sampler's `ri_phys_footprint`
+- ✅ `pkg/runtime/stats.go`: serve **`ListPodStats`** — map the M2 sampler's `ri_phys_footprint`
   onto the apis `PodStats`/`ContainerStats`/`MemoryStats` (pod-level from `PodMetrics`, per-container from the
   `Footprinter` at request time). Empty `pod_id` = all **metered** pods (the Summary shape); unmetered/unknown
   omitted; CPU left unset (best-effort QoS).
 
 **Acceptance (exit gate)**
-- ✅ `M2.8-a1` limit read from the typed field; annotation fallback when unset; typed wins when both set (and
+- ✅ limit read from the typed field; annotation fallback when unset; typed wins when both set (and
   the typed limit drives the OOM path) — `pkg/runtime.TestMemoryLimitFromTypedField` +
   `TestCreatePodOOMKilledTypedLimit`.
-- ✅ `M2.8-a2` `RestartContainer` stops+relaunches via the `startContainer` path and bumps `restart_count`;
+- ✅ `RestartContainer` stops+relaunches via the `startContainer` path and bumps `restart_count`;
   `NOT_FOUND` for an unknown pod/container (the live confined re-exec is the `m2.sh` e2e) —
   `pkg/runtime.TestRestartContainerReExecs`.
-- ✅ `M2.8-a3` a sampled pod's footprint maps onto `PodStats.containers[].memory.working_set_bytes`; empty
+- ✅ a sampled pod's footprint maps onto `PodStats.containers[].memory.working_set_bytes`; empty
   `pod_id` returns all metered pods; an unsampled pod is omitted — `pkg/runtime.TestListPodStatsMapsFootprint`.
 
 ## M3 — APFS-backed persistent volume (PV/PVC) ✅
-**Cross-repo dep:** `apis:M3.1` (the PV/PVC volume source on `PodBox` —
+**Cross-repo dep:** `apis:M3` (the PV/PVC volume source on `PodBox` —
 `Volume.persistent_volume_claim` + the plain-Go `k3sm.io/apis/storage/v1` provisioner contract;
 **NodePort needs no `apis` change**). The multi-node join/mesh work is `k3sm` (join/token) +
 `darwin-net` (wireguard); runtimed's M3 contribution is the **APFS-backed persistent volume**.
 
-### M3.1 — APFS-backed PV/PVC volume materialization ✅
+### M3 — APFS-backed PV/PVC volume materialization ✅
 **Deliverables**
-- ✅ `M3.1-d1` `pkg/volume` (NET-NEW): a `volume.Binder` materializes a PVC-backed volume as a **stable
+- ✅ `pkg/volume` (NET-NEW): a `volume.Binder` materializes a PVC-backed volume as a **stable
   per-claim dir** at `storagev1.LocalPathClass.DataDir(namespace, claimName)` on the **same APFS volume** as
   `/var/lib/k3sm` — the production Binder roots `BasePath` at `<Config.Root>/storage`, a **sibling of the
   pods root** (shares the volume kine's SQLite uses, but is **not** under the pod dir). **Empty-created**
@@ -1203,25 +1203,25 @@ fields and serve the two RPCs `apis:M2.2` appended.
   stable across pods/restarts. `Bind` **symlinks** each container mount into the pod rootfs (no mount
   namespace) so the confined pod reaches the dir at its mount path. Capacity is **not** enforced vs APFS
   free space (over-commit → write-time `ENOSPC`). `pkg/mount.Materialize` **skips** PVC sources.
-- ✅ `M3.1-d2` `clonefile` (via the `pkg/image` `Cloner` → `image.MaterializeTree` CoW seam) is used
+- ✅ `clonefile` (via the `pkg/image` `Cloner` → `image.MaterializeTree` CoW seam) is used
   **only to seed** a fresh PVC from a StorageClass template, gated by a consumer-side `TemplateResolver`
   seam (nil / `ok=false` ⇒ empty-create; the provider supplies the template, tests fake it). **Seed-once**:
   a reused dir is never re-seeded and the `clonefile` path is **never** on the empty-PVC hot path.
-- ✅ `M3.1-d3` the PV lifecycle is **decoupled from pod-dir teardown**: the PV dir lives under
+- ✅ the PV lifecycle is **decoupled from pod-dir teardown**: the PV dir lives under
   `<Root>/storage` (sibling of `<Root>/pods`), so `DeletePod`'s `removePodDir` (which only removes
   `<Root>/pods/<id>`) never touches it (**ReclaimPolicy Retain** — no volume-delete RPC, no root-`rmdir`).
   The pod-side symlink is removed but `os.RemoveAll` unlinks it **without following**, so the target
   survives. `createPod` adds each PV mount root to the pod's SBPL scope via the NET-NEW
-  `sandbox.GenerateOptions.WritePaths` (read+write) / `ReadPaths` (read-only), validated against the M2.2
+  `sandbox.GenerateOptions.WritePaths` (read+write) / `ReadPaths` (read-only), validated against the M2
   protected deny-set.
 
 **Acceptance (exit gate)**
-- ✅ `M3.1-a1` a PVC-backed dir is created empty on the same APFS volume as `/var/lib/k3sm` (the
+- ✅ a PVC-backed dir is created empty on the same APFS volume as `/var/lib/k3sm` (the
   `<Root>/storage` sibling), stable across calls for the same `(namespace, claim)`, and the PV mount root
   is granted `file-write*` in the pod's SBPL scope (a read-only PVC gets read but not write) while the
   protected denies still win — `pkg/volume.TestPVCMaterializeStableDir` + `pkg/sandbox.TestPVCInSBPLWriteScope`
   (the live Seatbelt-confined write is the `m3.sh` e2e).
-- ✅ `M3.1-a2` data written to the PV survives the pod-teardown path (the PV dir is **not** removed with
+- ✅ data written to the PV survives the pod-teardown path (the PV dir is **not** removed with
   the pod dir) while the pod rootfs **is** removed; a fresh pod for the same claim reuses the dir with prior
   data intact; a template-seeded PVC is a clone (seed-once), an unseeded one is empty —
   `pkg/runtime.TestPVCSurvivesPodTeardown` + `pkg/volume.TestPVCSeedOnce` (the live `clonefile` seed is the
@@ -1232,21 +1232,21 @@ Headline: `uidjail` fallback `Backend` impl; participate in the codesign/notariz
 macOS-arm64 CI for the cgo build; node-conformance-subset hooks.
 
 ## M5 — `vm` sandbox backend (Virtualization.framework Linux micro-VM) 🟡
-**Cross-repo dep:** `apis:M5.1` (the `runtime.k3sm.io` handler-config mapping `runtimeClassName: vm` →
+**Cross-repo dep:** `apis:M5` (the `runtime.k3sm.io` handler-config mapping `runtimeClassName: vm` →
 `SANDBOX_BACKEND_VM`, **landed** — the provider stamps `SandboxProfile.backend` + the `vm_vcpus` /
 `vm_memory_bytes` sizing fields). The committed direction for the Linux-only components a reference workload needs
 (Postgres/pgvector and the amd64 images): a Virtualization.framework Linux micro-VM behind the
 **existing swappable `sandbox.Backend` interface**.
 
-### M5.1 — Virtualization.framework Linux micro-VM backend 🟡
+### M5 — Virtualization.framework Linux micro-VM backend 🟡
 **Strategy: hard cut** — the `vm` backend is additive behind the existing swappable `sandbox.Backend`
 ladder; the host-process Seatbelt path is **byte-unchanged** (golden SBPL + existing tests stay green);
-one signed binary, no proto/CRD/datastore change beyond the already-landed `apis:M5.1`. The live VM boot
+one signed binary, no proto/CRD/datastore change beyond the already-landed `apis:M5`. The live VM boot
 is **lab-gated** (needs a VZ-capable, entitled Mac), not phased.
 
 This chunk delivers the **verifiable foundation + the VZ scaffold**; the live boot is the lab remainder.
 **Deliverables**
-- ✅ `M5.1-d1` `pkg/sandbox`: a `vm` `Backend` **cgo SCAFFOLD** behind the swappable `sandbox.Backend`
+- ✅ `pkg/sandbox`: a `vm` `Backend` **cgo SCAFFOLD** behind the swappable `sandbox.Backend`
   interface, gated by a **SAFE** `Available()` probe — darwin OS-gate **AND** `+[VZVirtualMachine
   isSupported]` **AND** a `com.apple.security.virtualization` static-code-entitlement check (via
   `Security.framework` `SecCodeCopySigningInformation`), both wrapped in `@try/@catch` + `@autoreleasepool`
@@ -1257,13 +1257,13 @@ This chunk delivers the **verifiable foundation + the VZ scaffold**; the live bo
   **lab-gated stub** (`ErrVMBootNotImplemented`). Registered as the consumer-side `runtime.VMBackend` so
   `pod.go`/`SelectBackend` query it. **VZ is a PUBLIC framework — `internal/spicanary` is deliberately
   UNCHANGED** (not a `libsandbox`/`memorystatus` SPI canary case).
-- ⬜ `M5.1-d2` **LAB-GATED remainder** (needs a VZ-capable, entitled Mac): the live VM boot
+- ⬜ **LAB-GATED remainder** (needs a VZ-capable, entitled Mac): the live VM boot
   (`VZVirtualMachineConfiguration` on a per-VM **serial dispatch queue** behind an opaque handle,
   VZ-delegate→exit / SIGTERM→ACPI `requestStop`); the `cmd/k3sm-vmhost` helper-process lifecycle; the
   OCI-Linux-rootfs→bootable-root builder (the payload is a Linux rootfs, not arm64 Mach-O — codesign is
   N/A; digest-pin tenant images); and VM metering (the memory limit → VZ `memorySize`; working set from a
   **guest agent**, NOT `proc_pid_rusage`).
-- ✅ `M5.1-d3` `pkg/sandbox` + `pkg/runtime`: **FAIL-CLOSED backend dispatch** (the verifiable safety fix).
+- ✅ `pkg/sandbox` + `pkg/runtime`: **FAIL-CLOSED backend dispatch** (the verifiable safety fix).
   `sandbox.SelectBackend` now takes the **requested** backend (`SandboxProfile.backend`): a requested `vm`
   backend that is **unavailable** returns the typed **`ErrBackendUnavailable`** (FAIL CLOSED — **never**
   downgrades to the weaker Seatbelt rung, on which a Linux image cannot even exec); `UNSPECIFIED` (the
@@ -1274,73 +1274,73 @@ This chunk delivers the **verifiable foundation + the VZ scaffold**; the live bo
   steps (`resolveBinary` / `gateSignature`+ad-hoc-codesign / SBPL `SandboxApply` / lo0 networking).
 
 **Acceptance (exit gate)**
-- ⬜ `M5.1-a1` a Linux image runs under the `vm` backend on a **capable, entitled host** (`Available()`
+- ⬜ a Linux image runs under the `vm` backend on a **capable, entitled host** (`Available()`
   reports present only when VZ + the entitlement are available) — the **live boot** (lab-gated).
-- ✅ `M5.1-a2` the SPI symbol-canary set is **unchanged** by M5 (VZ is public, not an SPI) —
+- ✅ the SPI symbol-canary set is **unchanged** by M5 (VZ is public, not an SPI) —
   `internal/spicanary` is byte-unchanged; `spicanary.TestSymbolsResolve` + `TestResourceSymbolsResolve` green.
-- ✅ `M5.1-a3` the fail-closed dispatch + `vm` routing are **unit-proven** — `SelectBackend` honors the
+- ✅ the fail-closed dispatch + `vm` routing are **unit-proven** — `SelectBackend` honors the
   requested backend and fails a `vm`-requested pod **closed** when the `vm` backend is unavailable (never
   downgrades); `UNSPECIFIED` uses the ladder; a `vm`-routed pod **bypasses** the host-process steps while a
   host-process pod still drives them (byte-unchanged) —
   `pkg/sandbox.TestSelectBackendVMRequestedUnavailableFailsClosed` + `TestSelectBackendVMRequestedAvailable`
   + `TestSelectBackendUnspecifiedUsesLadder` + `pkg/runtime.TestCreatePodVMRoutingBypassesHostProcessSteps`.
-- ✅ `M5.1-a4` `VMBackend.Available()` is **false** on a host without the entitlement and does **not** crash
+- ✅ `VMBackend.Available()` is **false** on a host without the entitlement and does **not** crash
   (the safe probe never constructs/boots a VM); the `CGO_ENABLED=0` lane builds via the `vm_other.go` stub —
   `pkg/sandbox.TestVMBackendAvailableFalseWithoutEntitlement` + `TestVMBackendAvailableComposition`.
 
 ## M7 — Public CI workflow + SkipUnless conversions ⬜
-**Cross-repo dep:** `apis:M7.2` (the DAG-legal home for the shared `k3smtest.SkipUnless(t, cap)` helper +
+**Cross-repo dep:** `apis:M7` (the DAG-legal home for the shared `k3smtest.SkipUnless(t, cap)` helper +
 its owned capability taxonomy — `runtimed`, `darwin-net`, and `k3sm` all import it; a leaf copy would
 drift or force a sideways import). runtimed's M7 slice is the **release-engineering
 plumbing**: a public CI workflow + the skip-site conversion, not a runtime change.
 
-### M7.1 — public CI workflow + SkipUnless conversions ⬜
+### M7 — public CI workflow + SkipUnless conversions ⬜
 **Strategy: hard cut** — additive release infrastructure (a thin workflow, a mechanical conversion, a
 README header); no runtime/proto/datastore change. One signed binary.
 **Deliverables**
-- ⬜ `M7.1-d1` `.github/workflows/ci.yml`: a **thin** wrapper over the existing `hack/ci.sh` (no logic
+- ⬜ `.github/workflows/ci.yml`: a **thin** wrapper over the existing `hack/ci.sh` (no logic
   duplication) on **macos-15 arm64** runners, `CGO_ENABLED=1`; unit + `-race` + the `internal/spicanary`
   **symbol-canary on every matrix image** (the canary is the runner-macOS-15-vs-target-macOS-26 skew
   tripwire).
-- ⬜ `M7.1-d2` convert this repo's raw `t.Skip` integration sites to the **apis-hosted**
+- ⬜ convert this repo's raw `t.Skip` integration sites to the **apis-hosted**
   `k3smtest.SkipUnless(t, cap)` helper over the owned capability taxonomy
   (`root`/`lo0`/`utun`/`pf`/`clang`/`apple-gpu`/`macos-26`/`network`); the lint scope is `integration ∥ e2e`
   tags and **no raw `t.Skip`** remains in those files.
-- ⬜ `M7.1-d3` `README.md`: a **"part of k3sm"** front-door header (badges, one-line pitch, a pointer to the project overview) refreshing the pre-launch scaffold copy.
+- ⬜ `README.md`: a **"part of k3sm"** front-door header (badges, one-line pitch, a pointer to the project overview) refreshing the pre-launch scaffold copy.
 
 **Acceptance (exit gate)**
-- ⬜ `M7.1-a1` the PR CI workflow runs **green** on GitHub Actions (macos-15 arm64, `CGO_ENABLED=1`) with the
+- ⬜ the PR CI workflow runs **green** on GitHub Actions (macos-15 arm64, `CGO_ENABLED=1`) with the
   symbol-canary executing on every matrix image.
-- ⬜ `M7.1-a2` **no raw `t.Skip`** in `-tags integration` (∥ `e2e`) files — every integration skip routes
+- ⬜ **no raw `t.Skip`** in `-tags integration` (∥ `e2e`) files — every integration skip routes
   through the apis-hosted `k3smtest.SkipUnless` (the lint).
 
 ## M8 — MLX: native Apple-Silicon ML serving (runtimed slice) ⬜
-**Cross-repo dep:** `apis:M8.1` (the `SandboxProfile` booleans `allow_gpu = 102` / `allow_internet_egress
+**Cross-repo dep:** `apis:M8` (the `SandboxProfile` booleans `allow_gpu = 102` / `allow_internet_egress
 = 103` and the `GetRuntimeInfoResponse.gpu = 100` `GPUFacts` message, all carved from the reserved bands).
-DAG: `M8.1 apis → M8.2 runtimed`. runtimed owns **M8.2 (size L)** — the heaviest M8 sub-phase; product
+DAG: `apis → runtimed` within M8. runtimed owns the **largest M8 slice (size L)** — the heaviest M8 sub-phase; product
 design in k3sm's DESIGN document (§5a/§5c), security posture in its privilege-model document.
-**Entry (amended 2026-08-29, operator-directed):** the M11.2 edge is **narrowed to the
-`runtimed:M11.2-d7` deliverable only** (d1–d5 need only d7's output), so M8.2 does not wait
-on the rest of the M11.2 wave; entry is **additionally gated on the recorded S1/S2/S3 findings**
-(`k3sm:M8.0`, lab-run).
+**Entry (amended 2026-08-29, operator-directed):** the M11 edge is **narrowed to the
+`runtimed:M11` deliverable only** (d1–d5 need only d7's output), so M8 does not wait
+on the rest of the M11 wave; entry is **additionally gated on the recorded S1/S2/S3 findings**
+(`k3sm:M8`, lab-run).
 
-### M8.2 — Metal SBPL + egress branch + tree signing + GPUFacts ⬜ (L; consumes the M11.2-d7 unpacker)
+### M8 — Metal SBPL + egress branch + tree signing + GPUFacts ⬜ (L; consumes the M11 unpacker)
 **Strategy: hard cut** — the new `SandboxProfile` booleans default false (an old runtimed ignores them, an
 old provider never sets them — **no** provider↔runtimed phased exception), the proto fields ride the
-reserved bands (`apis:M8.1`), and the host-process Seatbelt path + existing golden SBPL fixtures stay
+reserved bands (`apis:M8`), and the host-process Seatbelt path + existing golden SBPL fixtures stay
 **byte-green**. One signed binary. **RE-HOME (2026-07-11):** the unpacker below moved to
-`M11.2-d7` with the Linux-layer re-sequencing (`depends_on: [runtimed:M11.2-d7]` in the frontmatter,
+`M11` with the Linux-layer re-sequencing (`depends_on: [runtimed:M11]` in the frontmatter,
 narrowed 2026-08-29);
 the spec text is preserved here for the historical record only.
 **Deliverables**
-- ⬜ ~~`M8.2-d0`~~ → **`M11.2-d7`** **(PREREQUISITE, re-homed)** `pkg/image`: an **OCI-layer unpacker** →
+- ⬜ ~~`M8`~~ → **`M11`** **(PREREQUISITE, re-homed)** `pkg/image`: an **OCI-layer unpacker** →
   per-image **unpacked content-addressed tree** (digest+policy-keyed), applied via a **containment-checked
   tar apply** (symlink/hardlink-safe, `com.apple.quarantine`-xattr discipline per `clone.go`, same-APFS-
   volume placement per `cache.go`), wired into `pkg/runtime.createPod` via `MaterializeTree`. Today only
   **compressed** layer blobs exist (`blobs/<algo>/<hex>`) and `resolveBinary` is the M1 materialization
   placeholder, so the **whole M8 product path is blocked on this substrate**; `d3` `AdHocSignTree` walks
   and clonefiles from it.
-- ⬜ `M8.2-d1` `pkg/sandbox/metal.go`: the Metal SBPL allow-set behind `allow_gpu`.
+- ⬜ `pkg/sandbox/metal.go`: the Metal SBPL allow-set behind `allow_gpu`.
   **PRIMARY (amended 2026-08-29, operator-directed):** Apple's own practice — a single **prefix
   rule** (`(iokit-registry-entry-class-prefix "AGXAcceleratorG")`) plus the S1-derived **mach-lookup +
   shader-cache scope**, covering AGX user-client class variation M1→M4 **without** a per-family table;
@@ -1352,10 +1352,10 @@ the spec text is preserved here for the historical record only.
   whether a family's GPU surface is reachable; the SBPL prefix is a **static ceiling, not a family
   approximation** — an **unknown/absent family fails closed** (`sandbox_gpu_supported=false` + `metal.go`
   errors on a family miss on the **fallback** path; on the **prefix-rule** path fail-closed keys on the
-  **functional probe** of `M8.2-d4`). The shader-cache write scope stays **contract-bounded** (per-pod
+  **functional probe** of `M8`). The shader-cache write scope stays **contract-bounded** (per-pod
   redirect or an enumerated narrow subpath), **not** denial-log-derived (bounded by contract). Emitted in the
   existing rule order (allows → protected denies → narrow re-allows).
-- ⬜ `M8.2-d2` `pkg/sandbox`: the egress branch behind `allow_internet_egress` — **RE-FOUNDED 2026-08-29
+- ⬜ `pkg/sandbox`: the egress branch behind `allow_internet_egress` — **RE-FOUNDED 2026-08-29
   (operator-directed) as the API contract, not an SBPL filter.** Per-IP SBPL scoping **does
   not compile on macOS 26** (probe-verified through the real execshim/`libsandbox` path —
   `sbpl.go:382-411`, where network filters accept only `localhost`/`*` hosts). runtimed **consumes**
@@ -1369,48 +1369,48 @@ the spec text is preserved here for the historical record only.
   tier-3 re-allows, and the kine-loopback deny are **retired from M8** (the SBPL half of the earlier
   range-based network design is superseded): **network-layer (PF) enforcement is a FILED FUTURE item
   (darwin-net-owned), NOT an M8 deliverable**; Seatbelt is never claimed as network isolation.
-- ⬜ `M8.2-d3` `pkg/image`: **`AdHocSignTree`** beside `AdHocSign`, run **once at materialize time** over
-  the **`M11.2-d7`** content-addressed tree; **containment-checked** (lstat, never follow symlinks/hardlinks) and
+- ⬜ `pkg/image`: **`AdHocSignTree`** beside `AdHocSign`, run **once at materialize time** over
+  the **`M11`** content-addressed tree; **containment-checked** (lstat, never follow symlinks/hardlinks) and
   **structurally unreachable** under `REQUIRE_SIGNED`/`REQUIRE_NOTARIZED`. `gateSignature`
   (`pkg/runtime/pod.go`) becomes **check-then-sign-only-if-invalid** (no unconditional `-f` re-sign — it
   would de-CoW `argv[0]` every start) and keeps verifying `argv[0]` only per start .
-- ⬜ `M8.2-d4` **`GPUFacts`** population (field `100`): sysctls + a **functional** Metal compile+dispatch
+- ⬜ **`GPUFacts`** population (field `100`): sysctls + a **functional** Metal compile+dispatch
   probe that **discriminates the VZ paravirtual device** (`MTLCreateSystemDefaultDevice` is non-nil in VZ
   guests incl. GitHub macOS runners — a VM node must never advertise GPU; a **functional compile+dispatch,
   not a nil-check**), the `iogpu` **0-sentinel** + `recommendedMaxWorkingSetSize`, and
   `sandbox_gpu_supported` scoped to the **currently selected backend**.
-- ⬜ `M8.2-d5` **contingent / pre-authorized** (`pkg/supervisor`, default **not** built): spike
+- ⬜ **contingent / pre-authorized** (`pkg/supervisor`, default **not** built): spike
   `S3(5)` verifies the S5-engine process model against the sampler's **leader-PID-only** coverage; a
   **pgid-enumeration** deliverable (`proc_listpids(PROC_PGRP_ONLY, …)`) is **pre-authorized** if the engine
-  forks (default — pin the winner single-process at M8.4).
+  forks (default — pin the winner single-process at M8).
 
 **Acceptance (exit gate)**
-- ⬜ `M8.2-a1` **golden SBPL tests** — `allow_gpu` on/off (the prefix-rule allow-set; per-family goldens
+- ⬜ **golden SBPL tests** — `allow_gpu` on/off (the prefix-rule allow-set; per-family goldens
   only on the per-family fallback path), the **egress/network stanza byte-pinned** (documented-ceiling form), and
   adversarial formatting rejected by the s-expr-aware `Validate`.
-- ⬜ `M8.2-a2` **`AdHocSignTree` table test** with a fake signer + hardlink/symlink escape cases (non-Mach-O
+- ⬜ **`AdHocSignTree` table test** with a fake signer + hardlink/symlink escape cases (non-Mach-O
   skip, already-signed skip, policy gating).
-- ⬜ `M8.2-a3` **`GPUFacts` fake-seam unit test** — population is unit-proven over a **fake probe seam**:
+- ⬜ **`GPUFacts` fake-seam unit test** — population is unit-proven over a **fake probe seam**:
   the VZ-paravirtual discrimination (functional-probe verdict false ⇒ `metal_available=false` and the
   node-facing fields cleared), the `iogpu_wired_limit_bytes` **0-sentinel**,
   `recommended_max_working_set_bytes` pass-through, and `sandbox_gpu_supported` scoped to the **currently
-  selected backend**. (The materialize-then-exec integration acceptance moved to `M11.2-a6` with the
+  selected backend**. (The materialize-then-exec integration acceptance moved to `M11` with the
   unpacker re-home — 2026-07-11.)
-- ⬜ `M8.2-a4` a **real MLX matmul** (full inference round-trip) under the generated `allow_gpu` profile on a
+- ⬜ a **real MLX matmul** (full inference round-trip) under the generated `allow_gpu` profile on a
   GPU dev-mac (integration tier, `k3smtest.SkipUnless(t, "apple-gpu")`).
 
 ## Next
 M1, M2, and M3 are complete at the **runtimed unit-provable level**. M2 (the reference-workload readiness
 milestone) split `k3sm-runtimed` into a root gRPC daemon + grew
-`internal/spicanary` (M2.1); volume-mount materialization + validated SBPL extra-path injection (M2.2);
-the `setgid→initgroups→setuid` drop + `fsGroup` chown before `sandbox_apply` (M2.3); SIGTERM/grace-timer/
-SIGKILL graceful stop raced against the reaper (M2.4); the `proc_pid_rusage` memory sampler → `OOMKilled`
-+ `PodMetrics` Summary source (M2.5); imagePullSecret auth confined to the pull client + signature
-policy before ad-hoc sign (M2.6); served the `Exec`/`Attach`/`PortForward` streaming RPCs by reusing
-the exec-shim confinement seam — live `kubectl exec`/`port-forward` (M2.7); and **consumed the
-`apis:M2.2` typed resource contract** — `podMemoryLimitBytes` reads `PodBox.memory_limit_bytes` (annotation
+`internal/spicanary` (M2, first slice); volume-mount materialization + validated SBPL extra-path injection (M2, second slice);
+the `setgid→initgroups→setuid` drop + `fsGroup` chown before `sandbox_apply` (M2); SIGTERM/grace-timer/
+SIGKILL graceful stop raced against the reaper (M2); the `proc_pid_rusage` memory sampler → `OOMKilled`
++ `PodMetrics` Summary source (M2); imagePullSecret auth confined to the pull client + signature
+policy before ad-hoc sign (M2); served the `Exec`/`Attach`/`PortForward` streaming RPCs by reusing
+the exec-shim confinement seam — live `kubectl exec`/`port-forward` (M2); and **consumed the
+`apis:M2` typed resource contract** — `podMemoryLimitBytes` reads `PodBox.memory_limit_bytes` (annotation
 fallback only, transitional), `RestartContainer` re-execs a container via the `startContainer` path
-(liveness restart), and `ListPodStats` maps the sampler footprint onto the `PodStats` wire types (M2.8).
+(liveness restart), and `ListPodStats` maps the sampler footprint onto the `PodStats` wire types (M2).
 
 **Two milestone-gate items remain outside runtimed's per-repo `status: done`** (the milestone gate's items 2 and 3,
 owned by the release process): the `k3sm` repo's `hack/acceptance/m2.sh` **root e2e** (real
@@ -1419,18 +1419,18 @@ kubelet Summary endpoint from `ListPodStats`, drive `RestartContainer` from the 
 implement the `CredentialResolver` (docker-config Secret → `image.RegistryCredential`) and the
 `mount.Resolver`, derive `DeletePodRequest.grace_period_seconds` (applying the k8s 30s default), and
 **write the typed `PodBox.memory_limit_bytes`/`qos_class`/`rlimits`** (the `k3sm.io/memory-limit-bytes`
-annotation is now only runtimed's transitional fallback). **apis follow-up landed:** `apis:M2.2` added the
+annotation is now only runtimed's transitional fallback). **apis follow-up landed:** `apis:M2` added the
 typed `PodBox` resource fields + the `PodStats`/`ContainerStats`/`MemoryStats` Summary messages + the
 `ContainerStatus.resources` mirror + the `RestartContainer`/`ListPodStats` RPCs, all consumed here.
 **Deferred runtimed follow-ups** (own sub-phase + acceptance test): `rlimits` via `setrlimit(2)` in the
-M2.3 launch sequence, and `qos_class` best-effort CPU-QoS application.
+M2 launch sequence, and `qos_class` best-effort CPU-QoS application.
 
 **M3 is complete** (runtimed slice): `pkg/volume` materializes a PVC-backed volume as a **stable per-claim
 dir** on the `<Root>/storage` APFS sibling (empty-create, **seed-once** from a StorageClass template via
 the `clonefile` Cloner), symlinks it into the pod rootfs, and the dir is **lifecycle-decoupled** from
 pod-dir teardown (`removePodDir` only touches `<Root>/pods/<id>` — ReclaimPolicy Retain); `createPod` adds
 the PV mount root to the pod's SBPL scope via the new `sandbox.GenerateOptions.WritePaths`/`ReadPaths`,
-validated against the M2.2 protected deny-set (M3.1). **Outside runtimed's per-repo `status: done`** (the
+validated against the M2 protected deny-set (M3). **Outside runtimed's per-repo `status: done`** (the
 orchestrator's milestone gate): the multi-node join/mesh/NodePort/provisioner work in `k3sm` +
 `darwin-net`, the `k3sm` repo's `hack/acceptance/m3.sh` root/lab e2e (live Seatbelt-confined PV write +
 real `clonefile` seed), and the Wave-3 `k3sm` provider wiring (the local-path provisioner that creates the
@@ -1439,19 +1439,19 @@ Virtualization.framework `vm` backend for Linux images.
 
 ## M11 — Linux containers & multi-arch (runtimed slice) 🔩⬜
 The XL heart of M11 (encoded 2026-07-10). **Absorbs and
-supersedes the `M5.1-d2` lab remainder** (live VM boot, `k3sm-vmhost`, the OCI-rootfs→bootable-root
+supersedes the `M5` lab remainder** (live VM boot, `k3sm-vmhost`, the OCI-rootfs→bootable-root
 builder, VM metering, entitlement split). **Hard cut** — additive beside the fail-closed
 `SANDBOX_BACKEND_VM` fork; the host-process spine stays byte-green; **no VM outlives the binary
 version that booted it** (vmhost children die with `io.k3sm.server` — the invariant that keeps hard
 cut truthful for the two new cross-process contracts). `Code-Hex/vz` confined to `pkg/vmhost`
 (go-list-deps canary — the k3sm product binary never links it); `internal/spicanary` byte-unchanged.
 
-### M11.2 — platform selection + unpacker + Linux rootfs + vmhost + guest init/agent + volumes + metering ⬜ (XL)
-**Cross-repo dep:** `apis:M11.1` (guest/v1 + platform fields). The OCI-layer unpacker is
-**owned here as `M11.2-d7`** (re-homed 2026-07-11; built FIRST in-wave — d1 extends it; the MLX
-slice consumes it via its `depends_on: [runtimed:M11.2]` edge). RE-SEQUENCED PRE-LAUNCH per the
+### M11 — platform selection + unpacker + Linux rootfs + vmhost + guest init/agent + volumes + metering ⬜ (XL)
+**Cross-repo dep:** `apis:M11` (guest/v1 + platform fields). The OCI-layer unpacker is
+**owned here as `M11`** (re-homed 2026-07-11; built FIRST in-wave — d1 extends it; the MLX
+slice consumes it via its `depends_on: [runtimed:M11]` edge). RE-SEQUENCED PRE-LAUNCH per the
 authoritative plan doc — ships functional-EXPERIMENTAL at v0.1.
-**Deliverables** — see the frontmatter `M11.2-d0…d9` for the binding detail: d0 platform selection
+**Deliverables** — see the frontmatter `M11…d9` for the binding detail: d0 platform selection
 (drainable now — fixes the silent linux/amd64 default); d1 Linux rootfs builder + ownership
 sidecar + case-sensitive-APFS snapshot volume + `MergeRunSpec` (also completes the native
 image path); d2 `pkg/vmhost`/`cmd/k3sm-vmhost` (Code-Hex/vz; entitled helper; additive `Available()`
@@ -1467,13 +1467,13 @@ OOMKilled-from-events-only, restart = whole-pod recreate); d8 the guest-network 
 pod, with readiness as a real `guest/v1` `Health` round trip raced against the helper's exit, one
 grace budget shared across the process boundary (`-stop-grace`), a vm-only always-kill orphan sweep,
 and the helper running **unconfined** as a measured choice (both Seatbelt denials recorded).
-**Packaging deliverables** (with k3sm M11.4): goreleaser second build entry
+**Packaging deliverables** (with k3sm M11): goreleaser second build entry
 (`dir:`-based; `cmd/k3sm-vmhost` stays here), archive membership + install path, the bidirectional
 entitlement assert ("vmhost carries exactly `com.apple.security.virtualization`, never the
 code-running trio"), the brew source-build entitlement step, release-time initramfs composition.
 `doc.go` for `pkg/vmhost` + `pkg/guestinit`.
-**Acceptance (exit gate)** — frontmatter `M11.2-a1…a9`; the *multi-pod / Rosetta / virtiofs-idmap*
-legs stay the M11.5 lab gate (`hack/lab/m11.sh`), never auto-greened. The single-pod boot leg is no
+**Acceptance (exit gate)** — frontmatter `M11…a9`; the *multi-pod / Rosetta / virtiofs-idmap*
+legs stay the M11 lab gate (`hack/lab/m11.sh`), never auto-greened. The single-pod boot leg is no
 longer only lab-gated: d9's `a8` proves the spine unit-side against fakes, and it was additionally
 run live on an entitled test Mac. That live run is now a COMMITTED, RE-RUNNABLE artifact rather than a
 report — `a9`, `pkg/runtime.TestIntegrationVMBootSmoke*`, which skips unless `K3SM_CAP_VZ=1` and the
@@ -1486,7 +1486,7 @@ is the exec shim's launch mode taking the pod environment over the stdin launch 
 already does, so no `DYLD_*` reaches the shim's own environ and the shim runs under the hardened
 runtime without a dyld entitlement.
 
-### M18.2 — the exec shim's launch mode over the stdin spec ⬜
+### M18 — the exec shim's launch mode over the stdin spec ⬜
 
 ## M19 — wasm RuntimeClass: the runtime side ⬜
 The spike's answers supersede the earlier design decisions where they conflict.
@@ -1498,27 +1498,27 @@ helper. Wasm runs only under `SIGNATURE_POLICY_ADHOC_OK`, where a pod may opt in
 its module image that refuses when it fails (the 2026-10-10 amendment); the sampler alone decides `OOMKilled`, and
 exec/attach are refused. Strategy: phased (multi-node launchd rolling restart).
 
-### M19.0 — spike ⬜
-- ⬜ `M19.0-d1` the ten-question wasmtime-go v49 spike (a)..(j) and the `wasm-results-table.sh --check` gate.
+### M19 — spike ⬜
+- ⬜ the ten-question wasmtime-go v49 spike (a)..(j) and the `wasm-results-table.sh --check` gate.
 
-### M19.2 — the wasm backend on the native spine ⬜
-- ⬜ `M19.2-d1` `pkg/wasmhost`: `Engine`, the `LaunchSpec` pair, a fake engine, the import guard, the canary.
-- ⬜ `M19.2-d2` `cmd/k3sm-wasmhost` and `pkg/wasmhost/wasmtime` via the pinned fork.
-- ⬜ `M19.2-d3` `FindWasmHost`, the `SelectBackend` case, platform rows, argv rewrite, condition, refusals, golden SBPL.
-- ⬜ `M19.2-d4` the opt-in cosign module check: `FetchSignature`, `pkg/image/cosign`, the check in `resolveBinary` on every start, the reap-record field, the verification record (the 2026-10-10 amendment).
+### M19 — the wasm backend on the native spine ⬜
+- ⬜ `pkg/wasmhost`: `Engine`, the `LaunchSpec` pair, a fake engine, the import guard, the canary.
+- ⬜ `cmd/k3sm-wasmhost` and `pkg/wasmhost/wasmtime` via the pinned fork.
+- ⬜ `FindWasmHost`, the `SelectBackend` case, platform rows, argv rewrite, condition, refusals, golden SBPL.
+- ⬜ the opt-in cosign module check: `FetchSignature`, `pkg/image/cosign`, the check in `resolveBinary` on every start, the reap-record field, the verification record (the 2026-10-10 amendment).
 
 ## M21: the cooperative node budget, the runtime side ⬜
 The milestone plan governed this encoding. The runtime grants opted-in native pods a read of
 the node budget page, carries the budget and real memory limits into vm guests, and marks only
 batch-band pods for the kernel's own kill. **Hard cut.**
 
-### M21.5 the budget page read allow ⬜
+### M21 the budget page read allow ⬜
 A literal-scoped read of the page for pods that opt in by annotation; every other profile is
 unchanged.
 
-### M21.9 the vm guest path ⬜
+### M21 the vm guest path ⬜
 `memory.max` and `memory.high` in the guest, OOM kills reported, and the guest budget page fed from
 the host page.
 
-### M21.11 the kernel kill mark follows the band ⬜
+### M21 the kernel kill mark follows the band ⬜
 Only batch-band pods carry the kernel's PCONTROL kill mark.
