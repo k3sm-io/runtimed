@@ -1936,7 +1936,7 @@ func TestFSGroupOwners(t *testing.T) {
 		},
 	}
 	plain := &runtimev1.PodBox{Containers: []*runtimev1.Container{{Name: "main"}}}
-	studio := &runtimev1.PodBox{
+	serviceUser := &runtimev1.PodBox{
 		PodSecurityContext: &runtimev1.PodSecurityContext{RunAsUser: 250},
 		Containers:         []*runtimev1.Container{{Name: "main"}},
 	}
@@ -1952,7 +1952,7 @@ func TestFSGroupOwners(t *testing.T) {
 	}{
 		{"drops under a service-user daemon", box, 250, supervisor.FSGroupOwners{UIDs: []int{250, 700, 600, 800}}},
 		{"no drop", plain, 250, supervisor.FSGroupOwners{UIDs: []int{250}}},
-		{"the shipped posture: daemon and pod the service user", studio, 250, supervisor.FSGroupOwners{UIDs: []int{250}}},
+		{"the shipped posture: daemon and pod the service user", serviceUser, 250, supervisor.FSGroupOwners{UIDs: []int{250}}},
 		{"drops under a root daemon", box, 0, supervisor.FSGroupOwners{UIDs: []int{700, 600, 800}, InGroup: []int{0}}},
 		{"a root container beside a drop under a root daemon", rootDrop, 0, supervisor.FSGroupOwners{UIDs: []int{501}, InGroup: []int{0}}},
 		{"no drop under a root daemon", plain, 0, supervisor.FSGroupOwners{UIDs: []int{0}}},
