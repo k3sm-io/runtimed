@@ -261,7 +261,7 @@ func endpointReference(host string, ep RegistryEndpoint, ref string) (name.Refer
 // (nil for a bare name or a public-mirror reference). ok is false when no flat
 // registry is mapped.
 //
-//lint:ignore U1000 the blob route the daemon wiring of WithPartialStore calls; pinned by blobsource_test.go until then
+//lint:ignore U1000 only blobsource_test.go calls it; staticcheck runs with -tests=false, so it sees no caller
 func (p *Puller) flatBlobSource(canonical string, cred *RegistryCredential) (_ BlobSource, ok bool, _ error) {
 	if p.flat == nil {
 		return BlobSource{}, false, nil

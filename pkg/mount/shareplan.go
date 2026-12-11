@@ -435,9 +435,9 @@ type vmVolume struct {
 // dispatch COUNTS the set sources across the known source getters (proto
 // fields 2–7 and 9) and rejects anything but exactly one:
 //
-//   - a FUTURE source field (host_path = 8, and 10, … after 9) is unknown
-//     to this build, sets none of the known getters, and lands in the
-//     count == 0 reject BY construction — where a first-match dispatch would
+//   - a source field this build does not count (host_path = 8, expose = 10,
+//     and any number after them) sets none of the known getters, and lands
+//     in the count == 0 reject BY construction — where a first-match dispatch would
 //     silently plan an empty/wrong device for it (fail open);
 //   - a two-source volume (representable on the wire for the same non-oneof
 //     reason) rejects as count == 2 instead of first-match-wins.

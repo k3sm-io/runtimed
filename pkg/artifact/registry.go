@@ -71,9 +71,10 @@ func fetchErr(err error) error {
 	return err
 }
 
-// manifestAccept is every manifest type the registry may answer with. The
-// index and docker types are accepted on the wire only so PullArtifact can
-// refuse them by name rather than see a 404.
+// manifestAccept is the Accept header of a manifest GET: every manifest type
+// the registry may answer with. The index and docker types are listed only so
+// the registry answers with them instead of a 404 and PullArtifact can refuse
+// them by name.
 var manifestAccept = strings.Join([]string{
 	mediaTypeOCIManifest, mediaTypeOCIIndex, mediaTypeDockerManifest, mediaTypeDockerList,
 }, ", ")

@@ -83,6 +83,21 @@ never talks to the control plane directly.
   byte-deterministically.
 - **`shadowset`** — the one declared list of host binaries a node keeps an ad-hoc re-signed
   "shadow" copy of, and the exec paths each copy stands in for.
+- **`artifact`** — fetches platform-less OCI artifacts (a model, a wasm module) from the cluster
+  registry into the node's content-addressed cache, as a second entry point beside `image`
+  rather than a relaxation of it.
+- **`hostshare`** — the node's allowlist of host paths a native pod may mount with a `hostPath`
+  volume, and the one decision over it; the allowlist is node configuration, never read from the
+  pod spec.
+- **`keystorepaths`** — the one spelling of the keystore's path names under the data root, shared
+  by the server that creates them and the pod profile that denies them.
+- **`registryfetch`** — the resumable blob download from an OCI registry: the ranged blob GET and
+  the on-disk partial file a transfer resumes from.
+- **`sysvipc`** — lists, inspects and removes the host's System V IPC objects (shared memory,
+  semaphores, message queues); the OS seam of the runtime's SysV sweeper, with no policy of its
+  own.
+- **`xcodecache`** — the per-node Xcode build cache: one DerivedData and SwiftPM snapshot per
+  namespace, key and Xcode build, checked out into a pod as an APFS clone.
 - **`pathsafe`** — path checks that must not follow symlinks, for the trees the daemon creates,
   stamps and deletes by string.
 - **`wasmhost`** — the seam between the daemon and the host process for a `wasm` RuntimeClass

@@ -28,7 +28,7 @@ import (
 
 // OpenPTY allocates a pseudoterminal master/slave pair on macOS for a tty exec.
 // It runs unconfined, in the daemon, and the daemon hands the slave to a
-// resident shim (supervisor.SendPtyHandoff): a pod process may allocate pairs of
+// resident shim (supervisor.SendHandoff, then ShimConn.ExecTTY): a pod process may allocate pairs of
 // its own (the pod profile's pty tier, sandbox.podPTY), but it can open a slave
 // only while that slave carries its own sandbox's pty extension, which a pair
 // the daemon cloned never does.

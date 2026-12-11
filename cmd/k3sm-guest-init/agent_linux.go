@@ -176,11 +176,12 @@ func (r *planRestarter) RestartContainer(ctx context.Context, container string, 
 // The leaf it reads is created by spawn and joined by the kernel at fork
 // (guestagent.CreateLeaf + SysProcAttr.UseCgroupFD), and the memory files exist
 // because the boot delegated the memory controller to the hierarchy root's
-// children first (guestagent.EnableSubtreeControllers). All three are best effort:
-// a kernel missing a controller leaves the container unmetered rather than
-// unstarted, so a Sample that finds nothing is still a normal outcome and is still
-// reported as ABSENCE rather than as zeros — a zero working set is
-// indistinguishable from an idle container.
+// children first (guestagent.EnableSubtreeControllers). All three are best effort
+// for a container with no memory limit: it starts unmetered, so a Sample that
+// finds nothing is a normal outcome and is still reported as ABSENCE rather
+// than as zeros — a zero working set is indistinguishable from an idle
+// container. A container with a memory limit and no leaf fails its start
+// instead (applyContainerMemoryVia).
 type cgroupSampler struct {
 	root string
 }

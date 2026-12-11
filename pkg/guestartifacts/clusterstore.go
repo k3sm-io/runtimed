@@ -144,9 +144,12 @@ type LayerExpectingStore interface {
 // upgraded to the pin, or reached, first. Compare with errors.Is.
 var ErrNotInClusterStore = errors.New("guestartifacts: the pinned guest artifact is not available from the cluster store")
 
-// ClusterStoreError is every failure of EnsureGuestArtifactsFromStore after
-// its arguments are accepted. It names the pin and the reference; Err carries
-// ErrNotInClusterStore or ErrDigestMismatch.
+// ClusterStoreError is the failure of EnsureGuestArtifactsFromStore when the
+// store pull fails, the pulled layers do not match the pin, or a blob does not
+// hash to its pinned digest. It names the pin and the reference; Err carries
+// ErrNotInClusterStore or ErrDigestMismatch. A local failure (creating the
+// cache directory, removing a stale file, an I/O error while installing a
+// blob) is returned unwrapped, as a plain error.
 type ClusterStoreError struct {
 	// Version is the pin's composite identity.
 	Version string

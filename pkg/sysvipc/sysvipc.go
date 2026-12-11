@@ -49,7 +49,7 @@ const (
 	Msg
 )
 
-// String returns the ipcs letter of k.
+// String returns the short class name of k: "shm", "sem" or "msg".
 func (k Kind) String() string {
 	switch k {
 	case Shm:

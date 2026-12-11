@@ -170,7 +170,7 @@ func RemoteMirrorBlobSource(ref string, mirror Mirror) (BlobSource, error) {
 // arguments pullFromMirrors hands mirrorFetch. ok is false when
 // WithRegistryBlobSource paired no mirror route.
 //
-//lint:ignore U1000 the blob route the daemon wiring of WithPartialStore calls; pinned by blobsource_test.go until then
+//lint:ignore U1000 only blobsource_test.go calls it; staticcheck runs with -tests=false, so it sees no caller
 func (p *Puller) mirrorBlobSource(mirrorRef string, m Mirror) (_ BlobSource, ok bool, _ error) {
 	if p.mirrorBlobs == nil {
 		return BlobSource{}, false, nil
