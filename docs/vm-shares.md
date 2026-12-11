@@ -92,7 +92,7 @@ Workloads with the same need can use the same shape: create writable, then
 ### If a future macOS relaxes this
 
 The refusal comes from the platform's server, so a macOS release may drop it.
-The lab acceptance gate `hack/acceptance/B390.sh` reproduces the probe table
+The lab acceptance gate `hack/acceptance/vm-emptydir-share.sh` reproduces the probe table
 above on a scratch `vm` pod. If its "the create fails" leg goes red on a newer
 macOS, the platform has improved. That is not a regression. This note, and the
 bsdtar workaround, are what then need revisiting.

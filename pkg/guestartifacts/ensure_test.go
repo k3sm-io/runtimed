@@ -635,7 +635,7 @@ func TestEnsureGuestArtifactsRetention(t *testing.T) {
 // ============================================================================
 // Mutation legs. Each one takes a state that a verification-free implementation
 // would happily accept — bytes on disk that are not the bytes that were pinned —
-// and asserts ensure notices. They are named Mutation* so hack/acceptance/B108.sh
+// and asserts ensure notices. They are named Mutation* so hack/acceptance/guest-boot-artifacts.sh
 // can assert every one of them ran, not merely that the package passed.
 // ============================================================================
 

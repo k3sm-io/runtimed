@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# runtimed B394 acceptance gate: the container-vm spike kernel recipe
+# runtimed container-vm-kernel-recipe acceptance gate: the container-vm spike kernel recipe
 # (hack/spikes/containerhost/kernel/build-framework-config.sh) verifies kernel.org
 # signatures with the guest-kernel recipe's in-tree keys, through the shared
 # hack/guest-kernel/keys/lib.sh helpers, and has no keyserver path of its own.
@@ -20,12 +20,12 @@
 #   (f) NO ORPHANED DAEMON: with a dirmngr running in the home, the spike's
 #       import + gnupg_home_rm leaves nothing alive; the spike's own
 #       host_verify_sums leaves no daemon and no home behind on its die path.
-#   (g) build.sh still passes hack/acceptance/B392.sh after the extraction.
+#   (g) build.sh still passes hack/acceptance/guest-kernel-signing-keys.sh after the extraction.
 #
 # ZERO NETWORK, NO DOCKER: every gpg call is an import, a list, a verify of a
 # local file, or a local key generation. Requires host gpg + gpgconf.
 #
-# Usage:  hack/acceptance/B394.sh
+# Usage:  hack/acceptance/container-vm-kernel-recipe.sh
 set -euo pipefail
 GATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$GATE_DIR/../.." && pwd)"
@@ -33,14 +33,14 @@ SPIKE="$REPO_ROOT/hack/spikes/containerhost/kernel/build-framework-config.sh"
 BUILD="$REPO_ROOT/hack/guest-kernel/build.sh"
 LIB="$REPO_ROOT/hack/guest-kernel/keys/lib.sh"
 KEYS="$REPO_ROOT/hack/guest-kernel/keys"
-SELF="$GATE_DIR/B394.sh"
+SELF="$GATE_DIR/container-vm-kernel-recipe.sh"
 
-# Restated on purpose, as in B392.sh: a rotation must change this line too.
+# Restated on purpose, as in guest-kernel-signing-keys.sh: a rotation must change this line too.
 AUTOSIGNER_FPR="B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1"
 DEV_FPR="647F28654894E3BD457199BE38DBBDC86092693E"
 
 if ! command -v gpg >/dev/null 2>&1 || ! command -v gpgconf >/dev/null 2>&1; then
-  echo "B394: host gpg and gpgconf are required (gpg runs in a k3sm pod, never installed on the host; see CONTRIBUTING.md)" >&2
+  echo "container-vm-kernel-recipe: host gpg and gpgconf are required (gpg runs in a k3sm pod, never installed on the host; see CONTRIBUTING.md)" >&2
   exit 1
 fi
 
@@ -79,9 +79,9 @@ gone_within() {
   return 1
 }
 
-echo "==> runtimed B394 acceptance (spike kernel recipe uses the shared pinned keys)"
+echo "==> runtimed container-vm-kernel-recipe acceptance (spike kernel recipe uses the shared pinned keys)"
 
-# ---- b394.0 — sources parse; the shared helper and key files exist -----------
+# ---- container-vm-kernel-recipe.0 — sources parse; the shared helper and key files exist -----------
 b0=ok
 for f in "$SELF" "$SPIKE" "$BUILD" "$LIB"; do bash -n "$f" || b0=no; done
 for f in "$KEYS/$AUTOSIGNER_FPR.asc" "$KEYS/$DEV_FPR.asc"; do
@@ -91,7 +91,7 @@ done
 grep -q 'source "\$HERE/../../../guest-kernel/keys/lib.sh"' "$SPIKE" || { echo "spike does not source keys/lib.sh" >&2; b0=no; }
 # shellcheck disable=SC2016  # literal source line matched in build.sh
 grep -q 'source "\$KEYS_DIR/lib.sh"' "$BUILD" || { echo "build.sh does not source keys/lib.sh" >&2; b0=no; }
-ladder "$b0" "b394.0  scripts parse; both recipes source hack/guest-kernel/keys/lib.sh"
+ladder "$b0" "container-vm-kernel-recipe.0  scripts parse; both recipes source hack/guest-kernel/keys/lib.sh"
 
 # ---- (a) sourcing the spike runs nothing -------------------------------------
 # Stubs shadow every external the recipe would drive; each call is logged.
@@ -113,10 +113,10 @@ sourced_effects() {
 }
 eff="$(sourced_effects "$SPIKE")"
 if [ -z "$eff" ]; then
-  ladder ok "b394.a  sourcing the spike runs nothing (no output, no external call) and defines its helpers"
+  ladder ok "container-vm-kernel-recipe.a  sourcing the spike runs nothing (no output, no external call) and defines its helpers"
 else
   printf '%s\n' "$eff" >&2
-  ladder no "b394.a  sourcing the spike runs nothing (no output, no external call) and defines its helpers"
+  ladder no "container-vm-kernel-recipe.a  sourcing the spike runs nothing (no output, no external call) and defines its helpers"
 fi
 # Mutation: without the executed-guard, sourcing starts the build.
 awk -v lib="$LIB" '
@@ -125,9 +125,9 @@ awk -v lib="$LIB" '
   { sub(/"\$HERE\/\.\.\/\.\.\/\.\.\/guest-kernel\/keys\/lib\.sh"/, "\"" lib "\""); print }' \
   "$SPIKE" > "$SCRATCH/unguarded.sh"
 if grep -q '^main "\$@"$' "$SCRATCH/unguarded.sh" && [ -n "$(sourced_effects "$SCRATCH/unguarded.sh")" ]; then
-  ladder ok "b394.a  mutation: an unguarded copy does something when sourced (detected)"
+  ladder ok "container-vm-kernel-recipe.a  mutation: an unguarded copy does something when sourced (detected)"
 else
-  ladder no "b394.a  mutation: an unguarded copy does something when sourced (it did not)"
+  ladder no "container-vm-kernel-recipe.a  mutation: an unguarded copy does something when sourced (it did not)"
 fi
 
 # ---- (b) offline import through both of the spike's key paths ----------------
@@ -146,7 +146,7 @@ cmp -s "$SCRATCH/block.1" "$SCRATCH/block.2" || { echo "the two in-container imp
   && [ "$(grep -c -- '-e PINNED_FPR="\$KERNEL_KEY_FPR"' "$SPIKE")" = 1 ] \
   && [ "$(grep -c -- '-e PINNED_FPR="\$KERNEL_DEV_KEY_FPR"' "$SPIKE")" = 1 ]; } \
   || { echo "the two docker stages do not stage their own key and pass its fingerprint" >&2; bs=no; }
-ladder "$bs" "b394.b  both docker stages stage the pinned key file and run one identical in-container import block"
+ladder "$bs" "container-vm-kernel-recipe.b  both docker stages stage the pinned key file and run one identical in-container import block"
 
 # container_import DIR FPR runs the extracted block on the host against
 # DIR/signer.asc in a fresh GNUPGHOME, exactly as the container would.
@@ -166,16 +166,16 @@ for fpr in "$AUTOSIGNER_FPR" "$DEV_FPR"; do
   d="$SCRATCH/stage.$fpr"; mkdir -p "$d"
   in_spike stage_key_file "$fpr" "$d" 2>"$SCRATCH/b.err" || { cat "$SCRATCH/b.err" >&2; b=no; }
   container_import "$d" "$fpr" 2>"$SCRATCH/b.err" || { cat "$SCRATCH/b.err" >&2; b=no; }
-  ladder "$b" "b394.b  key $fpr imports offline on the spike's host path and its in-container path"
+  ladder "$b" "container-vm-kernel-recipe.b  key $fpr imports offline on the spike's host path and its in-container path"
 done
 
 # ---- (c) tamper dies on both paths -------------------------------------------
 new_home; gen="$NEW_HOME"
 gpg --batch --homedir "$gen" --passphrase '' --quick-gen-key \
-  'B394 tamper <tamper@example.invalid>' ed25519 sign never >/dev/null 2>&1
+  'container-vm-kernel-recipe tamper <tamper@example.invalid>' ed25519 sign never >/dev/null 2>&1
 gpg --batch --homedir "$gen" --armor --export > "$SCRATCH/attacker.asc"
 gpgconf --homedir "$gen" --kill all >/dev/null 2>&1 || true
-[ -s "$SCRATCH/attacker.asc" ] || { echo "B394: could not generate the stand-in key" >&2; exit 1; }
+[ -s "$SCRATCH/attacker.asc" ] || { echo "container-vm-kernel-recipe: could not generate the stand-in key" >&2; exit 1; }
 cat "$KEYS/$AUTOSIGNER_FPR.asc" "$SCRATCH/attacker.asc" > "$SCRATCH/appended.asc"
 
 must_die() {
@@ -184,19 +184,19 @@ must_die() {
   in_spike import_key_checked "$NEW_HOME" "$AUTOSIGNER_FPR" "$file" 2>"$SCRATCH/c.err" || rc=$?
   if [ "$rc" -ne 0 ] && grep -q "KEY FINGERPRINT MISMATCH" "$SCRATCH/c.err"; then
     echo "      red as required (host, $name): $(head -1 "$SCRATCH/c.err")"
-    ladder ok "b394.c  host path: $name dies"
+    ladder ok "container-vm-kernel-recipe.c  host path: $name dies"
   else
     echo "      rc=$rc stderr: $(cat "$SCRATCH/c.err")" >&2
-    ladder no "b394.c  host path: $name dies"
+    ladder no "container-vm-kernel-recipe.c  host path: $name dies"
   fi
   rc=0; d="$SCRATCH/tamper.$RANDOM"; mkdir -p "$d"; cp "$file" "$d/signer.asc"
   container_import "$d" "$AUTOSIGNER_FPR" 2>"$SCRATCH/c.err" || rc=$?
   if [ "$rc" -ne 0 ] && grep -q "KEY FINGERPRINT MISMATCH" "$SCRATCH/c.err"; then
     echo "      red as required (container block, $name): $(head -1 "$SCRATCH/c.err")"
-    ladder ok "b394.c  in-container block: $name dies"
+    ladder ok "container-vm-kernel-recipe.c  in-container block: $name dies"
   else
     echo "      rc=$rc stderr: $(cat "$SCRATCH/c.err")" >&2
-    ladder no "b394.c  in-container block: $name dies"
+    ladder no "container-vm-kernel-recipe.c  in-container block: $name dies"
   fi
 }
 must_die "substituted key"             "$SCRATCH/attacker.asc"
@@ -210,15 +210,15 @@ KS_MISC='KEYSERVERS|dirmngr'
 ks_hits() { grep -nEi -- "$KS_HOST|$KS_OPT|$KS_MISC" "$1" || true; }
 hits="$(ks_hits "$SPIKE")"
 if [ -z "$hits" ]; then
-  ladder ok "b394.d  no keyserver hostname, gpg network option, KEYSERVERS list, or dirmngr in the spike"
+  ladder ok "container-vm-kernel-recipe.d  no keyserver hostname, gpg network option, KEYSERVERS list, or dirmngr in the spike"
 else
   printf '%s\n' "$hits" >&2
-  ladder no "b394.d  no keyserver hostname, gpg network option, KEYSERVERS list, or dirmngr in the spike"
+  ladder no "container-vm-kernel-recipe.d  no keyserver hostname, gpg network option, KEYSERVERS list, or dirmngr in the spike"
 fi
 sed 's|^main() {$|probe() { gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys 0xDEAD; }\
 main() {|' "$SPIKE" > "$SCRATCH/ks-mutant.sh"
 [ -n "$(ks_hits "$SCRATCH/ks-mutant.sh")" ] && dm=ok || dm=no
-ladder "$dm" "b394.d  mutation: an injected keyserver call goes red"
+ladder "$dm" "container-vm-kernel-recipe.d  mutation: an injected keyserver call goes red"
 
 # ---- (e) the fingerprint constants are byte-equal to build.sh's --------------
 const_line() { grep -E "^readonly $2=" "$1" || true; }
@@ -233,23 +233,23 @@ e=ok
 consts_equal "$SPIKE" "$BUILD" || e=no
 [ "$(const_line "$SPIKE" KERNEL_KEY_FPR)" = "readonly KERNEL_KEY_FPR=\"$AUTOSIGNER_FPR\"" ] || e=no
 [ "$(const_line "$SPIKE" KERNEL_DEV_KEY_FPR)" = "readonly KERNEL_DEV_KEY_FPR=\"$DEV_FPR\"" ] || e=no
-ladder "$e" "b394.e  the spike's two fingerprint constants are byte-equal to build.sh's (and the pinned values)"
+ladder "$e" "container-vm-kernel-recipe.e  the spike's two fingerprint constants are byte-equal to build.sh's (and the pinned values)"
 sed "s|^readonly KERNEL_DEV_KEY_FPR=\"$DEV_FPR\"|readonly KERNEL_DEV_KEY_FPR=\"${DEV_FPR%?}0\"|" "$SPIKE" > "$SCRATCH/fpr-mutant.sh"
 consts_equal "$SCRATCH/fpr-mutant.sh" "$BUILD" && em=no || em=ok
-ladder "$em" "b394.e  mutation: a one-character drift in a spike constant goes red"
+ladder "$em" "container-vm-kernel-recipe.e  mutation: a one-character drift in a spike constant goes red"
 
 # ---- (f) no daemon survives the spike's key path -----------------------------
 new_home; home="$NEW_HOME"
 gpgconf --homedir "$home" --launch dirmngr >/dev/null 2>&1 || true
 if [ -z "$(daemons_for "$home")" ]; then
-  ladder no "b394.f  precondition: a dirmngr is running in the throwaway home"
+  ladder no "container-vm-kernel-recipe.f  precondition: a dirmngr is running in the throwaway home"
 else
   f=ok
   in_spike import_key_checked "$home" "$AUTOSIGNER_FPR" 2>"$SCRATCH/f.err" || { cat "$SCRATCH/f.err" >&2; f=no; }
   in_spike gnupg_home_rm "$home" || f=no
   gone_within 5 "$home" || { echo "survivors: $(daemons_for "$home")" >&2; f=no; }
   [ ! -e "$home" ] || { echo "home not removed: $home" >&2; f=no; }
-  ladder "$f" "b394.f  with a dirmngr running, the spike's import + gnupg_home_rm leaves no daemon and no home"
+  ladder "$f" "container-vm-kernel-recipe.f  with a dirmngr running, the spike's import + gnupg_home_rm leaves no daemon and no home"
 fi
 # End to end: host_verify_sums over an unsigned file must die, and on that die
 # path its throwaway home (under a dedicated TMPDIR) must leave nothing behind.
@@ -263,16 +263,16 @@ if [ "$rc" -eq 0 ] || ! grep -q "PGP VERIFICATION FAILED" "$SCRATCH/f2.err"; the
 fi
 [ -z "$(pgrep -f -- "--homedir $VTMP/" 2>/dev/null || true)" ] || { echo "daemon survived under $VTMP" >&2; f2=no; }
 [ -z "$(ls -A "$VTMP")" ] || { echo "home left behind: $(ls -A "$VTMP")" >&2; f2=no; }
-ladder "$f2" "b394.f  the spike's host_verify_sums dies on a bad signature and leaves no daemon and no home"
+ladder "$f2" "container-vm-kernel-recipe.f  the spike's host_verify_sums dies on a bad signature and leaves no daemon and no home"
 
 # ---- (g) build.sh still passes the pinned-key gate ------------------------------------------
-if "$GATE_DIR/B392.sh" > "$SCRATCH/b392.out" 2>&1; then
-  ladder ok "b394.g  hack/acceptance/B392.sh still green after the lib.sh extraction ($(tail -1 "$SCRATCH/b392.out"))"
+if "$GATE_DIR/guest-kernel-signing-keys.sh" > "$SCRATCH/guest-kernel-signing-keys.out" 2>&1; then
+  ladder ok "container-vm-kernel-recipe.g  hack/acceptance/guest-kernel-signing-keys.sh still green after the lib.sh extraction ($(tail -1 "$SCRATCH/guest-kernel-signing-keys.out"))"
 else
-  cat "$SCRATCH/b392.out" >&2
-  ladder no "b394.g  hack/acceptance/B392.sh still green after the lib.sh extraction"
+  cat "$SCRATCH/guest-kernel-signing-keys.out" >&2
+  ladder no "container-vm-kernel-recipe.g  hack/acceptance/guest-kernel-signing-keys.sh still green after the lib.sh extraction"
 fi
 
 echo
-echo "B394: $PASS passed, $FAIL failed"
+echo "container-vm-kernel-recipe: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

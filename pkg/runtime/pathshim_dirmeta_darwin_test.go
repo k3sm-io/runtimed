@@ -39,16 +39,16 @@ import (
 //     host, which is what `mkdir -p <mount>/x/y` needs: mkdir(1) walks the
 //     components from "/", and an ancestor above a mount prefix is a host path
 //     (the documented ceiling in the shim header). /usr is on the sealed system
-//     volume too, so /usr/k3sm-b425-mnt cannot be created either. A fictitious
-//     ancestor ("/k3sm-b425/mnt") would make the walk fail at "/k3sm-b425" by
+//     volume too, so /usr/k3sm-dirmeta-mnt cannot be created either. A fictitious
+//     ancestor ("/k3sm-dirmeta/mnt") would make the walk fail at "/k3sm-dirmeta" by
 //     design, which is the ceiling, not this gate.
 const (
-	dirMetaMount     = "/k3sm-b425-mnt"
-	dirMetaDeepMount = "/usr/k3sm-b425-mnt"
+	dirMetaMount     = "/k3sm-dirmeta-mnt"
+	dirMetaDeepMount = "/usr/k3sm-dirmeta-mnt"
 	// dirMetaEscapeName is what "<mount>/../" names: the host path
-	// "/k3sm-b425-escape" (sealed volume, cannot exist), which a wrong
-	// rebase would instead resolve to "<rootfs>/k3sm-b425-escape".
-	dirMetaEscapeName = "k3sm-b425-escape"
+	// "/k3sm-dirmeta-escape" (sealed volume, cannot exist), which a wrong
+	// rebase would instead resolve to "<rootfs>/k3sm-dirmeta-escape".
+	dirMetaEscapeName = "k3sm-dirmeta-escape"
 )
 
 // dirMetaHelperSrc is a C caller for the raw entry points no shadow utility
@@ -612,7 +612,7 @@ func rowBoth(a, b func(string, string) error) func(string, string) error {
 // sealed read-only system volume (/ and /usr), where mkdir is EROFS for every
 // user, root included; a non-root caller is also stopped by the root-owned
 // 0755 parents. Only root on an unsealed (writable) volume could create
-// /k3sm-b425-mnt or /usr/k3sm-b425-mnt, so that combination fails here,
+// /k3sm-dirmeta-mnt or /usr/k3sm-dirmeta-mnt, so that combination fails here,
 // loudly, instead of running the no-shim contrasts.
 func requireSealedMountParents(t *testing.T) {
 	t.Helper()

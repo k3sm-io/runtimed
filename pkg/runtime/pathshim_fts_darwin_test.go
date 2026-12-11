@@ -29,8 +29,8 @@ import (
 // the sealed read-only system volume (requireSealedMountParents), so a rebase
 // that does not happen can never create it on the host.
 const (
-	ftsMount      = "/k3sm-b434-mnt"
-	ftsEscapeName = "k3sm-b434-escape"
+	ftsMount      = "/k3sm-fts-mnt"
+	ftsEscapeName = "k3sm-fts-escape"
 )
 
 // ftsTree plants a depth-3 tree with a sibling directory under
@@ -155,7 +155,7 @@ func TestShadowCopiesRebaseFtsWalks(t *testing.T) {
 			check: rowBoth(duSizes(M+"/t/u/v", M+"/t/u", M+"/t/sib", M+"/t"), noRootfs)},
 
 		// Boundary: a root that climbs out of the mount with ".." names a host
-		// path ("/k3sm-b434-escape", sealed volume, cannot exist). It is not
+		// path ("/k3sm-fts-escape", sealed volume, cannot exist). It is not
 		// rebased: the tree a wrong rebase WOULD reach survives.
 		{name: "boundary dotdot root is not rebased", tool: "rm", args: []string{"-r", M + "/../" + ftsEscapeName},
 			setup: func(t *testing.T, rootfs string) {
@@ -169,7 +169,7 @@ func TestShadowCopiesRebaseFtsWalks(t *testing.T) {
 		// Double-rebase guard. The rootfs's parent is configured as a mount
 		// too, so the rootfs sits under a mount prefix.
 		//   - opendir rebases the mounted path, then libc re-enters
-		//     open$NOCANCEL with "<rootfs>/k3sm-b434-mnt/t", which is under
+		//     open$NOCANCEL with "<rootfs>/k3sm-fts-mnt/t", which is under
 		//     the covering mount: without the guard it is rebased again to
 		//     "<rootfs><rootfs>/..." and the listing fails.
 		{name: "double-rebase guard: opendir re-entry", args: []string{"opendir", M + "/t"}, setup: ftsTree("t"),

@@ -55,9 +55,9 @@ func TestComposedSpecHidesUnmountedVolumes(t *testing.T) {
 		mountPath = "/etc/config-a"
 	)
 	spec := VMSpec{
-		PodID:           "pod-b239",
-		PodDir:          "/var/lib/k3sm/pods/pod-b239",
-		AgentSocketPath: "/var/lib/k3sm/run/vm/pod-b239/agent.sock",
+		PodID:           "pod-unmounted-volume-vm",
+		PodDir:          "/var/lib/k3sm/pods/pod-unmounted-volume-vm",
+		AgentSocketPath: "/var/lib/k3sm/run/vm/pod-unmounted-volume-vm/agent.sock",
 		Hostname:        "leak-0",
 		Containers: []VMContainer{
 			{Name: "x", RootfsTag: "k3sm.rootfs.x", Argv: []string{"/bin/sleep", "1"}, UID: 1000, GID: 1000},
@@ -65,8 +65,8 @@ func TestComposedSpecHidesUnmountedVolumes(t *testing.T) {
 		},
 		Volumes: VMVolumePlan{
 			Shares: []VMShare{
-				{Tag: "k3sm.rootfs.x", Root: "/var/lib/k3sm/pods/pod-b239/rootfs/x"},
-				{Tag: tag, Root: "/var/lib/k3sm/pods/pod-b239/k3sm.proj"},
+				{Tag: "k3sm.rootfs.x", Root: "/var/lib/k3sm/pods/pod-unmounted-volume-vm/rootfs/x"},
+				{Tag: tag, Root: "/var/lib/k3sm/pods/pod-unmounted-volume-vm/k3sm.proj"},
 			},
 			Binds: map[string][]VMBind{
 				"x": {{VolumeName: "config-a", ShareTag: tag, SourceRel: "config-a", MountPath: mountPath, ReadOnly: true}},

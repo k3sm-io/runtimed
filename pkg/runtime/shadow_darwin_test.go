@@ -210,7 +210,7 @@ func TestGoCallerExecIsInterposed(t *testing.T) {
 	}
 
 	t.Run("mounted target is rebased", func(t *testing.T) {
-		const mount = "/k3sm-b243-test-mount"
+		const mount = "/k3sm-resolver-floor-test-mount"
 		rootfs := t.TempDir()
 		tool := filepath.Join(rootfs, mount, "tool.sh")
 		if err := os.MkdirAll(filepath.Dir(tool), 0o755); err != nil {
