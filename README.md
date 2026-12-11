@@ -10,7 +10,7 @@ a Linux-style mount namespace. It pulls OCI images, unpacks them with APFS `clon
 copy-on-write, ad-hoc signs the resulting binaries so they pass Apple's code-signing checks, and
 supervises each Pod's processes with `posix_spawn` and `kqueue`. For Pods that need an actual
 Linux environment, `runtimed` also hosts a per-Pod Linux micro-VM (the `vm` RuntimeClass, for
-`linux/arm64` images) on top of the Virtualization framework, described below. A `wasm`
+`linux/arm64` images; `linux/amd64` is test-only, not a supported platform) on top of the Virtualization framework, described below. A `wasm`
 RuntimeClass seam exists in `pkg/wasmhost`; the `k3sm-wasmhost` helper binary is not in this
 repository, so nothing here runs WebAssembly.
 
@@ -172,7 +172,7 @@ hack/verify-boilerplate.sh  # every .go file carries the license header
 ```
 
 `hack/ci.sh` runs the full commit gate above in one command. It also cross-builds
-`k3sm-guest-init` for `linux/arm64` and `linux/amd64` (the vm guest also runs amd64 images; that
+`k3sm-guest-init` for `linux/arm64` and `linux/amd64` (the amd64 build keeps the test-only amd64 platform path compiling; that
 binary never builds as part of the main darwin build, since it ships inside a guest's own initramfs), runs the pinned
 `staticcheck` (`-tests=false`) and `govulncheck`, and runs `hack/verify-deps.sh`, which checks the
 module graph against `hack/deps.lock` and needs network access. Some tests require hardware

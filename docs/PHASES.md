@@ -583,7 +583,7 @@ phases:
     status: done  # 2026-09-01 (M11 validation): every M11.2 deliverable and acceptance is now true — a2/a3 closed once their d3-owned blockers landed, a5 verified on the GOWORK=off module view. The runtimed slice of the vm path is proven on hardware by the k3sm M11-core/M11-lab gates (21/0 and 26/0).
     depends_on: []
     notes: >-
-      The XL heart of M11 . ABSORBS AND SUPERSEDES the
+      The XL heart of M11. ABSORBS AND SUPERSEDES the
       M5.1-d2 lab remainder (live VM boot, k3sm-vmhost, the OCI-Linux-rootfs→bootable-root
       builder, VM metering, entitlement split). Hard cut: everything is additive beside
       the fail-closed SANDBOX_BACKEND_VM fork; the host-process spine stays byte-green.
