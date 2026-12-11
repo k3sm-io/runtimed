@@ -213,8 +213,9 @@ if [ -n "$go_pkgs" ]; then
 	# The guest init (cmd/k3sm-guest-init) is PID 1 of a vm-pod's micro-VM and
 	# is GOOS=linux only, so the darwin build above never compiles it. This
 	# cross-lane is the only thing standing between an unrelated change and a
-	# guest that no longer builds. linux/amd64 is built as well as arm64 only to keep
-	# the test-only amd64 platform path compiling (pkg/image/platform.go); arm64
+	# guest that no longer builds. linux/amd64 is built as well as arm64 to exercise the
+	# guest-side amd64/Rosetta support (pkg/guestinit binfmt.go, pkg/guestagent
+	# server.go); amd64 pod pulls stay test-only (pkg/image/platform.go). arm64
 	# is the supported guest platform. CGO stays OFF: the
 	# binary ships inside the pinned initramfs, which has no libc.
 	if [ -d cmd/k3sm-guest-init ]; then

@@ -172,7 +172,7 @@ hack/verify-boilerplate.sh  # every .go file carries the license header
 ```
 
 `hack/ci.sh` runs the full commit gate above in one command. It also cross-builds
-`k3sm-guest-init` for `linux/arm64` and `linux/amd64` (the amd64 build keeps the test-only amd64 platform path compiling; that
+`k3sm-guest-init` for `linux/arm64` and `linux/amd64` (the amd64 build exercises the guest-side amd64/Rosetta support in `pkg/guestinit` and `pkg/guestagent`, while amd64 pod pulls stay test-only; that
 binary never builds as part of the main darwin build, since it ships inside a guest's own initramfs), runs the pinned
 `staticcheck` (`-tests=false`) and `govulncheck`, and runs `hack/verify-deps.sh`, which checks the
 module graph against `hack/deps.lock` and needs network access. Some tests require hardware
