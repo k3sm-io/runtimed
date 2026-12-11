@@ -5,11 +5,11 @@ the result below, not run by any gate.
 
 Validates the core k3sm runtime assumption ([DESIGN.md §5a](https://github.com/k3sm-io/k3sm/blob/main/docs/DESIGN.md)):
 a native Mach-O process runs **at its real host path** under a **default-deny Seatbelt
-profile** — so it sees `/System` and links frameworks + the dyld shared cache — while being
+profile**, so it sees `/System` and links frameworks + the dyld shared cache, while being
 confined out of the rest of the filesystem. This replaces the v1 chroot design, which SIP
 makes impossible.
 
-## Result — macOS 26.5.1, arm64 (2026-06-24)
+## Result: macOS 26.5.1, arm64 (2026-06-24)
 | test | expectation | result |
 |---|---|---|
 | `plutil -p SystemVersion.plist` (Foundation) under profile | runs, prints dict | ✅ rc=0 |
@@ -23,7 +23,7 @@ profile here pass identically.
 
 ## Key lesson
 The profile **must** `(import "system.sb")`. A hand-rolled allow-list without it makes every
-binary abort with **SIGABRT** during dyld init — the shared-cache mapping + mach bootstrap
+binary abort with **SIGABRT** during dyld init: the shared-cache mapping + mach bootstrap
 need the baseline that `system.sb` (in `/System/Library/Sandbox/Profiles/`) grants.
 
 ## Run it
@@ -36,5 +36,5 @@ sandbox-exec -f "$POD.sb" /usr/bin/touch "$POD/ok"   # allowed
 ```
 
 > `sandbox-exec` is deprecated (still functional on 26.5.1). Production uses the same SBPL
-> via the private `libsandbox` `sandbox_compile/apply` in-process — see DESIGN.md §5a (the
+> via the private `libsandbox` `sandbox_compile/apply` in-process; see DESIGN.md §5a (the
 > swappable, OS-version-gated sandbox backend + CI symbol-canary).
