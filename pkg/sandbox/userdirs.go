@@ -47,6 +47,11 @@ import (
 //
 // Measured: without the metadata literal Seatbelt denies the lookup through the
 // link (EPERM), and with it a confined write lands in the data volume.
+//
+// A GPU pod gets no suffix and no links: on macOS 27.2 Metal compiles in
+// MTLCompilerService, which cannot write through the pod's cache link (see
+// metal.go), so a GPU pod keeps the node user's shared trees. Generate still
+// renders the metadata literals for it; with no link there they grant nothing.
 
 // UserDirSuffixPrefix starts every per-pod suffix, so a link is recognisable as
 // k3sm's in a listing of the shared trees.

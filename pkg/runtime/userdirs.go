@@ -67,6 +67,26 @@ import (
 // runs: after that the pod owns that tree and could have planted a symlink in
 // it, and runtimed (unconfined, same uid) must not mkdir through it.
 //
+// GPU pods (SandboxProfile.allow_gpu) are left out entirely: no targets, no
+// links, no suffix, so their whole process tree resolves the node user's shared
+// T and C trees, the answer every pod got before per-pod dirs existed. Metal
+// compiles out of process: on macOS 27.2 the pod's Metal library build runs in
+// MTLCompilerService, which writes com.apple.metalfe and com.apple.gpuarchiver
+// under the cache dir its client names. With the suffix that dir is the pod's
+// link into its data volume, which the service's own sandbox may reach only
+// through a sandbox extension the client issues, and a confined pod cannot
+// issue one, so the build fails with EPERM. Measured: the same serving process
+// compiled and answered once the suffix was blank. The shim needs nothing extra
+// for this: it reads the suffix only from the environment it loaded with
+// (shim/pathrebase_shim.c, suffix stickiness), so a container started without
+// one never re-adds it on exec. The profile's metadata grant on the two link
+// paths is unchanged and inert for a GPU pod (nothing is ever linked there),
+// which keeps a running pod's profile digest stable across the upgrade. The
+// cost, recorded rather than hidden: a GPU pod's Metal compiler cache lives in
+// the shared per-user cache tree, written by the compiler service, not the pod.
+// An Xcode pod is not a GPU pod and keeps its per-pod dirs; a pod that is both
+// is treated as a GPU pod.
+//
 // Ceilings, recorded rather than hidden: platform binaries (/usr/bin/swift is
 // the xcrun shim) and hardened-runtime binaries ignore the suffix; a container
 // that runs as another uid gets that uid's trees and no links (fail closed); a
@@ -125,6 +145,13 @@ func resolveDarwinUserDirs(probe func() (string, string, error), log interface {
 	return darwinUserDirs{temp: temp, cache: cache, uid: os.Geteuid()}
 }
 
+// podWantsUserDirs reports whether box gets per-pod user dirs at all: every
+// pod except a GPU pod (see the file comment). Removal stays keyed on the pod
+// id alone, so a GPU pod linked by an earlier runtimed is still cleaned up.
+func podWantsUserDirs(box *runtimev1.PodBox) bool {
+	return !box.GetSandboxProfile().GetAllowGpu()
+}
+
 // podUserDirTargets are the two directories in the pod's data volume the links
 // point at.
 func podUserDirTargets(dataVol string) (temp, cache string) {
@@ -166,6 +193,9 @@ func provisionPodUserDirs(dataVol string) error {
 // suffix (podUserDirLinksReady then reports false), which is the earlier
 // behaviour, never a failed spawn.
 func (r *Runtime) ensurePodUserDirLinks(box *runtimev1.PodBox) {
+	if !podWantsUserDirs(box) {
+		return
+	}
 	tempLink, cacheLink, ok := r.podUserDirLinks(box.GetPodId())
 	if !ok {
 		return
@@ -218,6 +248,9 @@ func ensureSymlink(link, target string) error {
 // at its targets right now. It reads, never writes, which is what keeps
 // containerEnv a pure environment builder.
 func (r *Runtime) podUserDirLinksReady(box *runtimev1.PodBox) (string, bool) {
+	if !podWantsUserDirs(box) {
+		return "", false
+	}
 	sfx, ok := r.podUserDirSuffix(box.GetPodId())
 	if !ok {
 		return "", false

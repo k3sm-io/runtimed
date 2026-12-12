@@ -625,7 +625,9 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	}
 	// The per-pod Darwin user dirs: the targets now, while no container exists
 	// to have planted anything in the data volume, then the links (userdirs.go).
-	if r.userDirs.on() {
+	// A GPU pod gets neither: Metal's out-of-process compiler cannot follow
+	// the pod's links, so it keeps the shared per-user trees.
+	if r.userDirs.on() && podWantsUserDirs(box) {
 		if err := provisionPodUserDirs(rootfs); err != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP, err
 		}
@@ -3747,7 +3749,11 @@ func (r *Runtime) containerEnv(box *runtimev1.PodBox, c *runtimev1.Container, ba
 	}
 	// The per-pod Darwin user dir suffix (userdirs.go): only while both links
 	// are in place, and only for a container that runs as the uid the links
-	// were made for. Runtime-owned: a spec value is dropped below.
+	// were made for. Runtime-owned: a spec value is dropped below. Never for
+	// a GPU pod (podUserDirLinksReady says so): on macOS 27.2 Metal compiles
+	// in MTLCompilerService, which cannot write through the pod's cache link,
+	// so a GPU pod keeps the shared per-user cache. With no suffix at the
+	// container root the shim's stickiness has nothing to re-add on exec.
 	if sfx, ok := r.podUserDirLinksReady(box); ok && r.containerRunsAsUserDirsUID(box, c) {
 		env = append(env, userDirSuffixEnv+"="+sfx)
 	}
