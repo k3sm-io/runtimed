@@ -26,6 +26,7 @@ import (
 	"testing"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
+	"k3sm.io/runtimed/internal/nativepolicy"
 )
 
 // Two manifests and their whole-artifact views, under the default work dir.
@@ -126,15 +127,32 @@ func TestArtifactViewReadOnlyNoExec(t *testing.T) {
 			t.Errorf("write deny on %s at %d, want one after the exec deny at %d", form, write, noexec)
 		}
 	}
-	// The write deny is the profile's last rule.
-	last := -1
+	// The write deny is the profile's last rule, followed only by the bundled-service
+	// deny (a mach-lookup rule, so it cannot re-open the view), which appears once.
+	serviceDeny := strings.TrimSuffix(nativepolicy.DenyBundledServices, "\n")
+	last, lastAny, denies := -1, -1, 0
 	for i, l := range lines {
 		if strings.HasPrefix(l, "(") {
-			last = i
+			lastAny = i
+			if l == serviceDeny {
+				denies++
+			} else {
+				last = i
+			}
 		}
 	}
-	if last != ruleIndex(lines, "(deny file-write*", view) {
-		t.Errorf("the last rule is %q, want the write deny on the view", lines[last])
+	if denies != 1 {
+		t.Errorf("the profile carries the bundled-service deny %d times, want exactly 1", denies)
+	}
+	if lastAny < 0 || lines[lastAny] != serviceDeny {
+		t.Errorf("the profile does not end with the bundled-service deny before the keystore denies")
+	}
+	if want := ruleIndex(lines, "(deny file-write*", view); last < 0 || last != want {
+		got := "no rule"
+		if last >= 0 {
+			got = strconv.Quote(lines[last])
+		}
+		t.Errorf("the last rule before the service deny is %s (line %d), want the write deny on the view (line %d)", got, last, want)
 	}
 	// Nothing grants the views root or the blob cache as a subtree.
 	for _, p := range []string{root, "/private" + root, blobs, "/private" + blobs} {

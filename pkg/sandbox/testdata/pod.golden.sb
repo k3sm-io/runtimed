@@ -158,6 +158,7 @@
   (literal "/private/var/lib/k3sm/pods")
   (literal "/private/var/lib/k3sm/pods/pod-abc123")
   )
+(deny mach-lookup (xpc-service-name-prefix ""))
 ;; KEYSTORE: every data-root name beginning keystore- and the whole
 ;; keystore-run and keystore-sock trees: no read, stat, existence test, write, create,
 ;; unlink, rename, hard link, connect or bind. LAST, so no allow above can re-open them.
