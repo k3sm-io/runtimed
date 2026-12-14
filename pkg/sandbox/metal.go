@@ -16,7 +16,11 @@ limitations under the License.
 
 package sandbox
 
-import "strings"
+import (
+	"strings"
+
+	"k3sm.io/runtimed/internal/nativepolicy"
+)
 
 // metalUserClientClasses is the ENTIRE Metal/GPU delta a confined pod needs over
 // the default-deny profile: the two IOKit USER-CLIENT classes a Metal device open
@@ -48,7 +52,9 @@ import "strings"
 // absent: no (allow mach-lookup (global-name "com.apple.MTLCompilerService")), no
 // (allow iokit-get-properties), no /private/var/db/CVMS read, and NO shader-cache
 // write allow at all. That last one matters most: the profile's core invariant, no
-// file-write* outside the pod's own data volume, stays intact.
+// file-write* outside the pod's own data volume, stays intact. The one Mach rule a
+// GPU pod does carry is metalCompilerServiceAllow, and it is not part of this
+// stanza: see there.
 //
 // Where Metal compiles changed between releases, and the reasoning above was first
 // measured on the older one. On macOS 26 the Metal front end compiled in-process
@@ -95,8 +101,9 @@ func buildMetalStanza() string {
 	var b strings.Builder
 	b.WriteString(";; gpu: Metal device access (allow_gpu) — the two exact IOKit\n")
 	b.WriteString(";; user-client classes a Metal device open requires. Family-independent\n")
-	b.WriteString(";; and lab-derived by ablation; no mach-lookup, no iokit-get-properties,\n")
-	b.WriteString(";; no CVMS read, and NO shader-cache write are needed or granted.\n")
+	b.WriteString(";; and lab-derived by ablation; no iokit-get-properties, no CVMS read,\n")
+	b.WriteString(";; and NO shader-cache write are needed or granted. The compiler service\n")
+	b.WriteString(";; lookup is re-allowed after the bundled-service deny, below.\n")
 	b.WriteString("(allow iokit-open\n")
 	for i, class := range metalUserClientClasses {
 		b.WriteString("  (iokit-registry-entry-class \"" + class + "\")")
@@ -107,6 +114,25 @@ func buildMetalStanza() string {
 	}
 	return b.String()
 }
+
+// metalCompilerServiceAllow re-allows the one bundled XPC service a Metal library
+// build needs on macOS 27.x, where the compile runs out of process in
+// MTLCompilerService (Metal.framework's bundled service, bundle identifier
+// com.apple.MTLCompilerService). system.sb allows every bundled-service lookup and
+// the generator denies them all (nativepolicy.DenyBundledServices); without this
+// line newLibraryWithSource fails with "Unable to reach MTLCompilerService ...
+// error 159 - Sandbox restriction". Measured on macOS 27.2 with sandbox-exec: the
+// deny alone fails the compile, the deny followed by this line compiles.
+//
+// Generate emits it only for allow_gpu pods, AFTER the generic deny (SBPL is
+// last-match-wins) and before the keystore denies. It names one service by exact
+// xpc-service-name, never a prefix and never a global-name; a non-GPU pod gets
+// nothing, so its bundled-service lookups all stay denied.
+//
+// The rule line itself is nativepolicy.MetalCompilerServiceAllow, the one later
+// mach-lookup allow nativepolicy.ForApplication accepts without appending the deny again.
+const metalCompilerServiceAllow = ";; gpu: the Metal compiler service (allow_gpu only), after the deny above.\n" +
+	nativepolicy.MetalCompilerServiceAllow
 
 // The metalReason tokens a probe reports on MetalStatus.Reason. They are MACHINE
 // tokens — an operator greps them and a future consumer may branch on them — so

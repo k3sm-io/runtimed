@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
+	"k3sm.io/runtimed/internal/nativepolicy"
 )
 
 // xcodeDevDir is the canonical DEVELOPER_DIR the fixtures render from — the value
@@ -149,6 +150,11 @@ func TestXcodeToolchainStanzaShape(t *testing.T) {
 	// Contents, or on the developer dir itself, and none of the IDE-only trees the
 	// ablation dropped.
 	t.Run("no-bundle-wide-grant", func(t *testing.T) {
+		// Ignore only the bundled-service deny and, because this fixture also sets
+		// allow_gpu, the one exact Metal compiler service re-allow after it; every
+		// other Mach lookup still trips the scope check.
+		rules := strings.ReplaceAll(rules, nativepolicy.DenyBundledServices, "")
+		rules = strings.Replace(rules, "(allow mach-lookup (xpc-service-name \"com.apple.MTLCompilerService\"))\n", "", 1)
 		for _, banned := range []string{
 			`(subpath "` + bundle + `")`,
 			`(subpath "` + bundle + `/Contents")`,
@@ -612,7 +618,7 @@ func TestXcodeToolchainGrantReachesTheToolchain(t *testing.T) {
 	})
 }
 
-// TestXcodeGrantNoMachLookupWhenCombined pins the second of the two invariants
+// TestXcodeGrantOnlyExactMachLookupsWhenCombined pins the second of the two invariants
 // the documented ceiling rests on, at the level where it can actually break.
 //
 // The first invariant — /Users stays denied — is asserted per-member by
@@ -625,7 +631,7 @@ func TestXcodeToolchainGrantReachesTheToolchain(t *testing.T) {
 // cannot break it. The failure mode is COMPOSITIONAL: some other opt-in grows a
 // broader mach-lookup, and a pod that sets both fields silently acquires it. So
 // the case that matters is every combination of the widening opt-ins at once.
-func TestXcodeGrantNoMachLookupWhenCombined(t *testing.T) {
+func TestXcodeGrantOnlyExactMachLookupsWhenCombined(t *testing.T) {
 	// The exact global-names the generator is allowed to reach today. A new one
 	// belongs in this list only alongside an argument about the ceiling above.
 	allowed := map[string]bool{
@@ -668,6 +674,18 @@ func TestXcodeGrantNoMachLookupWhenCombined(t *testing.T) {
 				for _, m := range regexp.MustCompile(`\(global-name "([^"]+)"\)`).FindAllStringSubmatch(line, -1) {
 					if !allowed[m[1]] {
 						t.Errorf("profile grants mach-lookup to %q alongside the toolchain grant; the documented ceiling depends on no such service being reachable", m[1])
+					}
+				}
+				// Bundled XPC services: the only lookup allowed is the exact Metal
+				// compiler service, and only when the pod asked for the GPU.
+				if strings.HasPrefix(strings.TrimSpace(line), "(allow") {
+					if strings.Contains(line, "xpc-service-name-prefix") {
+						t.Errorf("profile allows a bundled-service PREFIX alongside the toolchain grant: %q", strings.TrimSpace(line))
+					}
+					for _, m := range regexp.MustCompile(`\(xpc-service-name "([^"]+)"\)`).FindAllStringSubmatch(line, -1) {
+						if m[1] != "com.apple.MTLCompilerService" || !tc.sp.GetAllowGpu() {
+							t.Errorf("profile allows bundled service %q alongside the toolchain grant (allow_gpu=%v)", m[1], tc.sp.GetAllowGpu())
+						}
 					}
 				}
 			}

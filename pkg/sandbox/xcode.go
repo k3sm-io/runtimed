@@ -140,14 +140,17 @@ package sandbox
 // That ceiling rests on TWO invariants, and the second is easy to lose track of
 // because it lives in another file. The first is that /Users stays a protected
 // deny. The second is that no profile carrying this grant ever gains a
-// mach-lookup that resolves to a system service: today the only mach-lookup the
-// generator emits anywhere is network.go's pair of exact (global-name …) rules
-// for mDNSResponder, so even a pod that asks for both AllowNetwork and this
+// mach-lookup that resolves to a system service: today the only mach-lookup allows
+// the generator emits anywhere are network.go's pair of exact (global-name …) rules
+// for mDNSResponder and, for an allow_gpu pod, metal.go's one exact
+// (xpc-service-name "com.apple.MTLCompilerService") re-allow after the deny on
+// every bundled service, so even a pod that asks for AllowNetwork, AllowGpu and this
 // field cannot reach tccd, launchservicesd or coreservicesd. The same invariant
 // is what keeps the Apple-private entitlements on some of the granted content
-// inert (see writeXcodeHelperCarve). TestXcodeGrantNoMachLookupWhenCombined
+// inert (see writeXcodeHelperCarve). TestXcodeGrantOnlyExactMachLookupsWhenCombined
 // pins it at the Generate level, where the composition actually happens, rather
-// than only over this stanza in isolation.
+// than only over this stanza in isolation. Bundled service lookups are denied for
+// toolchain pods too; an `xcodebuild build` under that deny is not yet measured.
 //
 //   - Anything EXECUTABLE that was not already executable. This is worth stating
 //     because the natural inference is wrong: file-read* and process-exec* are

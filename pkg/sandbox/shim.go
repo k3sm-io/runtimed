@@ -135,7 +135,7 @@ func ShimProfile(podProfile string, g ShimGrant) (string, error) {
 	if !strings.HasSuffix(podProfile, "\n") {
 		b.WriteString("\n")
 	}
-	b.WriteString(";; SHIM GRANT — the resident shim's own dir (read only), emitted LAST.\n")
+	b.WriteString(";; SHIM GRANT — the resident shim's own dir (read only), after the pod profile.\n")
 	b.WriteString("(allow file-read*\n")
 	writeFirmlinkSubpaths(&b, []string{g.Dir})
 	b.WriteString("  )\n")

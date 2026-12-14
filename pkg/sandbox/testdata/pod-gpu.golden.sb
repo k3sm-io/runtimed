@@ -44,8 +44,9 @@
 ;; network: default-deny (no allow-network).
 ;; gpu: Metal device access (allow_gpu) — the two exact IOKit
 ;; user-client classes a Metal device open requires. Family-independent
-;; and lab-derived by ablation; no mach-lookup, no iokit-get-properties,
-;; no CVMS read, and NO shader-cache write are needed or granted.
+;; and lab-derived by ablation; no iokit-get-properties, no CVMS read,
+;; and NO shader-cache write are needed or granted. The compiler service
+;; lookup is re-allowed after the bundled-service deny, below.
 (allow iokit-open
   (iokit-registry-entry-class "AGXDeviceUserClient")
   (iokit-registry-entry-class "IOSurfaceRootUserClient"))
@@ -156,6 +157,9 @@
   (literal "/private/var/lib/k3sm/pods")
   (literal "/private/var/lib/k3sm/pods/pod-gpu123")
   )
+(deny mach-lookup (xpc-service-name-prefix ""))
+;; gpu: the Metal compiler service (allow_gpu only), after the deny above.
+(allow mach-lookup (xpc-service-name "com.apple.MTLCompilerService"))
 ;; KEYSTORE: every data-root name beginning keystore- and the whole
 ;; keystore-run and keystore-sock trees: no read, stat, existence test, write, create,
 ;; unlink, rename, hard link, connect or bind. LAST, so no allow above can re-open them.
