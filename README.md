@@ -126,6 +126,10 @@ never talks to the control plane directly.
 ### `internal/` and `shim/`
 
 - **`internal/execshim`**: the core of the `k3sm-execshim` helper's modes.
+- **`internal/nativepolicy`**: the bundled-service restriction every native Seatbelt profile
+  carries when it is applied: the deny on bundled XPC services, the one Metal compiler service
+  re-allow for GPU pods, and the check that appends the deny to a profile stored by an older
+  daemon.
 - **`internal/spicanary`**: the symbol canary for the private Darwin interfaces.
 - **`internal/wasmcanary`**: the decision core of a build-time canary over the wasmtime archive
   the wasm host will link.
