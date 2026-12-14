@@ -150,7 +150,8 @@ package sandbox
 // inert (see writeXcodeHelperCarve). TestXcodeGrantOnlyExactMachLookupsWhenCombined
 // pins it at the Generate level, where the composition actually happens, rather
 // than only over this stanza in isolation. Bundled service lookups are denied for
-// toolchain pods too; an `xcodebuild build` under that deny is not yet measured.
+// toolchain pods too; an `xcodebuild build` of an app project has been measured under
+// that deny on macOS 27.2 and succeeds.
 //
 //   - Anything EXECUTABLE that was not already executable. This is worth stating
 //     because the natural inference is wrong: file-read* and process-exec* are

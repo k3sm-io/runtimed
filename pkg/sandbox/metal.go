@@ -52,9 +52,9 @@ import (
 // absent: no (allow mach-lookup (global-name "com.apple.MTLCompilerService")), no
 // (allow iokit-get-properties), no /private/var/db/CVMS read, and NO shader-cache
 // write allow at all. That last one matters most: the profile's core invariant, no
-// file-write* outside the pod's own data volume, stays intact. The one Mach rule a
-// GPU pod does carry is metalCompilerServiceAllow, and it is not part of this
-// stanza: see there.
+// file-write* outside the pod's own data volume, stays intact. The only Mach rule the
+// GPU grant adds is `metalCompilerServiceAllow`, and it is not part of this stanza:
+// see there.
 //
 // Where Metal compiles changed between releases, and the reasoning above was first
 // measured on the older one. On macOS 26 the Metal front end compiled in-process
