@@ -543,10 +543,11 @@ func TestOpenVMHostLogTruncatesAtSpawnOnly(t *testing.T) {
 }
 
 // TestProbeUnadoptedHelperFailsClosed pins the doubt UnadoptedHelper hides: a
-// reap store, or any record in it, that cannot be read may name the pod's live
-// helper (records are named by process group), so ProbeUnadoptedHelper reports
-// it as ErrVMRecordsUnreadable rather than as "none runs", while a helper it
-// can see is still reported running. UnadoptedHelper keeps answering false.
+// reap store, or any record in it, that cannot be read or parsed may name the
+// pod's live helper (records are named by process group), so
+// ProbeUnadoptedHelper reports it as ErrVMRecordsUnreadable rather than as
+// "none runs", while a helper it can see is still reported running.
+// UnadoptedHelper keeps answering false.
 func TestProbeUnadoptedHelperFailsClosed(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -561,6 +562,12 @@ func TestProbeUnadoptedHelperFailsClosed(t *testing.T) {
 			rec := w.record(t, adoptableRecord(932))
 			return rec.PodID, filepath.Join(w.root, VMReapSubdir, "932.json")
 		}, false, true},
+		{"an unparseable record", func(t *testing.T, w *adoptWorld) (string, string) {
+			if err := os.WriteFile(filepath.Join(w.root, VMReapSubdir, "935.json"), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "pod935", ""
+		}, false, true},
 		{"a live helper beside an unreadable record", func(t *testing.T, w *adoptWorld) (string, string) {
 			w.record(t, adoptableRecord(933))
 			rec := w.record(t, adoptableRecord(934))
@@ -571,10 +578,12 @@ func TestProbeUnadoptedHelperFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newAdoptWorld(t)
 			podID, lock := tc.plant(t, w)
-			if err := os.Chmod(lock, 0o000); err != nil {
-				t.Fatal(err)
+			if lock != "" {
+				if err := os.Chmod(lock, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(lock, 0o700) })
 			}
-			t.Cleanup(func() { _ = os.Chmod(lock, 0o700) })
 			b := w.backend()
 
 			_, running, err := b.ProbeUnadoptedHelper(podID)

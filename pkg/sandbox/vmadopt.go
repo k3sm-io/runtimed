@@ -530,13 +530,14 @@ func (b *VMBackend) UnadoptedHelper(podID string) (int, bool) {
 }
 
 // ErrVMRecordsUnreadable is returned by ProbeUnadoptedHelper when the vm reap
-// store, or a record in it, cannot be read: an unread record may be the pod's
-// live helper, so whether one runs cannot be told.
+// store, or a record in it, cannot be read or parsed: such a record may be the
+// pod's live helper, so whether one runs cannot be told. The startup sweep
+// removes unparseable records, which ends that doubt.
 var ErrVMRecordsUnreadable = errors.New("sandbox: the vm reap store cannot be read")
 
 // ProbeUnadoptedHelper is UnadoptedHelper for a caller that acts destructively
 // on a "no": a helper found running is reported as UnadoptedHelper reports
-// it, and otherwise a store or any record it could not read is an error
+// it, and otherwise a store or any record it could not read or parse is an error
 // wrapping ErrVMRecordsUnreadable, never a "no"; the error names the store's
 // path. Records are named by process group, not by pod, so any unread record
 // may be podID's.
@@ -547,7 +548,7 @@ func (b *VMBackend) ProbeUnadoptedHelper(podID string) (int, bool, error) {
 	if live {
 		return 0, false, nil
 	}
-	records, _, unreadable, err := b.readVMProcRecords()
+	records, quarantine, unreadable, err := b.readVMProcRecords()
 	if err != nil {
 		return 0, false, fmt.Errorf("%w: %w", ErrVMRecordsUnreadable, err)
 	}
@@ -556,8 +557,9 @@ func (b *VMBackend) ProbeUnadoptedHelper(podID string) (int, bool, error) {
 			return r.Pgid, true, nil
 		}
 	}
-	if unreadable > 0 {
-		return 0, false, fmt.Errorf("%w: %d record(s) in %s could not be read", ErrVMRecordsUnreadable, unreadable, b.vmReapRoot())
+	if unreadable > 0 || len(quarantine) > 0 {
+		return 0, false, fmt.Errorf("%w: %d record(s) in %s could not be read and %d could not be parsed",
+			ErrVMRecordsUnreadable, unreadable, b.vmReapRoot(), len(quarantine))
 	}
 	return 0, false, nil
 }
