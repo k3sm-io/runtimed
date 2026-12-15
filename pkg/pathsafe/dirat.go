@@ -99,8 +99,20 @@ func openChildDir(dirfd int, name string, create bool, mode uint32) (int, error)
 // removal may go, counting name itself as 1, and must be positive; Entries is
 // how many entries (files, links and directories, name included) it may
 // remove, 0 for no bound.
+//
+// Unlock lets the removal take a tree its owner made read-only, which a
+// process that is not root otherwise cannot empty: each directory is given
+// owner rwx before its entries are removed, and the user immutable and
+// append-only flags are cleared from a directory and from a regular file with
+// a single link. Every change goes through a descriptor opened with
+// O_NOFOLLOW, or, for a directory that cannot be opened, through fchmodat
+// with AT_SYMLINK_NOFOLLOW, so it never reaches through a link. A file with a
+// second link keeps its flags, since the other link may be outside the tree;
+// its unlink then fails and is reported. Unlocking is best effort: a change
+// the kernel refuses is left to the removal that follows to report.
 type TreeBounds struct {
 	Depth, Entries int
+	Unlock         bool
 }
 
 // ErrTreeTooLarge is returned by RemoveTreeAt when the tree passes its
@@ -152,7 +164,7 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 			return fmt.Errorf("remove %s: %w", strings.Join(path, "/"), err)
 		}
 		leaf := path[len(path)-1]
-		sub, done, err := removeStep(pfd, leaf, count)
+		sub, done, err := removeStep(pfd, leaf, b.Unlock, count)
 		unix.Close(pfd)
 		if err != nil {
 			return fmt.Errorf("remove %s: %w", strings.Join(path, "/"), err)
@@ -175,8 +187,8 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 // removeBatch of its non-directory entries unlinked and returns its first
 // subdirectory to descend into, or, empty, is removed itself (done).
 // Every removal, and every entry found gone, is counted, so each step that
-// does not descend counts at least once.
-func removeStep(pfd int, leaf string, count func() error) (sub string, done bool, err error) {
+// does not descend counts at least once. unlock is TreeBounds.Unlock.
+func removeStep(pfd int, leaf string, unlock bool, count func() error) (sub string, done bool, err error) {
 	var st unix.Stat_t
 	if err := unix.Fstatat(pfd, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -188,12 +200,15 @@ func removeStep(pfd int, leaf string, count func() error) (sub string, done bool
 		if err := count(); err != nil {
 			return "", false, err
 		}
+		if unlock {
+			unlockFile(pfd, leaf, &st)
+		}
 		if err := unix.Unlinkat(pfd, leaf, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return "", false, err
 		}
 		return "", true, nil
 	}
-	fd, err := unix.Openat(pfd, leaf, DirFlags, 0)
+	fd, err := openDirForRemoval(pfd, leaf, unlock)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "", true, count()
@@ -227,6 +242,9 @@ func removeStep(pfd int, leaf string, count func() error) (sub string, done bool
 			d.Close()
 			return "", false, err
 		}
+		if unlock {
+			unlockFile(fd, n, &cst)
+		}
 		if err := unix.Unlinkat(fd, n, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			d.Close()
 			return "", false, err
@@ -243,6 +261,74 @@ func removeStep(pfd int, leaf string, count func() error) (sub string, done bool
 		return "", false, err
 	}
 	return "", true, nil
+}
+
+// userLockFlags are the file flags an owner may set that stop an entry, or
+// the entries of a directory, from being removed: uchg and uappnd.
+const userLockFlags = unix.UF_IMMUTABLE | unix.UF_APPEND
+
+// ownerRWX is the permission a directory needs for its owner to list,
+// search and empty it.
+const ownerRWX = 0o700
+
+// openDirForRemoval opens the directory leaf under pfd for RemoveTreeAt.
+// With unlock set, a directory that cannot be opened for lack of permission
+// is given owner rwx through fchmodat with AT_SYMLINK_NOFOLLOW (a link put in
+// its place is changed itself, never its target) and opened again, and the
+// opened directory is unlocked through its descriptor (unlockDir).
+func openDirForRemoval(pfd int, leaf string, unlock bool) (int, error) {
+	fd, err := unix.Openat(pfd, leaf, DirFlags, 0)
+	if !unlock {
+		return fd, err
+	}
+	if errors.Is(err, unix.EACCES) {
+		if unix.Fchmodat(pfd, leaf, ownerRWX, unix.AT_SYMLINK_NOFOLLOW) == nil {
+			fd, err = unix.Openat(pfd, leaf, DirFlags, 0)
+		}
+	}
+	if err != nil {
+		return -1, err
+	}
+	unlockDir(fd)
+	return fd, nil
+}
+
+// unlockDir clears the user lock flags of the open directory fd and gives
+// its owner rwx, so its entries can be removed. Best effort: a refused change
+// surfaces as the removal's own error.
+func unlockDir(fd int) {
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil {
+		return
+	}
+	if st.Flags&userLockFlags != 0 {
+		_ = unix.Fchflags(fd, int(st.Flags&^userLockFlags)) // best effort, see above
+	}
+	if mode := uint32(st.Mode); mode&ownerRWX != ownerRWX {
+		_ = unix.Fchmod(fd, mode&0o7777|ownerRWX) // best effort, see above
+	}
+}
+
+// unlockFile clears the user lock flags of name under dirfd, which st (its
+// Fstatat without following) describes, so it can be unlinked. Only a regular
+// file with a single link is changed, through a descriptor opened with
+// O_NOFOLLOW and checked to be the same file st describes: a second link may
+// be outside the tree, and its flags are not this removal's to clear. Best
+// effort: a file left locked fails its unlink, which reports it.
+func unlockFile(dirfd int, name string, st *unix.Stat_t) {
+	if st.Flags&userLockFlags == 0 || uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+		return
+	}
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer unix.Close(fd)
+	var fst unix.Stat_t
+	if unix.Fstat(fd, &fst) != nil || fst.Dev != st.Dev || fst.Ino != st.Ino || fst.Nlink != 1 {
+		return
+	}
+	_ = unix.Fchflags(fd, int(fst.Flags&^userLockFlags)) // best effort, see above
 }
 
 // openPathAt opens the directory reached from dirfd through names, each
