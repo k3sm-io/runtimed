@@ -19,10 +19,12 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -293,20 +295,28 @@ func TestCreateVMPodRefusedOnUnreadableVMStore(t *testing.T) {
 	}
 }
 
+// reportLine is the startup pod dir report's summary, as the text handler
+// writes it.
+var reportLine = regexp.MustCompile(` unheld=(\d+) first=(\S*) skipped=(\d+)`)
+
 // TestStartupSweepKeepsStalePodDirs pins that the startup pass over the pods
 // root only reports: at startup an untracked dir may be a pod the node is
 // about to re-create in place, emptyDir data included, so it counts the dirs
-// podUntracked accepts and removes nothing, stale or not. A link entry, its
-// target, a dot-entry and a name that is no pod id are neither removed nor
-// counted as stale, and the pass stands down while a create is in flight.
+// podUntracked accepts, names the first reportedPodDirNames of them, and
+// removes nothing. A link entry, its target, a dot-entry and a name that is no
+// pod id are neither removed nor counted, and the pass stands down while a
+// create is in flight.
 func TestStartupSweepKeepsStalePodDirs(t *testing.T) {
 	cases := []struct {
-		name     string
-		creating bool
-		wantLog  string
+		name      string
+		creating  bool
+		extra     int // more unheld dirs, named after pod-stale
+		wantTotal string
+		wantNames int
 	}{
-		{"reports the stale dir", false, " stale=1 skipped="},
-		{"stands down beside an in-flight create", true, "startup stale pod dir report skipped: a pod create is in flight"},
+		{"reports the unheld dir", false, 0, "1", 1},
+		{"names at most twenty", false, 24, "25", reportedPodDirNames},
+		{"stands down beside an in-flight create", true, 0, "", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -328,6 +338,9 @@ func TestStartupSweepKeepsStalePodDirs(t *testing.T) {
 			mustMkdir(t, dot)
 			mustMkdir(t, notPod)
 			keep := []string{stale, live, link, filepath.Join(target, "kept"), dot, notPod}
+			for i := range tc.extra {
+				keep = append(keep, rt.cache.PodDir(putUntrackedPodDir(t, rt, fmt.Sprintf("pod-x%02d", i))))
+			}
 			if tc.creating {
 				creating := rt.cache.PodDir(putUntrackedPodDir(t, rt, "pod-new"))
 				rt.mu.Lock()
@@ -347,8 +360,31 @@ func TestStartupSweepKeepsStalePodDirs(t *testing.T) {
 			if fi, err := os.Lstat(link); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
 				t.Errorf("the link entry = %v (err %v), want it kept as a link", fi, err)
 			}
-			if !strings.Contains(logs.String(), tc.wantLog) {
-				t.Errorf("startup log lacks %q:\n%s", tc.wantLog, logs.String())
+			out := logs.String()
+			if tc.creating {
+				if !strings.Contains(out, "startup pod dir report skipped: a pod create is in flight") || reportLine.MatchString(out) {
+					t.Errorf("the report did not stand down beside an in-flight create:\n%s", out)
+				}
+				return
+			}
+			m := reportLine.FindStringSubmatch(out)
+			if m == nil {
+				t.Fatalf("startup log lacks the pod dir report:\n%s", out)
+			}
+			if !strings.Contains(out, "pod dirs no pod holds yet, an upper bound") || strings.Contains(out, " stale=") {
+				t.Errorf("the report does not present its count as an upper bound:\n%s", out)
+			}
+			if m[1] != tc.wantTotal {
+				t.Errorf("unheld = %s, want %s", m[1], tc.wantTotal)
+			}
+			names := strings.Split(m[2], ",")
+			if len(names) != tc.wantNames || names[0] != "pod-stale" {
+				t.Errorf("first = %q, want %d names starting with pod-stale", m[2], tc.wantNames)
+			}
+			for _, n := range names {
+				if n == "pod-live" || n == "pod-link" || strings.HasPrefix(n, ".") || n == "Not_A_Pod" {
+					t.Errorf("the report names %q, which is not an unheld pod dir", n)
+				}
 			}
 		})
 	}

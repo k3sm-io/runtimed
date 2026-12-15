@@ -63,7 +63,7 @@ func removePodTree(podsRoot, dir string) error {
 
 // removePodDirOrWarn removes podID's dir and logs a failure with the dir's
 // path and the error. A dir it could not remove stays on disk, and the
-// startup report (reportStalePodDirs) counts it.
+// startup report (reportUnheldPodDirs) counts it.
 func (r *Runtime) removePodDirOrWarn(podID string) {
 	if err := r.removePodDir(podID); err != nil {
 		path, _ := r.podDir(podID)
@@ -109,48 +109,58 @@ func (r *Runtime) removeUntrackedPodDir(podID string) {
 	r.removePodDirOrWarn(podID)
 }
 
-// reportStalePodDirs counts, once at startup, the pod dirs under the pods
-// root that podUntracked accepts, and logs one summary line. It removes
-// nothing. At startup an untracked dir is not proof that its pod is gone: a
-// pod whose attach failed is re-created by the node in its existing dir,
-// emptyDir data included, so only DeletePod, which names a pod being deleted,
-// removes a dir (removeUntrackedPodDir). The count shows the operator how
-// many dirs no pod here holds, to list and decide on.
+// reportedPodDirNames is how many of the dirs reportUnheldPodDirs counts it
+// also names, so the operator has a list without a line per dir.
+const reportedPodDirNames = 20
+
+// reportUnheldPodDirs counts, once at startup, the pod dirs under the pods
+// root that podUntracked accepts, and logs one Info line with the total, the
+// first reportedPodDirNames of their names (the pod UIDs, in name order) and
+// how many entries it skipped. It removes nothing.
+//
+// The count is an upper bound on the leaked dirs, not a list of them: at
+// startup an untracked dir is not proof that its pod is gone, because a pod
+// whose attach failed is re-created by the node in its existing dir, emptyDir
+// data included, and such a pod is counted. Only DeletePod, which names a pod
+// being deleted, removes a dir (removeUntrackedPodDir).
 //
 // It is skipped while a create is in flight, as sweepExposures is: that create
 // may be building a dir the registry does not yet name.
-func (r *Runtime) reportStalePodDirs() {
+func (r *Runtime) reportUnheldPodDirs() {
 	r.mu.Lock()
 	creating := len(r.creating) > 0
 	r.mu.Unlock()
 	if creating {
-		r.log.Info("startup stale pod dir report skipped: a pod create is in flight")
+		r.log.Info("startup pod dir report skipped: a pod create is in flight")
 		return
 	}
 	root := r.cache.PodsRoot()
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
-			r.log.Warn("startup stale pod dir report", "root", root, "err", err)
+			r.log.Warn("startup pod dir report", "root", root, "err", err)
 		}
 		return
 	}
-	stale, skipped := 0, 0
+	var names []string
+	unheld, skipped := 0, 0
 	for _, e := range entries {
-		if r.stalePodDir(root, e.Name()) {
-			stale++
-		} else {
+		if !r.unheldPodDir(root, e.Name()) {
 			skipped++
+			continue
+		}
+		if unheld++; len(names) < reportedPodDirNames {
+			names = append(names, e.Name())
 		}
 	}
-	r.log.Info("startup stale pod dir report: dirs no pod here holds, kept until DeletePod or the operator removes them",
-		"root", root, "stale", stale, "skipped", skipped)
+	r.log.Info("startup pod dir report: pod dirs no pod holds yet, an upper bound on leaked dirs (a pod the node re-creates after a failed attach is counted); none is removed",
+		"root", root, "unheld", unheld, "first", strings.Join(names, ","), "skipped", skipped)
 }
 
-// stalePodDir reports whether name under root is a pod dir podUntracked
+// unheldPodDir reports whether name under root is a pod dir podUntracked
 // accepts: not a dot-name (.Spotlight-V100 and the like), a valid pod id, a
 // real directory (a link is never one), and provably held by nothing here.
-func (r *Runtime) stalePodDir(root, name string) bool {
+func (r *Runtime) unheldPodDir(root, name string) bool {
 	if strings.HasPrefix(name, ".") {
 		return false
 	}
