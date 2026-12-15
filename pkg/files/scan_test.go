@@ -18,6 +18,7 @@ package files
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,6 +133,9 @@ func TestScanClassifiesPodRoots(t *testing.T) {
 	if rep.Skipped != 3 {
 		t.Errorf("skipped = %d, want 3 (the dot-entry, the non-UID name, the symlink)", rep.Skipped)
 	}
+	if rep.PodRootsNotExamined != "" {
+		t.Errorf("podRootsNotExamined = %q, want the pods root listed", rep.PodRootsNotExamined)
+	}
 	if rep.Truncated || rep.Unreadable != 0 || rep.CrossDevice != 0 {
 		t.Errorf("truncated %v unreadable %d crossDevice %d, want none", rep.Truncated, rep.Unreadable, rep.CrossDevice)
 	}
@@ -214,4 +218,109 @@ func TestScanMissingPodsRoot(t *testing.T) {
 	if len(rep.PodRoots) != 0 || rep.Usage(ClassOther).Bytes != 4 || rep.Truncated {
 		t.Errorf("report = %+v, want no pod roots and 4 bytes of other", rep)
 	}
+}
+
+// TestAddSaturates proves byte sums stop at math.MaxInt64 instead of
+// wrapping, and that a negative operand counts as zero.
+func TestAddSaturates(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		a, b, want int64
+	}{
+		{1, 2, 3},
+		{math.MaxInt64 - 1, 1, math.MaxInt64},
+		{math.MaxInt64 - 1, 2, math.MaxInt64},
+		{1 << 62, 1 << 62, math.MaxInt64},
+		{math.MaxInt64, math.MaxInt64, math.MaxInt64},
+		{-5, 7, 7},
+	}
+	for _, c := range cases {
+		if got := addSat(c.a, c.b); got != c.want {
+			t.Errorf("addSat(%d, %d) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
+// TestScanSaturatesHugeSparseFiles proves two sparse files whose sizes sum
+// past 2^63 saturate the pod record and the class instead of wrapping
+// negative.
+func TestScanSaturatesHugeSparseFiles(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	pod := filepath.Join(root, image.PodsSubdir, "0b1e6a2c-1111-4c3e-9a55-000000000001")
+	if err := os.MkdirAll(pod, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		f, err := os.Create(filepath.Join(pod, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		terr := f.Truncate(1 << 62)
+		_ = f.Close() // nothing was written; the size is all that matters
+		if terr != nil {
+			t.Skipf("this volume cannot hold a sparse 2^62-byte file: %v", terr)
+		}
+	}
+	rep, err := Scan(root, Options{})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(rep.PodRoots) != 1 || rep.PodRoots[0].Bytes != math.MaxInt64 {
+		t.Errorf("pod roots = %+v, want one at math.MaxInt64", rep.PodRoots)
+	}
+	if got := rep.Usage(ClassPodRoot).Bytes; got != math.MaxInt64 {
+		t.Errorf("pod-root bytes = %d, want math.MaxInt64", got)
+	}
+}
+
+// TestScanReportsPodsRootNotExamined proves a pods root that cannot be
+// listed is reported as not examined rather than as zero pod roots, while a
+// missing one is an ordinary empty listing.
+func TestScanReportsPodsRootNotExamined(t *testing.T) {
+	t.Parallel()
+
+	t.Run("symlink", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		root := filepath.Join(base, "data")
+		writeSized(t, filepath.Join(base, "elsewhere", "0b1e6a2c-1111-4c3e-9a55-000000000001", "f"), 1)
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(base, "elsewhere"), filepath.Join(root, image.PodsSubdir)); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := Scan(root, Options{})
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if rep.PodRootsNotExamined == "" || len(rep.PodRoots) != 0 {
+			t.Errorf("report = %+v, want the pods root not examined and no records", rep)
+		}
+	})
+
+	t.Run("file", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeSized(t, filepath.Join(root, image.PodsSubdir), 3)
+		rep, err := Scan(root, Options{})
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if rep.PodRootsNotExamined == "" {
+			t.Error("a file at the pods root was reported as examined")
+		}
+	})
+
+	t.Run("missing", func(t *testing.T) {
+		t.Parallel()
+		rep, err := Scan(t.TempDir(), Options{})
+		if err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		if rep.PodRootsNotExamined != "" {
+			t.Errorf("podRootsNotExamined = %q, want empty for a missing pods root", rep.PodRootsNotExamined)
+		}
+	})
 }

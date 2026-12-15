@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -161,6 +162,13 @@ type Report struct {
 	CrossDevice int `json:"crossDevice"`
 	// Unreadable counts entries that could not be examined or opened.
 	Unreadable int `json:"unreadable"`
+	// PodRootsNotExamined is set, with the reason, when the pods root exists
+	// but could not be listed: it is on another device, it is not a
+	// directory, or it could not be opened or read. PodRoots is then empty
+	// because nothing was looked at, not because there are no pod roots, and
+	// a caller must not read it as a count. Empty means the pods root was
+	// listed, or does not exist.
+	PodRootsNotExamined string `json:"podRootsNotExamined,omitempty"`
 	// Truncated says the walk stopped early or skipped too-deep trees, so
 	// every total is a lower bound. TruncatedReason says which bound hit.
 	Truncated       bool   `json:"truncated"`
@@ -257,9 +265,10 @@ func Scan(root string, opts Options) (Report, error) {
 	// get the budget before anything else does.
 	var pst unix.Stat_t
 	if err := unix.Fstatat(rfd, image.PodsSubdir, &pst, unix.AT_SYMLINK_NOFOLLOW); err == nil {
-		rep.PodRoots, rep.Skipped = w.scanPods(rfd, &pst, dev, tallies[ClassPodRoot])
+		rep.PodRoots, rep.Skipped, rep.PodRootsNotExamined = w.scanPods(rfd, &pst, dev, tallies[ClassPodRoot])
 	} else if !errors.Is(err, unix.ENOENT) {
 		w.unreadable++
+		rep.PodRootsNotExamined = "the pods root could not be examined"
 	}
 
 	// Then every other name under the root, by class.
@@ -296,20 +305,22 @@ func Scan(root string, opts Options) (Report, error) {
 // scanPods lists the pods root (pst, the entry named image.PodsSubdir in
 // rfd) and measures each valid pod directory. Every name is read before any
 // pod is measured, so a scan that runs out of budget still lists every pod
-// root it saw, with Complete false.
-func (w *walker) scanPods(rfd int, pst *unix.Stat_t, dev uint64, class *tally) ([]PodRoot, int) {
+// root it saw, with Complete false. The third result is the reason the pods
+// root was not listed, or empty when it was.
+func (w *walker) scanPods(rfd int, pst *unix.Stat_t, dev uint64, class *tally) ([]PodRoot, int, string) {
 	w.entries++
 	class.entries++
-	if pst.Mode&unix.S_IFMT != unix.S_IFDIR || uint64(pst.Dev) != dev {
-		// A symlink or a file where the pods root belongs, or a mount.
-		if pst.Mode&unix.S_IFMT == unix.S_IFDIR {
-			w.crossDevice++
-		}
-		return nil, 0
+	if pst.Mode&unix.S_IFMT != unix.S_IFDIR {
+		// A symlink or a file where the pods root belongs.
+		return nil, 0, "the pods root is not a directory"
+	}
+	if uint64(pst.Dev) != dev {
+		w.crossDevice++
+		return nil, 0, "the pods root is on another device"
 	}
 	pfd, ok := w.openChild(rfd, image.PodsSubdir, pst)
 	if !ok {
-		return nil, 0
+		return nil, 0, "the pods root could not be opened"
 	}
 	podsFile := os.NewFile(uintptr(pfd), image.PodsSubdir)
 	defer podsFile.Close()
@@ -322,7 +333,7 @@ func (w *walker) scanPods(rfd int, pst *unix.Stat_t, dev uint64, class *tally) (
 		valid   []candidate
 		skipped int
 	)
-	w.eachEntry(pfd, podsFile, func(name string, st *unix.Stat_t) {
+	readOK := w.eachEntry(pfd, podsFile, func(name string, st *unix.Stat_t) {
 		_, perr := image.ParsePodID(name)
 		if perr != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 			// A dot-entry, a name that is no pod ID, a symlink or a
@@ -335,6 +346,12 @@ func (w *walker) scanPods(rfd int, pst *unix.Stat_t, dev uint64, class *tally) (
 		w.entries++
 		valid = append(valid, candidate{name: name, st: *st})
 	})
+
+	if !readOK {
+		// A listing that broke off part way names only some pod roots, so
+		// it is not a listing of the pods root.
+		return nil, skipped, "the pods root could not be read to its end"
+	}
 
 	sort.Slice(valid, func(i, j int) bool { return valid[i].name < valid[j].name })
 	out := make([]PodRoot, 0, len(valid))
@@ -351,11 +368,11 @@ func (w *walker) scanPods(rfd int, pst *unix.Stat_t, dev uint64, class *tally) (
 			}
 		}
 		rec.Bytes, rec.Entries = t.bytes, t.entries
-		class.bytes += t.bytes
+		class.bytes = addSat(class.bytes, t.bytes)
 		class.entries += t.entries
 		out = append(out, rec)
 	}
-	return out, skipped
+	return out, skipped, ""
 }
 
 // scanLogs walks the container-log root as ClassLogs, bounded to its own
@@ -380,7 +397,7 @@ func (w *walker) account(dirfd int, name string, st *unix.Stat_t, dev uint64, t 
 	t.entries++
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFREG:
-		t.bytes += st.Size
+		t.bytes = addSat(t.bytes, st.Size)
 	case unix.S_IFDIR:
 		if uint64(st.Dev) != dev {
 			w.crossDevice++
@@ -413,12 +430,14 @@ func (w *walker) walkDir(fd int, dev uint64, t *tally, depth int) {
 
 // eachEntry calls fn for every entry of the directory f (whose descriptor is
 // fd), examined with fstatat and AT_SYMLINK_NOFOLLOW, until the walk stops.
-func (w *walker) eachEntry(fd int, f *os.File, fn func(name string, st *unix.Stat_t)) {
+// It returns false when reading the directory itself failed; a walk stopped
+// by a bound is not a failure (Report.Truncated says so).
+func (w *walker) eachEntry(fd int, f *os.File, fn func(name string, st *unix.Stat_t)) bool {
 	for !w.stop() {
 		ents, err := f.ReadDir(readBatch)
 		for _, e := range ents {
 			if w.stop() {
-				return
+				return true
 			}
 			var st unix.Stat_t
 			if serr := unix.Fstatat(fd, e.Name(), &st, unix.AT_SYMLINK_NOFOLLOW); serr != nil {
@@ -432,13 +451,32 @@ func (w *walker) eachEntry(fd int, f *os.File, fn func(name string, st *unix.Sta
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				w.unreadable++
+				return false
 			}
-			return
+			return true
 		}
 		if len(ents) == 0 {
-			return
+			return true
 		}
 	}
+	return true
+}
+
+// addSat adds two byte counts, saturating at math.MaxInt64 instead of
+// wrapping: a pod can create sparse files whose sizes sum past 2^63, and a
+// wrapped total would read as negative or small. A negative operand (which
+// no regular file has) counts as zero.
+func addSat(a, b int64) int64 {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // openChild opens the directory name in dirfd read-only without following a
