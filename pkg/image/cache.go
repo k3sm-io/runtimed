@@ -529,8 +529,13 @@ func (c *Cache) PodRootfs(podID PodID) string {
 // agree on the root or the guard means nothing, and two string literals in two
 // packages have no coupling that would catch a drift.
 func (c *Cache) PodsRoot() string {
-	return filepath.Join(c.root, "pods")
+	return filepath.Join(c.root, PodsSubdir)
 }
+
+// PodsSubdir is the pods root's name under the cache root. It is exported for
+// a reader that walks the cache root without constructing a Cache (pkg/files,
+// which must create nothing), so the name still has one spelling.
+const PodsSubdir = "pods"
 
 // PodDir returns the per-pod directory itself (<root>/pods/<podID>), the parent
 // of PodRootfs. It exists so callers that need the pod dir do not re-derive the
