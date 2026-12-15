@@ -590,6 +590,11 @@ type Runtime struct {
 	// the registry check until the pod is registered or the create has failed.
 	// A pod in it has a dir that may not carry its reachability record yet.
 	creating map[string]int
+	// removingDir names, under mu, the pods whose dir a DeletePod is removing
+	// as untracked (removeUntrackedPodDir), from its podUntracked check until
+	// the removal ends. CreatePod refuses a pod in it, so no create can build
+	// a dir that removal would then delete.
+	removingDir map[string]bool
 
 	// podReapStarted is set, under mu, at the moment the startup pod reap
 	// snapshots the pods it must not touch. AttachPod registers an adopted pod
@@ -1349,6 +1354,7 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		broker:         newBroker(),
 		pods:           make(map[string]*pod),
 		creating:       make(map[string]int),
+		removingDir:    make(map[string]bool),
 		codeSignStatus: codeSignStatus,
 		fingerprint:    fingerprint,
 		adoptWaiter:    adoptWaiter,

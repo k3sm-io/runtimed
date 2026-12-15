@@ -71,15 +71,39 @@ func (r *Runtime) removePodDirOrWarn(podID string) {
 	}
 }
 
+// errPodDirRemoving refuses a CreatePod while a DeletePod removes the same
+// pod's dir as untracked.
+var errPodDirRemoving = errors.New("runtime: the pod's dir is being removed by a delete of the same pod")
+
 // removeUntrackedPodDir removes the dir of a pod DeletePod was asked to
 // delete but this daemon does not hold: one not re-attached after a restart
 // (a pod that had finished before it), or one deleted while the node was
 // down. DeletePod names a pod the cluster is deleting, so its uid is gone;
 // the dir is still removed only when podUntracked proves nothing here holds
 // it, which also refuses before the startup reap has run.
+//
+// The pod is marked removingDir from before that check until the removal
+// ends, so a CreatePod for it either began first (and podUntracked sees it in
+// flight) or is refused (errPodDirRemoving); none can build a dir this then
+// deletes. A second DeletePod meanwhile leaves the removal to the first.
 func (r *Runtime) removeUntrackedPodDir(podID string) {
 	id, err := image.ParsePodID(podID)
-	if err != nil || !r.podUntracked(id) {
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	if r.removingDir[podID] {
+		r.mu.Unlock()
+		return
+	}
+	r.removingDir[podID] = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.removingDir, podID)
+		r.mu.Unlock()
+	}()
+	if !r.podUntracked(id) {
 		return
 	}
 	r.removePodDirOrWarn(podID)

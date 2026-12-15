@@ -50,6 +50,13 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		r.mu.Unlock()
 		return &runtimev1.CreatePodResponse{Status: r.podStatus(existing)}, nil
 	}
+	// A DeletePod is removing this pod's dir as untracked. It is an RPC error
+	// rather than a create failure, so nothing about the pod is torn down; the
+	// caller retries once the removal has ended.
+	if r.removingDir[box.GetPodId()] {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("create pod %s: %w", box.GetPodId(), errPodDirRemoving)
+	}
 	// Mark the create in flight until the pod is registered or has failed, so
 	// the image GC never reads its half-built dir as an untracked one
 	// (podUntracked).

@@ -192,6 +192,69 @@ type heldVMBackend struct{ *fakeVMBackend }
 
 func (heldVMBackend) Holds(string) bool { return true }
 
+// probeHookVMBackend is a vm backend that runs hook inside podUntracked's
+// helper probe, which is inside removeUntrackedPodDir's check-to-removal
+// window, and reports no helper.
+type probeHookVMBackend struct {
+	*fakeVMBackend
+	hook func(podID string)
+}
+
+func (b probeHookVMBackend) ProbeUnadoptedHelper(podID string) (int, bool, error) {
+	b.hook(podID)
+	return 0, false, nil
+}
+
+// TestCreatePodRefusedWhileItsDirIsRemoved pins the removingDir mark: a
+// CreatePod for a pod whose dir a DeletePod is removing as untracked, arriving
+// after the untracked check and before the removal, is refused, so the
+// removal cannot delete the dir of a pod that was just created. The mark ends
+// with the removal.
+func TestCreatePodRefusedWhileItsDirIsRemoved(t *testing.T) {
+	var (
+		rt       *Runtime
+		armed    bool
+		innerErr error
+		calls    int
+	)
+	vm := probeHookVMBackend{&fakeVMBackend{}, func(podID string) {
+		if !armed {
+			return
+		}
+		calls++
+		_, innerErr = rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
+	}}
+	rt = newTestRuntime(t, Deps{VMBackend: vm})
+	if err := rt.ReapOrphanedPods(); err != nil {
+		t.Fatalf("ReapOrphanedPods: %v", err)
+	}
+	const podID = "pod-racing"
+	podDir := rt.cache.PodDir(putUntrackedPodDir(t, rt, podID))
+	armed = true
+
+	if _, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID}); err != nil {
+		t.Fatalf("DeletePod: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("precondition: the create ran %d times inside the removal window, want 1", calls)
+	}
+	if !errors.Is(innerErr, errPodDirRemoving) {
+		t.Errorf("CreatePod inside the removal window = %v, want errPodDirRemoving", innerErr)
+	}
+	if _, ok := rt.lookupPod(podID); ok {
+		t.Error("a pod was registered while its dir was being removed")
+	}
+	if _, err := os.Lstat(podDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the untracked dir survived: %v", err)
+	}
+	rt.mu.Lock()
+	marks := len(rt.removingDir)
+	rt.mu.Unlock()
+	if marks != 0 {
+		t.Errorf("removingDir holds %d marks after the removal, want 0", marks)
+	}
+}
+
 // TestCreateVMPodRefusedOnUnreadableVMStore pins CreatePod's fail-closed check:
 // with a vm reap store it cannot read, the backend cannot rule out a live
 // helper sharing the pod dir, so the create is refused before anything is
