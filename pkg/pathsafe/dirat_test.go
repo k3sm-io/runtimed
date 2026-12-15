@@ -17,6 +17,7 @@ limitations under the License.
 package pathsafe
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -79,5 +80,80 @@ func TestOpenDirFrom(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(base, "real/new/deeper")); err != nil || !fi.IsDir() {
 		t.Errorf("the missing components were not created: %v", err)
+	}
+}
+
+func TestRemoveVerifiedTreeAt(t *testing.T) {
+	for _, tc := range []string{"within limit", "growth", "replacement", "cancelled", "wrong volume"} {
+		t.Run(tc, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "pod")
+			sub := filepath.Join(dir, "sub")
+			if err := os.MkdirAll(sub, 0700); err != nil {
+				t.Fatal(err)
+			}
+			canary := filepath.Join(root, "outside")
+			if err := os.WriteFile(canary, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(canary, filepath.Join(dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(sub, "data")
+			if err := os.WriteFile(file, []byte("1234"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fd, err := unix.Open(root, DirFlags, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(fd)
+			var st unix.Stat_t
+			if err := unix.Fstatat(fd, "pod", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var want error
+			switch tc {
+			case "growth":
+				if err := os.WriteFile(file, []byte("12345"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				want = ErrTreeTooLarge
+			case "replacement":
+				if err := os.Rename(dir, dir+"-old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				file = filepath.Join(dir, "replacement")
+				if err := os.WriteFile(file, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				want = ErrSymlinkedPath
+			case "cancelled":
+				cancel()
+				want = context.Canceled
+			case "wrong volume":
+				st.Dev++
+				want = ErrCrossDevice
+			}
+			err = RemoveVerifiedTreeAt(ctx, fd, "pod", st, 4, TreeBounds{Depth: 8, Unlock: true})
+			if !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+			if _, err := os.Stat(canary); err != nil {
+				t.Fatal(err)
+			}
+			if want == nil {
+				if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("directory remained: %v", err)
+				}
+			} else if _, err := os.Stat(file); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

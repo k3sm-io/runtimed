@@ -438,3 +438,27 @@ func TestStartupSweepKeepsStalePodDirs(t *testing.T) {
 		})
 	}
 }
+
+func TestReclaimNeverStopsTrackedPod(t *testing.T) {
+	rt := newTestRuntime(t, Deps{})
+	const uid = "live-pod"
+	id := putUntrackedPodDir(t, rt, uid)
+	if err := rt.ReapOrphanedPods(); err != nil {
+		t.Fatal(err)
+	}
+	live := &pod{}
+	rt.mu.Lock()
+	rt.pods[uid] = live
+	rt.mu.Unlock()
+	_, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: "reclaim:" + uid + ":1:2:3"})
+	rt.mu.Lock()
+	kept := rt.pods[uid] == live && !rt.removingDir[uid]
+	delete(rt.pods, uid)
+	rt.mu.Unlock()
+	if err == nil || !kept {
+		t.Fatal("reclaim did not refuse a live pod")
+	}
+	if _, err := os.Stat(rt.cache.PodDir(id)); err != nil {
+		t.Fatal(err)
+	}
+}

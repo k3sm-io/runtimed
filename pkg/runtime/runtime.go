@@ -591,7 +591,7 @@ type Runtime struct {
 	// A pod in it has a dir that may not carry its reachability record yet.
 	creating map[string]int
 	// removingDir names, under mu, the pods whose dir a DeletePod is removing
-	// as untracked (removeUntrackedPodDir), from its podUntracked check until
+	// from the start of tracked teardown or the untracked check until
 	// the removal ends. CreatePod refuses a pod in it, so no create can build
 	// a dir that removal would then delete.
 	removingDir map[string]bool

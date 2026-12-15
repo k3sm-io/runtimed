@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"k3sm.io/runtimed/pkg/crilog"
+	"k3sm.io/runtimed/pkg/files"
 	"k3sm.io/runtimed/pkg/supervisor"
 
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
@@ -122,9 +124,20 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 // of the one pod-level grace budget (see resolveGrace / stopSidecars).
 // Idempotent: deleting an unknown pod succeeds.
 func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
+	// Never let a reclaim request enter the normal live-pod teardown.
+	if token, ok := strings.CutPrefix(req.GetPodId(), files.ReclaimPrefix); ok {
+		uid, _, _ := strings.Cut(token, ":")
+		if uid == "" || ctx.Err() != nil || !r.tryRemoveUntrackedPodDir(ctx, uid, req.GetPodId()) {
+			return nil, status.Error(codes.FailedPrecondition, "pod directory not reclaimed")
+		}
+		return &runtimev1.DeletePodResponse{}, nil
+	}
 	r.mu.Lock()
 	p, ok := r.pods[req.GetPodId()]
 	if ok {
+		// Hold the UID until the last directory consumer has stopped.
+		r.removingDir[req.GetPodId()] = true
+		defer func() { r.mu.Lock(); delete(r.removingDir, req.GetPodId()); r.mu.Unlock() }()
 		delete(r.pods, req.GetPodId())
 	}
 	r.mu.Unlock()
@@ -133,7 +146,7 @@ func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest
 		// after a restart) may still have an artifact hold; its delete ends it.
 		r.releaseArtifactHolds(context.WithoutCancel(ctx), req.GetPodId(), 0)
 		// It may still have its dir too, which nothing else would ever remove.
-		r.removeUntrackedPodDir(req.GetPodId())
+		r.tryRemoveUntrackedPodDir(context.WithoutCancel(ctx), req.GetPodId(), "")
 		return &runtimev1.DeletePodResponse{}, nil
 	}
 

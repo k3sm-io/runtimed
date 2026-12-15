@@ -17,15 +17,18 @@ limitations under the License.
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
+	"k3sm.io/runtimed/pkg/files"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/pathsafe"
 )
@@ -75,7 +78,7 @@ func (r *Runtime) removePodDirOrWarn(podID string) {
 // pod's dir as untracked.
 var errPodDirRemoving = errors.New("runtime: the pod's dir is being removed by a delete of the same pod")
 
-// removeUntrackedPodDir removes the dir of a pod DeletePod was asked to
+// tryRemoveUntrackedPodDir removes the dir of a pod DeletePod was asked to
 // delete but this daemon does not hold: one not re-attached after a restart
 // (a pod that had finished before it), or one deleted while the node was
 // down. DeletePod names a pod the cluster is deleting, so its uid is gone;
@@ -90,15 +93,15 @@ var errPodDirRemoving = errors.New("runtime: the pod's dir is being removed by a
 // A dir kept because a store could not be read or parsed (podTracking's
 // doubt) is logged once at Warn with the pod and the reason, so a cleanup the
 // doubt disables is visible.
-func (r *Runtime) removeUntrackedPodDir(podID string) {
+func (r *Runtime) tryRemoveUntrackedPodDir(ctx context.Context, podID, reclaimID string) bool {
 	id, err := image.ParsePodID(podID)
 	if err != nil {
-		return
+		return false
 	}
 	r.mu.Lock()
-	if r.removingDir[podID] {
+	if _, live := r.pods[podID]; live || r.creating[podID] > 0 || r.removingDir[podID] {
 		r.mu.Unlock()
-		return
+		return false
 	}
 	r.removingDir[podID] = true
 	r.mu.Unlock()
@@ -113,9 +116,32 @@ func (r *Runtime) removeUntrackedPodDir(podID string) {
 			"pod", podID, "reason", doubt)
 	}
 	if !untracked {
-		return
+		return false
 	}
-	r.removePodDirOrWarn(podID)
+	if reclaimID != "" {
+		fd, err := unix.Open(r.cache.PodsRoot(), pathsafe.DirFlags, 0)
+		if err != nil {
+			return false
+		}
+		defer unix.Close(fd)
+		var st unix.Stat_t
+		if unix.Fstatat(fd, podID, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			return false
+		}
+		limit, ok := files.CheckReclaim(id, &st, reclaimID, time.Now())
+		if !ok || ctx.Err() != nil {
+			return false
+		}
+		if err := pathsafe.RemoveVerifiedTreeAt(ctx, fd, podID, st, limit, podDirRemoveBounds); err != nil {
+			r.log.Warn("reclaim failed", "pod", podID)
+			return false
+		}
+		r.removePodUserDirLinks(podID)
+		r.log.Info("reclaimed pod directory", "pod", podID)
+	} else {
+		r.removePodDirOrWarn(podID)
+	}
+	return true
 }
 
 // reportedPodDirNames is how many of the dirs reportUnheldPodDirs counts it

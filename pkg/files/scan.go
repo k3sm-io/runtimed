@@ -132,6 +132,11 @@ type Usage struct {
 type PodRoot struct {
 	// UID is the directory name, validated by image.ParsePodID.
 	UID string `json:"uid"`
+	// Changed is the kernel status-change time. Setting mtime also advances it.
+	Changed time.Time `json:"-"`
+	// Device and Inode identify the directory across the listing and removal.
+	Device uint64 `json:"-"`
+	Inode  uint64 `json:"-"`
 	// ModTime is the pod directory's own modification time.
 	ModTime time.Time `json:"modTime"`
 	// Bytes and Entries are the logical totals of the pod's tree.
@@ -356,15 +361,16 @@ func (w *walker) scanPods(rfd int, pst *unix.Stat_t, dev uint64, class *tally) (
 	sort.Slice(valid, func(i, j int) bool { return valid[i].name < valid[j].name })
 	out := make([]PodRoot, 0, len(valid))
 	for _, c := range valid {
-		rec := PodRoot{UID: c.name, ModTime: time.Unix(c.st.Mtim.Unix()).UTC()}
+		rec := podRoot(c.name, &c.st)
 		t := tally{entries: 1}
 		if uint64(c.st.Dev) != dev {
 			w.crossDevice++
 		} else if !w.stop() {
 			if cfd, ok := w.openChild(pfd, c.name, &c.st); ok {
 				rec.HasImagesJSON = hasRegularFile(cfd, image.PodReferencesName)
+				unreadable, crossDevice := w.unreadable, w.crossDevice
 				w.walkDir(cfd, dev, &t, 3)
-				rec.Complete = !w.stopped
+				rec.Complete = !w.stopped && w.unreadable == unreadable && w.crossDevice == crossDevice
 			}
 		}
 		rec.Bytes, rec.Entries = t.bytes, t.entries

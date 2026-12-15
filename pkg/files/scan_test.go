@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"k3sm.io/runtimed/pkg/image"
 )
 
@@ -323,4 +325,57 @@ func TestScanReportsPodsRootNotExamined(t *testing.T) {
 			t.Errorf("podRootsNotExamined = %q, want empty for a missing pods root", rep.PodRootsNotExamined)
 		}
 	})
+}
+
+func TestReclaimIdentityAndGrace(t *testing.T) {
+	root := t.TempDir()
+	pods := filepath.Join(root, image.PodsSubdir)
+	dir := filepath.Join(pods, "pod-one")
+	writeSized(t, filepath.Join(dir, "file"), 3)
+	old := time.Unix(1, 0)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := Scan(root, Options{})
+	if err != nil || len(rep.PodRoots) != 1 {
+		t.Fatalf("scan: %+v %v", rep, err)
+	}
+	p := rep.PodRoots[0]
+	id, err := image.ParsePodID(p.UID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := image.ParsePodID(p.ReclaimID()); err == nil {
+		t.Fatal("reclaim request could name a live pod")
+	}
+	matches := func(now time.Time) bool {
+		var st unix.Stat_t
+		if err := unix.Lstat(dir, &st); err != nil {
+			t.Fatal(err)
+		}
+		n, ok := CheckReclaim(id, &st, p.ReclaimID(), now)
+		return ok && n == 3
+	}
+	now := p.Changed.Add(ReclaimGrace)
+	if !p.Changed.After(old) || matches(now.Add(-1)) || !matches(now) {
+		t.Fatal("grace must use status change time")
+	}
+	if err := os.Rename(dir, dir+"-saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir+"-saved", dir); err != nil {
+		t.Fatal(err)
+	}
+	if matches(now) {
+		t.Fatal("followed replacement link")
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if matches(now.Add(time.Hour)) {
+		t.Fatal("accepted a replacement")
+	}
 }
