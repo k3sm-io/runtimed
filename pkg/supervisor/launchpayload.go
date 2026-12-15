@@ -30,32 +30,37 @@ import (
 	shimv1 "k3sm.io/apis/shim/v1"
 )
 
-// The launch payload: how a launch-mode exec-shim receives the pod's
-// environment without ever holding it in its own environ.
+// The launch payload: how a launch-mode or exec-mode exec-shim receives the
+// environment of the process it execs without ever holding it in its own
+// environ.
 //
-// The shim is ad-hoc signed without the hardened runtime, and in launch mode it
-// starts unconfined, at the daemon's uid, before the credential drop and
-// sandbox_apply. dyld honours DYLD_INSERT_LIBRARIES from a process's own
-// environ at load, before main, so a pod-chosen library named there would run
-// inside the shim with neither confinement in place. Every launch-mode shim is
-// therefore spawned with an EMPTY environment, and the pod's
-// environment, with the daemon's two hand-offs as typed fields, crosses on a
-// dedicated inherited descriptor (LaunchSpecChildFD), read once at the top of
-// the shim's main. The shim builds the pod's envp from it only at the exec
-// call, after the drop and the sandbox, and never calls setenv.
+// The invariant: no pod or session environment passes through the shim's own
+// environ, in either mode. Two reasons hold it. In launch mode the shim starts
+// unconfined, at the daemon's uid, before the credential drop and
+// sandbox_apply, and dyld honours DYLD_INSERT_LIBRARIES from a non-hardened
+// process's own environ at load, before main, so a pod-chosen library named
+// there would run inside the shim with neither confinement in place. And when
+// the shim is signed with the hardened runtime, dyld instead removes every
+// DYLD_* variable from its environ before main, so an environment that crossed
+// there would reach the exec'd process without DYLD_INSERT_LIBRARIES (the
+// pod's path interposer). Every launch-mode and exec-mode shim is therefore
+// spawned with an EMPTY environment, and the environment, with the daemon's
+// two launch hand-offs as typed fields, crosses on a dedicated inherited
+// descriptor (LaunchSpecChildFD), read once at the top of the shim's mode. The
+// shim builds the exec'd envp from it only at the exec call, after the drop
+// and the sandbox, and never calls setenv.
 //
-// The descriptor is never fd 0: in launch mode fd 0 is the container's stdin.
-// The serve-mode shim keeps receiving its ShimSpec on fd 0, as before: it has
-// no stdin of its own to give the container. The exec mode a resident shim
-// forks for an exec session keeps its environ: it starts after the shim's own
-// drop and sandbox_apply, so there is no unconfined window to protect.
+// The descriptor is never fd 0: in launch mode fd 0 is the container's stdin,
+// and in exec mode the session's. The serve-mode shim keeps receiving its
+// ShimSpec on fd 0, as before: it has no stdin of its own to give the
+// container, and it holds no DYLD_* variable a pod chose.
 const (
 	// LaunchSpecChildFD is the descriptor the LaunchPayload occupies in a
 	// launch-mode shim: after the exec-sync pipe (ExecSyncChildFD).
 	LaunchSpecChildFD = 4
-	// LaunchSpecToken is the argv token, directly after the launch mode token,
-	// that tells the shim its payload is on LaunchSpecChildFD. Only this exact
-	// value is honoured, and it is required.
+	// LaunchSpecToken is the argv token, directly after the launch or exec
+	// mode token, that tells the shim its payload is on LaunchSpecChildFD.
+	// Only this exact value is honoured, and launch mode requires it.
 	//
 	// Its position makes binary skew fail closed in both directions: an older
 	// shim reads it where it expects the uid and refuses to parse it, and a
@@ -201,8 +206,8 @@ func (l *launchPipe) start() {
 // abandon closes both ends of a pipe whose spawn failed.
 func (l *launchPipe) abandon() { _, _ = l.r.Close(), l.w.Close() }
 
-// AttachLaunchPayload prepares cmd, an exec.Cmd of a launch-mode shim whose
-// argv already carries LaunchSpecToken, to start with an EMPTY
+// AttachLaunchPayload prepares cmd, an exec.Cmd of a launch-mode or exec-mode
+// shim whose argv already carries LaunchSpecToken, to start with an EMPTY
 // environment and p on LaunchSpecChildFD. The payload is written in the
 // background. release closes the parent's copy of the read end; call it once
 // cmd has started (or failed to), and it is safe to call more than once. cmd

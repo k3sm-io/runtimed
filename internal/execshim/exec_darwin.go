@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	"k3sm.io/runtimed/pkg/supervisor"
 )
@@ -37,22 +39,35 @@ func (sessionSeam) SandboxApply() error { return nil }
 
 // RunExecSession is exec mode (supervisor.ShimModeExec): it applies the pod's
 // rlimit plan and QoS band (the two launch-spec tokens) and execs argv marked
-// pcontrol-KILL, preserving the environment. A bare command name is resolved
-// on the session's own PATH (supervisor.ResolveExecPath) — the container's
-// environment, which is also what an adopted shim holds — while argv[0] stays
-// the name the caller sent, as execvp does. It never drops privilege — the
-// resident shim already runs as the pod's credential — and applies no profile.
-// Unlike the container's launch child, it sets the band from INSIDE the
-// confinement, so the shim profile's self-only system-sched grant
-// (sandbox.ShimProfile) is what admits the call; a refusal is the session's
-// error. It returns only on error.
+// pcontrol-KILL with the session's environment. A bare command name is
+// resolved on that environment's PATH (supervisor.ResolveExecPath), while
+// argv[0] stays the name the caller sent, as execvp does. It never drops
+// privilege — the resident shim already runs as the pod's credential — and
+// applies no profile. Unlike the container's launch child, it sets the band
+// from INSIDE the confinement, so the shim profile's self-only system-sched
+// grant (sandbox.ShimProfile) is what admits the call; a refusal is the
+// session's error. It returns only on error.
+//
+// With fromPayload (the argv carried supervisor.LaunchSpecToken) the session's
+// environment is the launch payload on supervisor.LaunchSpecChildFD, exactly
+// as in launch mode, and this process's own environ is empty and never
+// consulted: a hardened-runtime build has its DYLD_* variables removed by
+// dyld before main, so an environment that crossed through the environ would
+// reach the command without the pod's path interposer. Without it the argv
+// came from a resident shim that predates the payload (one still running
+// across an upgrade), which hands the environment over in the environ; that
+// session keeps the old behaviour so its exec does not start failing.
 //
 // It is reachable only as a confined exec session: it refuses to run unless
-// this process is already sandboxed (requireConfined), because it keeps the
-// environment it was started with, and outside a resident shim's confinement
-// a library that environment names would load unconfined.
-func RunExecSession(rlimits, qos string, argv []string) error {
+// this process is already sandboxed (requireConfined), because the
+// environment it execs with may name a library, and outside a resident shim's
+// confinement that library would load unconfined.
+func RunExecSession(rlimits, qos string, argv []string, fromPayload bool) error {
 	if err := requireConfined(selfSandboxed); err != nil {
+		return err
+	}
+	env, err := execSessionEnv(fromPayload, supervisor.LaunchSpecChildFD)
+	if err != nil {
 		return err
 	}
 	if len(argv) == 0 {
@@ -67,12 +82,11 @@ func RunExecSession(rlimits, qos string, argv []string) error {
 		return err
 	}
 	// No daemon hand-off reaches an exec session: the session runs its
-	// command as sent, with this process's environment (see the resident
-	// shim's Exec for why exec mode, unlike launch mode, keeps one).
-	path, execArgv, env := argv[0], argv, os.Environ()
+	// command as sent, with the session's environment.
+	path, execArgv := argv[0], argv
 	// A bare name (`kubectl cp` sends `tar`) is searched on the session's own
 	// PATH; argv is untouched, so the program still sees the name it was given.
-	path, err = supervisor.ResolveExecPath(path, os.Getenv("PATH"), os.Stat)
+	path, err = supervisor.ResolveExecPath(path, envValue(env, "PATH"), os.Stat)
 	if err != nil {
 		return err
 	}
@@ -81,14 +95,70 @@ func RunExecSession(rlimits, qos string, argv []string) error {
 	return err
 }
 
+// errExecPayloadHandoff refuses an exec-session payload that carries a
+// launch-only hand-off: an exec session has no argv[0] override and no
+// exec-sync pipe.
+var errExecPayloadHandoff = errors.New("execshim: an exec session payload carries only the environment")
+
+// execSessionEnv returns the environment an exec session's command runs with.
+// fromPayload reads it from the launch payload on fd (closing fd whatever the
+// outcome); otherwise it is this process's environ (a pre-payload resident
+// shim's session). Either way it is deduplicated last-wins, as os/exec
+// deduplicated the environment a resident shim handed over in the environ, so
+// a duplicate name resolves to the same value on both routes.
+func execSessionEnv(fromPayload bool, fd int) ([]string, error) {
+	if !fromPayload {
+		return dedupEnv(os.Environ()), nil
+	}
+	p, err := supervisor.ReadLaunchPayload(fd)
+	if err != nil {
+		return nil, fmt.Errorf("execshim: read the exec session payload: %w", err)
+	}
+	if p.Argv0 != "" || p.ExecSync {
+		return nil, errExecPayloadHandoff
+	}
+	return dedupEnv(p.Env), nil
+}
+
+// dedupEnv keeps the last entry of each NAME, in the order of those last
+// entries (os/exec's rule for Cmd.Env). An entry with no '=' is kept as is.
+func dedupEnv(env []string) []string {
+	seen := make(map[string]bool, len(env))
+	out := make([]string, 0, len(env))
+	for i := len(env) - 1; i >= 0; i-- {
+		kv := env[i]
+		name, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+		}
+		out = append(out, kv)
+	}
+	slices.Reverse(out)
+	return out
+}
+
+// envValue returns the value of name in env, or "" when it is unset.
+func envValue(env []string, name string) string {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
+			return v
+		}
+	}
+	return ""
+}
+
 // errExecUnconfined refuses an exec session in a process no sandbox confines.
 var errExecUnconfined = errors.New("execshim: exec mode runs only inside a resident shim's sandbox; this process is not sandboxed")
 
 // requireConfined fails closed unless sandboxed reports this process already
 // sandboxed: exec mode is forked by a resident shim after its sandbox_apply,
-// and that is the only state in which its inherited environment is safe. A
-// non-root uid is not accepted instead: in the shipped unprivileged posture
-// the daemon itself is non-root, so the uid says nothing about confinement.
+// and that is the only state in which the session's environment is safe to
+// exec with. A non-root uid is not accepted instead: in the shipped
+// unprivileged posture the daemon itself is non-root, so the uid says nothing
+// about confinement.
 func requireConfined(sandboxed func() (bool, error)) error {
 	ok, err := sandboxed()
 	if err != nil {

@@ -23,7 +23,7 @@ limitations under the License.
 //
 //	k3sm-execshim launch spec=4 <uid> <gid> <groups-csv> <rlimits> <qos> <profile.sb> <pod-binary> [args...]
 //	k3sm-execshim serve            (launch spec on stdin; see supervisor.ShimSpec)
-//	k3sm-execshim exec <rlimits> <qos> <command> [args...]
+//	k3sm-execshim exec spec=4 <rlimits> <qos> <command> [args...]
 //
 // # The empty environment
 //
@@ -38,11 +38,17 @@ limitations under the License.
 // error (exit 2); a missing or non-pipe fd 4, or a truncated, oversized,
 // malformed or other-version payload, is exit 5.
 //
-// exec keeps the container's environment in its environ: it is only ever
-// forked by a resident shim that has already dropped and confined itself, so
-// nothing the environment loads runs ahead of the session's confinement. It
-// checks that (sandbox_check on itself) before anything else and refuses to
-// run unsandboxed (exit 4).
+// exec takes the session's environment the same way, on the same descriptor,
+// named by the same spec=4 token, and is started with an empty environment
+// too. In neither mode does a session environment pass through this process's
+// own environ: on a hardened-runtime build dyld removes every DYLD_* variable
+// from that environ before main, so an environment handed over there would
+// reach the exec'd command without DYLD_INSERT_LIBRARIES (the pod's path
+// interposer). exec is only ever forked by a resident shim that has already
+// dropped and confined itself; it checks that (sandbox_check on itself) before
+// anything else and refuses to run unsandboxed (exit 4). An exec argv without
+// spec=4 comes from a resident shim that predates the payload and still hands
+// the environment over in the environ; it is served as before.
 //
 // # serve: the resident shim
 //
@@ -106,7 +112,7 @@ limitations under the License.
 //
 // An exec session a resident shim serves runs as exec mode: it applies the
 // pod's rlimit plan and QoS band and execs the command marked pcontrol-KILL,
-// with the environment it was started with. It
+// with the session environment from its launch payload. It
 // drops nothing and applies no profile: it was forked by the confined shim and
 // inherits its confinement (a second sandbox_apply fails on macOS), and the
 // shim already runs as the pod's credential. A bare command name is searched on
@@ -122,9 +128,10 @@ limitations under the License.
 // the SBPL must explicitly deny the helper socket and why untrusted tenancy
 // routes to the vm backend (a Virtualization.framework micro-VM), not this path.
 //
-// The shim must be ad-hoc signed with hardened-runtime and library-validation
-// STRIPPED (codesign -s - -f, no -o runtime/library) so a later DYLD insert can
-// load into the pod binary it execs. It fails closed: any error dropping privilege, compiling/applying the
+// The shim may be signed with the hardened runtime: dyld then ignores and
+// removes DYLD_* in this process's own environ, which is why no pod or session
+// environment ever crosses through it, and the payload's DYLD_INSERT_LIBRARIES
+// still loads into the pod binary or session command it execs. It fails closed: any error dropping privilege, compiling/applying the
 // profile, or before exec aborts — the pod never runs unconfined or with the
 // wrong identity.
 package main
@@ -148,11 +155,17 @@ func main() {
 	case supervisor.ShimModeServe:
 		os.Exit(execshim.Serve())
 	case supervisor.ShimModeExec:
+		// spec=4 names the session environment's payload; its absence is a
+		// resident shim from before the payload (see the package doc).
+		fromPayload := len(rest) > 0 && rest[0] == supervisor.LaunchSpecToken
+		if fromPayload {
+			rest = rest[1:]
+		}
 		if len(rest) < 3 {
-			fmt.Fprintf(os.Stderr, "usage: %s exec <rlimits> <qos> <command> [args...]\n", os.Args[0])
+			fmt.Fprintf(os.Stderr, "usage: %s exec %s <rlimits> <qos> <command> [args...]\n", os.Args[0], supervisor.LaunchSpecToken)
 			os.Exit(2)
 		}
-		if err := execshim.RunExecSession(rest[0], rest[1], rest[2:]); err != nil {
+		if err := execshim.RunExecSession(rest[0], rest[1], rest[2:], fromPayload); err != nil {
 			if errors.Is(err, supervisor.ErrExecNotFound) {
 				// The shell/runc not-found convention: the message is the
 				// user's, so it carries no helper prefix.

@@ -61,7 +61,7 @@ func TestRunExecSessionRefusesAnUnconfinedProcess(t *testing.T) {
 	if ok, err := selfSandboxed(); err != nil || ok {
 		t.Fatalf("selfSandboxed() = (%v, %v) in an unconfined test process, want (false, nil)", ok, err)
 	}
-	if err := RunExecSession("-", "-", []string{"/usr/bin/true"}); !errors.Is(err, errExecUnconfined) {
+	if err := RunExecSession("-", "-", []string{"/usr/bin/true"}, true); !errors.Is(err, errExecUnconfined) {
 		t.Fatalf("RunExecSession = %v, want errExecUnconfined", err)
 	}
 }
