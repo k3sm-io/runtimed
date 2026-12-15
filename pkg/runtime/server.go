@@ -125,6 +125,8 @@ func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest
 		// Idempotent. A pod this daemon does not hold (one not re-attached
 		// after a restart) may still have an artifact hold; its delete ends it.
 		r.releaseArtifactHolds(context.WithoutCancel(ctx), req.GetPodId(), 0)
+		// It may still have its dir too, which nothing else would ever remove.
+		r.removeUntrackedPodDir(req.GetPodId())
 		return &runtimev1.DeletePodResponse{}, nil
 	}
 
@@ -206,9 +208,7 @@ func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest
 		// the guest's published lo0 alias and relay; runtimed never allocated
 		// them, so calling it here would release something it never handed out.
 		r.closeContainerLogs(p)
-		if err := r.removePodDir(req.GetPodId()); err != nil {
-			r.log.Warn("remove pod dir", "pod", req.GetPodId(), "err", err)
-		}
+		r.removePodDirOrWarn(req.GetPodId())
 		r.releasePodArtifacts(ctx, p.box, 0)
 		return &runtimev1.DeletePodResponse{}, nil
 	}
@@ -243,9 +243,7 @@ func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest
 			if dataVol, err := r.rootfsPath(p.box); err == nil {
 				commitXcodeCache = r.stageXcodeCache(p.box, dataVol, succeeded)
 			}
-			if err := r.removePodDir(req.GetPodId()); err != nil {
-				r.log.Warn("remove pod dir", "pod", req.GetPodId(), "err", err)
-			}
+			r.removePodDirOrWarn(req.GetPodId())
 			// Exposures are pod-lifetime but live outside the pod dir.
 			r.removeExposures(p.box)
 		},

@@ -1,0 +1,142 @@
+/*
+Copyright The k3sm Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runtime
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
+
+	"k3sm.io/runtimed/pkg/image"
+	"k3sm.io/runtimed/pkg/pathsafe"
+)
+
+// podDirRemoveBounds bounds one pod dir's removal. Depth matches the other
+// whole-tree removals of pod-written trees (xcodecache); Entries is unbounded,
+// as os.RemoveAll was, because a pod's dir is removed whole however many files
+// it holds. Unlock is what lets the unprivileged service user remove a tree
+// the pod made read-only.
+var podDirRemoveBounds = pathsafe.TreeBounds{Depth: 1024, Unlock: true}
+
+// removePodTree removes dir, a direct child of podsRoot, and everything below
+// it, relative to a descriptor for podsRoot. No link below podsRoot is
+// followed, and a directory or file the pod made read-only or immutable is
+// unlocked before its entries are removed (pathsafe.TreeBounds.Unlock). A dir
+// that is not there is not an error.
+func removePodTree(podsRoot, dir string) error {
+	name, err := filepath.Rel(podsRoot, dir)
+	if err != nil || name == "." || name == ".." || strings.ContainsRune(name, filepath.Separator) {
+		return fmt.Errorf("remove pod dir %s: not a direct child of %s", dir, podsRoot)
+	}
+	fd, err := unix.Open(podsRoot, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("remove pod dir %s: open %s: %w", dir, podsRoot, err)
+	}
+	defer unix.Close(fd)
+	if err := pathsafe.RemoveTreeAt(fd, name, podDirRemoveBounds); err != nil {
+		return fmt.Errorf("remove pod dir %s: %w", dir, err)
+	}
+	return nil
+}
+
+// removePodDirOrWarn removes podID's dir and logs a failure with the dir's
+// path and the error. A dir it could not remove stays on disk, and the
+// startup report (reportStalePodDirs) counts it.
+func (r *Runtime) removePodDirOrWarn(podID string) {
+	if err := r.removePodDir(podID); err != nil {
+		path, _ := r.podDir(podID)
+		r.log.Warn("remove pod dir", "pod", podID, "path", path, "err", err)
+	}
+}
+
+// removeUntrackedPodDir removes the dir of a pod DeletePod was asked to
+// delete but this daemon does not hold: one not re-attached after a restart
+// (a pod that had finished before it), or one deleted while the node was
+// down. DeletePod names a pod the cluster is deleting, so its uid is gone;
+// the dir is still removed only when podUntracked proves nothing here holds
+// it, which also refuses before the startup reap has run.
+func (r *Runtime) removeUntrackedPodDir(podID string) {
+	id, err := image.ParsePodID(podID)
+	if err != nil || !r.podUntracked(id) {
+		return
+	}
+	r.removePodDirOrWarn(podID)
+}
+
+// reportStalePodDirs counts, once at startup, the pod dirs under the pods
+// root that podUntracked accepts, and logs one summary line. It removes
+// nothing. At startup an untracked dir is not proof that its pod is gone: a
+// pod whose attach failed is re-created by the node in its existing dir,
+// emptyDir data included, so only DeletePod, which names a pod being deleted,
+// removes a dir (removeUntrackedPodDir). The count shows the operator how
+// many dirs no pod here holds, to list and decide on.
+//
+// It is skipped while a create is in flight, as sweepExposures is: that create
+// may be building a dir the registry does not yet name.
+func (r *Runtime) reportStalePodDirs() {
+	r.mu.Lock()
+	creating := len(r.creating) > 0
+	r.mu.Unlock()
+	if creating {
+		r.log.Info("startup stale pod dir report skipped: a pod create is in flight")
+		return
+	}
+	root := r.cache.PodsRoot()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			r.log.Warn("startup stale pod dir report", "root", root, "err", err)
+		}
+		return
+	}
+	stale, skipped := 0, 0
+	for _, e := range entries {
+		if r.stalePodDir(root, e.Name()) {
+			stale++
+		} else {
+			skipped++
+		}
+	}
+	r.log.Info("startup stale pod dir report: dirs no pod here holds, kept until DeletePod or the operator removes them",
+		"root", root, "stale", stale, "skipped", skipped)
+}
+
+// stalePodDir reports whether name under root is a pod dir podUntracked
+// accepts: not a dot-name (.Spotlight-V100 and the like), a valid pod id, a
+// real directory (a link is never one), and provably held by nothing here.
+func (r *Runtime) stalePodDir(root, name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return false
+	}
+	id, err := image.ParsePodID(name)
+	if err != nil {
+		return false
+	}
+	fi, err := os.Lstat(filepath.Join(root, name))
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	return r.podUntracked(id)
+}

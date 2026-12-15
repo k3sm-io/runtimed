@@ -1,0 +1,236 @@
+/*
+Copyright The k3sm Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/unix"
+
+	runtimev1 "k3sm.io/apis/runtime/v1"
+)
+
+// relaxPodTree undoes the locks the fixtures below put on a pod's tree, so a
+// failed case still leaves a tree the test's temp dir cleanup can remove.
+func relaxPodTree(t *testing.T, root string) {
+	t.Helper()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			switch {
+			case d.IsDir():
+				_ = unix.Chflags(p, 0)
+				_ = os.Chmod(p, 0o700)
+			case d.Type().IsRegular():
+				_ = unix.Chflags(p, 0)
+			}
+			return nil
+		})
+	})
+}
+
+// lockTree is a way a pod leaves its own tree that a process that is not root
+// cannot remove with a plain os.RemoveAll.
+type lockTree struct {
+	name string
+	lock func(t *testing.T, rootfs string)
+}
+
+var podTreeLocks = []lockTree{
+	{"a read-only directory with a file inside", func(t *testing.T, rootfs string) {
+		x := filepath.Join(rootfs, "x")
+		mustMkdir(t, x)
+		mustWrite(t, filepath.Join(x, "y"), "x")
+		if err := os.Chmod(x, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}},
+	{"an unreadable directory with a file inside", func(t *testing.T, rootfs string) {
+		x := filepath.Join(rootfs, "x")
+		mustMkdir(t, x)
+		mustWrite(t, filepath.Join(x, "y"), "x")
+		if err := os.Chmod(x, 0o000); err != nil {
+			t.Fatal(err)
+		}
+	}},
+	{"an immutable file", func(t *testing.T, rootfs string) {
+		f := filepath.Join(rootfs, "f")
+		mustWrite(t, f, "x")
+		if err := unix.Chflags(f, unix.UF_IMMUTABLE); err != nil {
+			t.Fatal(err)
+		}
+	}},
+}
+
+// TestRemovePodDirReadOnlyTree is the leak's first cause: DeletePod ran a
+// plain os.RemoveAll as the unprivileged service user, which stops at a
+// directory the pod made read-only (or a file it made immutable), and the
+// failure was only logged, so the whole pod dir stayed behind. The pod dir
+// must be removed whole however the pod locked its tree.
+func TestRemovePodDirReadOnlyTree(t *testing.T) {
+	for _, tc := range podTreeLocks {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newBlockingWaiter()
+			rt := newTestRuntime(t, Deps{Waiter: w})
+			rec := &recordingSignalGroup{onKill: func(pid int) { w.release(pid) }}
+			rt.signalGroup = rec.signal
+
+			const podID = "pod-ro"
+			mustCreatePod(t, rt, hostBinBox(rt, podID))
+			rootfs := derivedRootfs(t, rt, podID)
+			podDir := filepath.Dir(rootfs)
+			relaxPodTree(t, podDir)
+			tc.lock(t, rootfs)
+
+			if _, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID}); err != nil {
+				t.Fatalf("DeletePod: %v", err)
+			}
+			if _, err := os.Lstat(podDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the pod dir survived DeletePod (stat err %v)", err)
+			}
+		})
+	}
+}
+
+// TestDeletePodRemovesUntrackedPodDir is the leak's second cause: DeletePod
+// for a pod this daemon does not hold (one not re-attached after a restart)
+// removed nothing. It now removes the dir, read-only parts included, when
+// podUntracked proves nothing here holds the pod, and keeps it on every doubt.
+func TestDeletePodRemovesUntrackedPodDir(t *testing.T) {
+	cases := []struct {
+		name     string
+		reap     bool
+		track    func(t *testing.T, rt *Runtime, id string)
+		wantGone bool
+	}{
+		{"untracked after the startup reap", true, nil, true},
+		{"before the startup reap", false, nil, false},
+		{"an in-flight create", true, func(_ *testing.T, rt *Runtime, id string) {
+			rt.mu.Lock()
+			rt.creating[id]++
+			rt.mu.Unlock()
+		}, false},
+		{"a durable reap record", true, func(t *testing.T, rt *Runtime, id string) {
+			dir, err := rt.podReapDir(id)
+			if err != nil {
+				t.Fatalf("podReapDir: %v", err)
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir reap dir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "4242.json"), []byte("{}"), 0o600); err != nil {
+				t.Fatalf("write reap record: %v", err)
+			}
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newTestRuntime(t, Deps{})
+			const podID = "pod-gone"
+			pid := putUntrackedPodDir(t, rt, podID)
+			podDir := rt.cache.PodDir(pid)
+			relaxPodTree(t, podDir)
+			podTreeLocks[0].lock(t, rt.cache.PodRootfs(pid))
+			if tc.reap {
+				if err := rt.ReapOrphanedPods(); err != nil {
+					t.Fatalf("ReapOrphanedPods: %v", err)
+				}
+			}
+			if tc.track != nil {
+				tc.track(t, rt, podID)
+			}
+
+			if _, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID}); err != nil {
+				t.Fatalf("DeletePod: %v", err)
+			}
+			_, err := os.Lstat(podDir)
+			if gone := errors.Is(err, fs.ErrNotExist); gone != tc.wantGone {
+				t.Errorf("pod dir gone = %v (stat err %v), want %v", gone, err, tc.wantGone)
+			}
+		})
+	}
+}
+
+// TestStartupSweepKeepsStalePodDirs pins that the startup pass over the pods
+// root only reports: at startup an untracked dir may be a pod the node is
+// about to re-create in place, emptyDir data included, so it counts the dirs
+// podUntracked accepts and removes nothing, stale or not. A link entry, its
+// target, a dot-entry and a name that is no pod id are neither removed nor
+// counted as stale, and the pass stands down while a create is in flight.
+func TestStartupSweepKeepsStalePodDirs(t *testing.T) {
+	cases := []struct {
+		name     string
+		creating bool
+		wantLog  string
+	}{
+		{"reports the stale dir", false, " stale=1 skipped="},
+		{"stands down beside an in-flight create", true, "startup stale pod dir report skipped: a pod create is in flight"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs lockedBuffer
+			rt := newTestRuntimeCfg(t, Config{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, Deps{})
+			podsRoot := rt.cache.PodsRoot()
+
+			stale := rt.cache.PodDir(putUntrackedPodDir(t, rt, "pod-stale"))
+			live := rt.cache.PodDir(putUntrackedPodDir(t, rt, "pod-live"))
+			registerLivePod(rt, "pod-live")
+			target := t.TempDir()
+			mustWrite(t, filepath.Join(target, "kept"), "x")
+			link := filepath.Join(podsRoot, "pod-link")
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			dot := filepath.Join(podsRoot, ".Spotlight-V100")
+			notPod := filepath.Join(podsRoot, "Not_A_Pod")
+			mustMkdir(t, dot)
+			mustMkdir(t, notPod)
+			keep := []string{stale, live, link, filepath.Join(target, "kept"), dot, notPod}
+			if tc.creating {
+				creating := rt.cache.PodDir(putUntrackedPodDir(t, rt, "pod-new"))
+				rt.mu.Lock()
+				rt.creating["pod-new"]++
+				rt.mu.Unlock()
+				keep = append(keep, creating)
+			}
+
+			if err := rt.ReapOrphanedPods(); err != nil {
+				t.Fatalf("ReapOrphanedPods: %v", err)
+			}
+			for _, p := range keep {
+				if _, err := os.Lstat(p); err != nil {
+					t.Errorf("%s did not survive the startup pass: %v", p, err)
+				}
+			}
+			if fi, err := os.Lstat(link); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+				t.Errorf("the link entry = %v (err %v), want it kept as a link", fi, err)
+			}
+			if !strings.Contains(logs.String(), tc.wantLog) {
+				t.Errorf("startup log lacks %q:\n%s", tc.wantLog, logs.String())
+			}
+		})
+	}
+}
