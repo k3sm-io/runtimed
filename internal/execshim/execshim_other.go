@@ -38,4 +38,4 @@ func RunPodLaunch(profile string, argv []string, spec supervisor.LaunchSpec, pay
 func Serve() int { return supervisor.ShimExitSetup }
 
 // RunExecSession is unsupported off darwin/cgo.
-func RunExecSession(string, string, []string) error { return ErrUnsupported }
+func RunExecSession(string, string, []string, bool) error { return ErrUnsupported }
