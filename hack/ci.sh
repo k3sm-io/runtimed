@@ -323,6 +323,13 @@ Signed-off-by: A <a+b@users.noreply.github.com>' || { echo "FAIL: [runtimed] DCO
 ! dco_signed 'a@example.com' 'x
 
 Co-authored-by: A <a@example.com>' || { echo "FAIL: [runtimed] DCO self-test: an unsigned commit passed"; exit 1; }
+dco_signed 'c@example.com' "x
+
+$(printf '%01100d' 0)
+
+Signed-off-by: A <a@example.com>
+Signed-off-by: B <b@example.com>
+Signed-off-by: C <c@example.com>" || { echo "FAIL: [runtimed] DCO self-test: a long message signed last was rejected"; exit 1; }
 # hack/dco-exceptions is the reviewed list of commits the check skips, one per line:
 # "<full 40-hex sha> <reason of at least 20 characters>"; blank lines and # comments are
 # allowed. Every entry is printed as EXEMPT on every run (an exemption nobody sees is an
