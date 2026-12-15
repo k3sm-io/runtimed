@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -383,6 +384,58 @@ func TestOpenDirForRemovalRefusesASwappedEntry(t *testing.T) {
 			}
 			if after.Mode != before.Mode || after.Flags != before.Flags {
 				t.Errorf("the swapped-in entry changed: mode %o -> %o, flags %#x -> %#x", before.Mode, after.Mode, before.Flags, after.Flags)
+			}
+		})
+	}
+}
+
+// TestRemoveTreeAtStopsAtAnotherDevice pins Unlock's device guard through its
+// seam (a mount point is not a unit-test fixture): a directory reporting
+// another device than the tree's root is neither entered nor removed, and the
+// removal stops with ErrCrossDevice naming it.
+func TestRemoveTreeAtStopsAtAnotherDevice(t *testing.T) {
+	cases := []struct {
+		name    string
+		foreign string // the directory, under the tree, on another device
+	}{
+		{"a mount right under the root", "mnt"},
+		{"a mount further down", "a/b/mnt"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			tree := filepath.Join(base, "tree")
+			foreign := filepath.Join(tree, tc.foreign)
+			if err := os.MkdirAll(foreign, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			plantFile(t, filepath.Join(foreign, "data"))
+			plantFile(t, filepath.Join(tree, "f"))
+			var fst unix.Stat_t
+			if err := unix.Lstat(foreign, &fst); err != nil {
+				t.Fatal(err)
+			}
+			b := TreeBounds{Depth: 8, Unlock: true, devOf: func(st *unix.Stat_t) uint64 {
+				if st.Dev == fst.Dev && st.Ino == fst.Ino {
+					return uint64(st.Dev) + 1
+				}
+				return uint64(st.Dev)
+			}}
+			dfd, err := unix.Open(base, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(dfd)
+
+			err = RemoveTreeAt(dfd, "tree", b)
+			if !errors.Is(err, ErrCrossDevice) {
+				t.Fatalf("RemoveTreeAt = %v, want ErrCrossDevice", err)
+			}
+			if !strings.Contains(err.Error(), "mnt") {
+				t.Errorf("err does not name the directory on another device: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(foreign, "data")); err != nil {
+				t.Errorf("the directory on another device was entered: %v", err)
 			}
 		})
 	}

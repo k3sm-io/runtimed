@@ -112,14 +112,47 @@ func openChildDir(dirfd int, name string, create bool, mode uint32) (int, error)
 // second link keeps its flags, since the other link may be outside the tree;
 // its unlink then fails and is reported. Unlocking is best effort: a change
 // the kernel refuses is left to the removal that follows to report.
+//
+// Unlock also keeps the removal on one device: every entry must be on the
+// device name itself is on, so a directory with another mounted there is
+// neither entered, changed nor removed; the removal stops at it with
+// ErrCrossDevice, naming it, and leaves it in place.
 type TreeBounds struct {
 	Depth, Entries int
 	Unlock         bool
+
+	// devOf is the device check's seam: the device an entry's stat names.
+	// Nil is the stat's own st_dev; a test sets it, because a mount point is
+	// not a unit-test fixture.
+	devOf func(st *unix.Stat_t) uint64
 }
 
 // ErrTreeTooLarge is returned by RemoveTreeAt when the tree passes its
 // TreeBounds. What was not yet removed is left on disk.
 var ErrTreeTooLarge = errors.New("tree is larger than its bound")
+
+// ErrCrossDevice is returned by RemoveTreeAt with Unlock when the tree holds
+// an entry on another device than its root (a mount point). That entry and
+// what is below it are left on disk.
+var ErrCrossDevice = errors.New("tree crosses onto another device")
+
+// stDev is the device an entry's stat names.
+func stDev(st *unix.Stat_t) uint64 { return uint64(st.Dev) }
+
+// stepOpts carries RemoveTreeAt's per-tree choices into each removeStep.
+type stepOpts struct {
+	unlock bool
+	// onDev, when set, reports whether an entry is on the tree's device.
+	onDev func(st *unix.Stat_t) bool
+}
+
+// crossDevice reports an entry the device guard refuses, as ErrCrossDevice.
+func (o stepOpts) crossDevice(st *unix.Stat_t, name string) error {
+	if o.onDev == nil || o.onDev(st) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrCrossDevice, name)
+}
 
 // removeBatch is how many names RemoveTreeAt reads from a directory at once.
 const removeBatch = 256
@@ -141,6 +174,22 @@ const removeBatch = 256
 func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 	if b.Depth < 1 {
 		return fmt.Errorf("remove %s: no depth bound", name)
+	}
+	opts := stepOpts{unlock: b.Unlock}
+	if b.Unlock {
+		var root unix.Stat_t
+		if err := unix.Fstatat(dirfd, name, &root, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return nil
+			}
+			return fmt.Errorf("remove %s: %w", name, err)
+		}
+		devOf := b.devOf
+		if devOf == nil {
+			devOf = stDev
+		}
+		rootDev := devOf(&root)
+		opts.onDev = func(st *unix.Stat_t) bool { return devOf(st) == rootDev }
 	}
 	path := []string{name}
 	removed := 0
@@ -166,7 +215,7 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 			return fmt.Errorf("remove %s: %w", strings.Join(path, "/"), err)
 		}
 		leaf := path[len(path)-1]
-		sub, done, err := removeStep(pfd, leaf, b.Unlock, count)
+		sub, done, err := removeStep(pfd, leaf, opts, count)
 		unix.Close(pfd)
 		if err != nil {
 			return fmt.Errorf("remove %s: %w", strings.Join(path, "/"), err)
@@ -189,13 +238,18 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 // removeBatch of its non-directory entries unlinked and returns its first
 // subdirectory to descend into, or, empty, is removed itself (done).
 // Every removal, and every entry found gone, is counted, so each step that
-// does not descend counts at least once. unlock is TreeBounds.Unlock.
-func removeStep(pfd int, leaf string, unlock bool, count func() error) (sub string, done bool, err error) {
+// does not descend counts at least once. An entry on another device than the
+// tree's (o.onDev) is refused before anything is done to it or below it.
+func removeStep(pfd int, leaf string, o stepOpts, count func() error) (sub string, done bool, err error) {
+	unlock := o.unlock
 	var st unix.Stat_t
 	if err := unix.Fstatat(pfd, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "", true, count()
 		}
+		return "", false, err
+	}
+	if err := o.crossDevice(&st, leaf); err != nil {
 		return "", false, err
 	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFDIR {
@@ -233,6 +287,10 @@ func removeStep(pfd int, leaf string, unlock bool, count func() error) (sub stri
 				}
 				continue
 			}
+			d.Close()
+			return "", false, err
+		}
+		if err := o.crossDevice(&cst, n); err != nil {
 			d.Close()
 			return "", false, err
 		}
