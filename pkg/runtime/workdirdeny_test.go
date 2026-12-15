@@ -374,7 +374,7 @@ func TestStateDirReachesTheProfile(t *testing.T) {
 		"trailing slash":      func(root string) string { return filepath.Dir(root) + "/cp/" },
 		"filesystem root":     func(string) string { return "/" },
 		"the runtime root":    func(root string) string { return root },
-		"under the pods root": func(root string) string { return filepath.Join(root, "pods", "cp") },
+		"under the pods root": func(root string) string { return filepath.Join(root, image.PodsSubdir, "cp") },
 	} {
 		t.Run("refused/"+name, func(t *testing.T) {
 			bad := Config{Root: t.TempDir()}

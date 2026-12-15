@@ -17,6 +17,7 @@ limitations under the License.
 package pathsafe
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -125,6 +126,8 @@ type TreeBounds struct {
 	// Nil is the stat's own st_dev; a test sets it, because a mount point is
 	// not a unit-test fixture.
 	devOf func(st *unix.Stat_t) uint64
+	// guard is shared by every subtree of a verified removal.
+	guard *removalGuard
 }
 
 // ErrTreeTooLarge is returned by RemoveTreeAt when the tree passes its
@@ -139,8 +142,101 @@ var ErrCrossDevice = errors.New("tree crosses onto another device")
 // stDev is the device an entry's stat names.
 func stDev(st *unix.Stat_t) uint64 { return uint64(st.Dev) }
 
-// stepOpts carries RemoveTreeAt's per-tree choices into each removeStep.
+// removalGuard enforces the runtime deadline and remaining logical bytes.
+type removalGuard struct {
+	ctx       context.Context
+	dev       uint64
+	remaining int64
+}
+
+func (g *removalGuard) charge(st *unix.Stat_t) error {
+	if g == nil {
+		return nil
+	}
+	if err := g.ctx.Err(); err != nil {
+		return err
+	}
+	if uint32(st.Mode)&unix.S_IFMT == unix.S_IFREG {
+		if st.Size < 0 || st.Size > g.remaining {
+			return ErrTreeTooLarge
+		}
+		g.remaining -= st.Size
+	}
+	return nil
+}
+
+// RemoveVerifiedTreeAt keeps the checked directory open while emptying it.
+// A rename cannot redirect the walk. If the name changes, leave it alone.
+// Cancellation or growth past the measured size can leave a partial tree.
+func RemoveVerifiedTreeAt(ctx context.Context, parent int, name string, want unix.Stat_t, limit int64, b TreeBounds) error {
+	if limit < 0 || b.Depth < 2 || !b.Unlock || name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return unix.EINVAL
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var pst unix.Stat_t
+	if err := unix.Fstat(parent, &pst); err != nil {
+		return err
+	}
+	if pst.Dev != want.Dev {
+		return ErrCrossDevice
+	}
+	fd, err := unix.Openat(parent, name, DirFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	var got unix.Stat_t
+	if err := unix.Fstat(fd, &got); err != nil {
+		return err
+	}
+	if !sameDir(&got, &want) || got.Ctim != want.Ctim {
+		return ErrSymlinkedPath
+	}
+	if err := unlockDir(fd, &want); err != nil {
+		return err
+	}
+	b.Depth--
+	b.guard = &removalGuard{ctx: ctx, dev: stDev(&want), remaining: limit}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		batch, err := unix.Openat(fd, ".", DirFlags, 0)
+		if err != nil {
+			return err
+		}
+		d := os.NewFile(uintptr(batch), name)
+		names, err := d.Readdirnames(removeBatch)
+		_ = d.Close()
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if len(names) == 0 {
+			break
+		}
+		for _, child := range names {
+			if err := RemoveTreeAt(fd, child, b); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := unix.Fstatat(parent, name, &got, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if !sameDir(&got, &want) {
+		return ErrSymlinkedPath
+	}
+	return unix.Unlinkat(parent, name, unix.AT_REMOVEDIR)
+}
+
+// stepOpts carries the choices for one walk.
 type stepOpts struct {
+	guard  *removalGuard
 	unlock bool
 	// onDev, when set, reports whether an entry is on the tree's device.
 	onDev func(st *unix.Stat_t) bool
@@ -175,7 +271,7 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 	if b.Depth < 1 {
 		return fmt.Errorf("remove %s: no depth bound", name)
 	}
-	opts := stepOpts{unlock: b.Unlock}
+	opts := stepOpts{unlock: b.Unlock, guard: b.guard}
 	if b.Unlock {
 		var root unix.Stat_t
 		if err := unix.Fstatat(dirfd, name, &root, unix.AT_SYMLINK_NOFOLLOW); err != nil {
@@ -189,6 +285,9 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 			devOf = stDev
 		}
 		rootDev := devOf(&root)
+		if b.guard != nil && rootDev != b.guard.dev {
+			return ErrCrossDevice
+		}
 		opts.onDev = func(st *unix.Stat_t) bool { return devOf(st) == rootDev }
 	}
 	path := []string{name}
@@ -200,7 +299,12 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 		return nil
 	}
 	for len(path) > 0 {
-		pfd, err := openPathAt(dirfd, path[:len(path)-1])
+		if b.guard != nil {
+			if err := b.guard.ctx.Err(); err != nil {
+				return err
+			}
+		}
+		pfd, err := openPathAt(dirfd, path[:len(path)-1], b.guard)
 		if errors.Is(err, unix.ENOENT) {
 			// An ancestor went away while this ran; what was below it went
 			// with it. Counted like a removal, so a pod racing names in and
@@ -256,6 +360,9 @@ func removeStep(pfd int, leaf string, o stepOpts, count func() error) (sub strin
 		if err := count(); err != nil {
 			return "", false, err
 		}
+		if err := o.guard.charge(&st); err != nil {
+			return "", false, err
+		}
 		if unlock {
 			unlockFile(pfd, leaf, &st)
 		}
@@ -302,6 +409,10 @@ func removeStep(pfd int, leaf string, o stepOpts, count func() error) (sub strin
 			d.Close()
 			return "", false, err
 		}
+		if err := o.guard.charge(&cst); err != nil {
+			d.Close()
+			return "", false, err
+		}
 		if unlock {
 			unlockFile(fd, n, &cst)
 		}
@@ -315,6 +426,9 @@ func removeStep(pfd int, leaf string, o stepOpts, count func() error) (sub strin
 		return "", false, nil // more may follow; the next step reads again
 	}
 	if err := count(); err != nil {
+		return "", false, err
+	}
+	if err := o.guard.charge(&st); err != nil {
 		return "", false, err
 	}
 	if err := unix.Unlinkat(pfd, leaf, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
@@ -401,13 +515,23 @@ func unlockDir(fd int, want *unix.Stat_t) error {
 // openPathAt opens the directory reached from dirfd through names, each
 // opened with O_NOFOLLOW relative to the one before; no names opens dirfd
 // itself. A component that is a link or not a directory is refused.
-func openPathAt(dirfd int, names []string) (int, error) {
+func openPathAt(dirfd int, names []string, guard *removalGuard) (int, error) {
 	fd, err := unix.Openat(dirfd, ".", DirFlags, 0)
 	if err != nil {
 		return -1, err
 	}
 	for _, n := range names {
 		next, err := openChildDir(fd, n, false, 0)
+		if err == nil && guard != nil {
+			var st unix.Stat_t
+			err = unix.Fstat(next, &st)
+			if err == nil && stDev(&st) != guard.dev {
+				err = ErrCrossDevice
+			}
+			if err != nil {
+				unix.Close(next)
+			}
+		}
 		unix.Close(fd)
 		if err != nil {
 			return -1, err
