@@ -1,6 +1,6 @@
-<!-- markframe:start -->
+<!-- readme-header:start -->
 <p align="center">
-  <img src="./brand/readme/hero.svg" width="100%" alt="k3sm runtimed -- Seatbelt &amp; APFS pods. Opt-in Linux micro-VMs."/>
+  <img src="./brand/readme/hero.svg" width="100%" alt="k3sm runtimed: Seatbelt &amp; APFS pods. Opt-in Linux micro-VMs."/>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 </p>
 
 ---
-<!-- markframe:end -->
+<!-- readme-header:end -->
 
 # runtimed
 
