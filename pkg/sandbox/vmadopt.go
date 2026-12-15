@@ -527,8 +527,9 @@ var ErrVMRecordsUnreadable = errors.New("sandbox: the vm reap store cannot be re
 // ProbeUnadoptedHelper is UnadoptedHelper for a caller that acts destructively
 // on a "no": a helper found running is reported as UnadoptedHelper reports
 // it, and otherwise a store or any record it could not read is an error
-// wrapping ErrVMRecordsUnreadable, never a "no". Records are named by process
-// group, not by pod, so any unread record may be podID's.
+// wrapping ErrVMRecordsUnreadable, never a "no"; the error names the store's
+// path. Records are named by process group, not by pod, so any unread record
+// may be podID's.
 func (b *VMBackend) ProbeUnadoptedHelper(podID string) (int, bool, error) {
 	b.mu.Lock()
 	_, live := b.live[podID]
@@ -546,7 +547,7 @@ func (b *VMBackend) ProbeUnadoptedHelper(podID string) (int, bool, error) {
 		}
 	}
 	if unreadable > 0 {
-		return 0, false, fmt.Errorf("%w: %d record(s) could not be read", ErrVMRecordsUnreadable, unreadable)
+		return 0, false, fmt.Errorf("%w: %d record(s) in %s could not be read", ErrVMRecordsUnreadable, unreadable, b.vmReapRoot())
 	}
 	return 0, false, nil
 }

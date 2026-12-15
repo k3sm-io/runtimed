@@ -185,6 +185,44 @@ func (unreadableVMStore) ProbeUnadoptedHelper(string) (int, bool, error) {
 	return 0, false, sandbox.ErrVMRecordsUnreadable
 }
 
+// TestCreateVMPodRefusedOnUnreadableVMStore pins CreatePod's fail-closed check:
+// with a vm reap store it cannot read, the backend cannot rule out a live
+// helper sharing the pod dir, so the create is refused before anything is
+// booted, with an error naming the store fix, and the existing pod dir a live
+// guest may share is left whole (a failed create would have removed it).
+func TestCreateVMPodRefusedOnUnreadableVMStore(t *testing.T) {
+	vmb := &fakeVMBackend{available: true, bootOK: true}
+	rt := newTestRuntime(t, Deps{
+		VMBackend: unreadableVMStore{vmb},
+		Network:   &guestNetworkerNetwork{cfg: testGuestNetwork(), ok: true},
+		Resolver:  fakeResolver{},
+	})
+	const podID = "pod-vm-doubt"
+	pid := putUntrackedPodDir(t, rt, podID)
+	kept := filepath.Join(rt.cache.PodDir(pid), "kept")
+	mustWrite(t, kept, "x")
+
+	resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: vmPodBox(rt, podID, 5)})
+	if !errors.Is(err, sandbox.ErrVMRecordsUnreadable) {
+		t.Fatalf("CreatePod = (%v, %v), want a refusal wrapping ErrVMRecordsUnreadable", resp, err)
+	}
+	if !strings.Contains(err.Error(), "permissions") {
+		t.Errorf("the refusal does not say to fix the store's permissions: %v", err)
+	}
+	vmb.mu.Lock()
+	calls := vmb.createCalls
+	vmb.mu.Unlock()
+	if calls != 0 {
+		t.Errorf("CreateVM called %d times beside an unreadable store, want 0", calls)
+	}
+	if _, ok := rt.lookupPod(podID); ok {
+		t.Error("the refused pod was registered")
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Errorf("the refused create removed the pod dir: %v", err)
+	}
+}
+
 // TestStartupSweepKeepsStalePodDirs pins that the startup pass over the pods
 // root only reports: at startup an untracked dir may be a pod the node is
 // about to re-create in place, emptyDir data included, so it counts the dirs

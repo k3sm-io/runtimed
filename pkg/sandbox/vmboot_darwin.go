@@ -58,7 +58,15 @@ func (b *VMBackend) CreateVM(ctx context.Context, spec VMSpec) error {
 	// Never a second guest beside a live one: a helper recorded for this pod
 	// that is still the recorded instance, and that this runtime neither
 	// adopted nor stopped, is running the pod's guest already (UnadoptedHelper).
-	if pid, ok := b.UnadoptedHelper(spec.PodID); ok {
+	// A reap store or record that cannot be read may be that helper's, so it
+	// refuses too: an unreadable store is abnormal, and a refused create is the
+	// cheap side of booting a second guest beside a live one.
+	pid, ok, err := b.ProbeUnadoptedHelper(spec.PodID)
+	if err != nil {
+		return fmt.Errorf("create vm for pod %s: refusing to boot while the vm reap store %s cannot be read, since a helper still running this pod's guest cannot be ruled out; fix the store's permissions so this runtime can read it: %w",
+			spec.PodID, b.vmReapRoot(), err)
+	}
+	if ok {
 		b.logger().Warn("refusing to boot a vm pod while a helper this runtime does not own still runs its guest",
 			"pod", spec.PodID, "pid", pid)
 		return fmt.Errorf("create vm for pod %s: helper pid %d: %w", spec.PodID, pid, ErrVMHelperHeld)

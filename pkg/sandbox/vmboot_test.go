@@ -1579,3 +1579,60 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+// TestCreateVMRefusesBesideAnUnreadableReapStore pins CreateVM's fail-closed
+// check: a reap store, or a record in it, that cannot be read may be a live
+// helper's for this pod, so the boot is refused with an error naming the
+// store, no helper is spawned and nothing in the pod dir is touched.
+func TestCreateVMRefusesBesideAnUnreadableReapStore(t *testing.T) {
+	cases := []struct {
+		name string
+		lock func(t *testing.T, store string) string
+	}{
+		{"an unreadable store", func(_ *testing.T, store string) string { return store }},
+		{"an unreadable record", func(t *testing.T, store string) string {
+			rec := filepath.Join(store, "941.json")
+			if err := os.WriteFile(rec, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return rec
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			spec := labSpec(t, root)
+			kept := filepath.Join(spec.PodDir, "kept")
+			if err := os.WriteFile(kept, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			b, sp, _, _ := labBackend(t, root, func(context.Context, string) error { return nil })
+			store := filepath.Join(root, VMReapSubdir)
+			if err := os.MkdirAll(store, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			lock := tc.lock(t, store)
+			if err := os.Chmod(lock, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lock, 0o700) })
+
+			err := b.CreateVM(context.Background(), spec)
+			if !errors.Is(err, ErrVMRecordsUnreadable) {
+				t.Fatalf("CreateVM err = %v, want ErrVMRecordsUnreadable", err)
+			}
+			if !strings.Contains(err.Error(), store) || !strings.Contains(err.Error(), "permissions") {
+				t.Errorf("err does not name the store %s and the permissions fix: %v", store, err)
+			}
+			sp.mu.Lock()
+			spawned := len(sp.specs)
+			sp.mu.Unlock()
+			if spawned != 0 {
+				t.Errorf("spawned %d helpers beside an unreadable reap store; want 0", spawned)
+			}
+			if _, err := os.Stat(kept); err != nil {
+				t.Errorf("the pod dir lost its contents: %v", err)
+			}
+		})
+	}
+}
