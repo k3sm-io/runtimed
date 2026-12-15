@@ -29,6 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
+	"k3sm.io/runtimed/pkg/sandbox"
 )
 
 // relaxPodTree undoes the locks the fixtures below put on a pod's tree, so a
@@ -122,18 +123,20 @@ func TestRemovePodDirReadOnlyTree(t *testing.T) {
 func TestDeletePodRemovesUntrackedPodDir(t *testing.T) {
 	cases := []struct {
 		name     string
+		vm       VMBackend
 		reap     bool
 		track    func(t *testing.T, rt *Runtime, id string)
 		wantGone bool
 	}{
-		{"untracked after the startup reap", true, nil, true},
-		{"before the startup reap", false, nil, false},
-		{"an in-flight create", true, func(_ *testing.T, rt *Runtime, id string) {
+		{"untracked after the startup reap", nil, true, nil, true},
+		{"before the startup reap", nil, false, nil, false},
+		{"an in-flight create", nil, true, func(_ *testing.T, rt *Runtime, id string) {
 			rt.mu.Lock()
 			rt.creating[id]++
 			rt.mu.Unlock()
 		}, false},
-		{"a durable reap record", true, func(t *testing.T, rt *Runtime, id string) {
+		{"an unreadable vm reap store", unreadableVMStore{&fakeVMBackend{}}, true, nil, false},
+		{"a durable reap record", nil, true, func(t *testing.T, rt *Runtime, id string) {
 			dir, err := rt.podReapDir(id)
 			if err != nil {
 				t.Fatalf("podReapDir: %v", err)
@@ -148,7 +151,7 @@ func TestDeletePodRemovesUntrackedPodDir(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := newTestRuntime(t, Deps{})
+			rt := newTestRuntime(t, Deps{VMBackend: tc.vm})
 			const podID = "pod-gone"
 			pid := putUntrackedPodDir(t, rt, podID)
 			podDir := rt.cache.PodDir(pid)
@@ -172,6 +175,14 @@ func TestDeletePodRemovesUntrackedPodDir(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unreadableVMStore is a vm backend whose reap store cannot be read, so it
+// cannot tell whether a helper still runs for any pod.
+type unreadableVMStore struct{ *fakeVMBackend }
+
+func (unreadableVMStore) ProbeUnadoptedHelper(string) (int, bool, error) {
+	return 0, false, sandbox.ErrVMRecordsUnreadable
 }
 
 // TestStartupSweepKeepsStalePodDirs pins that the startup pass over the pods

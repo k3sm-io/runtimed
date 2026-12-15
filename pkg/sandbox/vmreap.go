@@ -251,16 +251,24 @@ func (b *VMBackend) retireVMProcRecord(rec vmProcRecord) {
 // Same posture as podreap's enumerator, for the same reason — an unreadable
 // best-effort store must never crash-loop the node.
 func (b *VMBackend) listVMProcRecords() (records []vmProcRecord, quarantine []string, err error) {
+	records, quarantine, _, err = b.readVMProcRecords()
+	return records, quarantine, err
+}
+
+// readVMProcRecords is listVMProcRecords that also counts the records it
+// could not read (each logged and retained, as listVMProcRecords documents),
+// for a caller that must treat an unread record as a doubt.
+func (b *VMBackend) readVMProcRecords() (records []vmProcRecord, quarantine []string, unreadable int, err error) {
 	root := b.vmReapRoot()
 	if root == "" {
-		return nil, nil, nil
+		return nil, nil, 0, nil
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil, nil
+			return nil, nil, 0, nil
 		}
-		return nil, nil, fmt.Errorf("read the vm reap store %s: %w", root, err)
+		return nil, nil, 0, fmt.Errorf("read the vm reap store %s: %w", root, err)
 	}
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
@@ -270,6 +278,7 @@ func (b *VMBackend) listVMProcRecords() (records []vmProcRecord, quarantine []st
 		data, rerr := os.ReadFile(path)
 		if rerr != nil {
 			b.logger().Warn("read a vm reap record (retained for the next start)", "path", path, "err", rerr)
+			unreadable++
 			continue
 		}
 		var rec vmProcRecord
@@ -280,7 +289,7 @@ func (b *VMBackend) listVMProcRecords() (records []vmProcRecord, quarantine []st
 		rec.path = path
 		records = append(records, rec)
 	}
-	return records, quarantine, nil
+	return records, quarantine, unreadable, nil
 }
 
 // vmReapDecision computes, from the durable records and a live process-GROUP

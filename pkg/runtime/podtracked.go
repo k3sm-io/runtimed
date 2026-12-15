@@ -18,7 +18,20 @@ package runtime
 
 import (
 	"k3sm.io/runtimed/pkg/image"
+	"k3sm.io/runtimed/pkg/sandbox"
 )
+
+// unadoptedHelperChecker is the fail-closed form of unadoptedHelperProber: it
+// reports a vm reap store or record it cannot read as an error rather than as
+// "no helper runs". podUntracked prefers it, because its answer decides a
+// removal (DeletePod) as well as a GC skip. *sandbox.VMBackend has it.
+type unadoptedHelperChecker interface {
+	ProbeUnadoptedHelper(podID string) (pid int, running bool, err error)
+}
+
+// The shipped backend must report the doubt, or an unreadable store reads as
+// an untracked pod.
+var _ unadoptedHelperChecker = (*sandbox.VMBackend)(nil)
 
 // endCreatingLocked ends one in-flight CreatePod for podID. r.mu must be held.
 func (r *Runtime) endCreatingLocked(podID string) {
@@ -42,7 +55,9 @@ func (r *Runtime) endCreatingLocked(podID string) {
 //   - a durable process record under the pod-reap store names a process group
 //     a previous run left, and a reap-store read error is a doubt (a reap
 //     directory with no record file in it is not a record);
-//   - a vm host helper that still runs for the pod, unadopted, holds a guest.
+//   - a vm host helper that still runs for the pod, unadopted, holds a guest,
+//     and a vm reap store or record that cannot be read may name one (records
+//     are named by process group, so any unread record may be this pod's).
 func (r *Runtime) podUntracked(id image.PodID) bool {
 	podID := id.String()
 	r.mu.Lock()
@@ -56,8 +71,13 @@ func (r *Runtime) podUntracked(id image.PodID) bool {
 	if has, ok := r.podHasReapRecord(podID); !ok || has {
 		return false
 	}
-	if pr, ok := r.vmBackend.(unadoptedHelperProber); ok {
-		if _, running := pr.UnadoptedHelper(podID); running {
+	switch vb := r.vmBackend.(type) {
+	case unadoptedHelperChecker:
+		if _, running, err := vb.ProbeUnadoptedHelper(podID); err != nil || running {
+			return false
+		}
+	case unadoptedHelperProber:
+		if _, running := vb.UnadoptedHelper(podID); running {
 			return false
 		}
 	}

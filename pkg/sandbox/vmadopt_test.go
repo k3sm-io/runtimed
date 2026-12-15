@@ -535,3 +535,52 @@ func TestOpenVMHostLogTruncatesAtSpawnOnly(t *testing.T) {
 		t.Errorf("a tail read changed the file size from %d to %d", before.Size(), after.Size())
 	}
 }
+
+// TestProbeUnadoptedHelperFailsClosed pins the doubt UnadoptedHelper hides: a
+// reap store, or any record in it, that cannot be read may name the pod's live
+// helper (records are named by process group), so ProbeUnadoptedHelper reports
+// it as ErrVMRecordsUnreadable rather than as "none runs", while a helper it
+// can see is still reported running. UnadoptedHelper keeps answering false.
+func TestProbeUnadoptedHelperFailsClosed(t *testing.T) {
+	cases := []struct {
+		name        string
+		plant       func(t *testing.T, w *adoptWorld) (podID string, lock string)
+		wantRunning bool
+		wantErr     bool
+	}{
+		{"an unreadable store", func(_ *testing.T, w *adoptWorld) (string, string) {
+			return "pod931", filepath.Join(w.root, VMReapSubdir)
+		}, false, true},
+		{"an unreadable record", func(t *testing.T, w *adoptWorld) (string, string) {
+			rec := w.record(t, adoptableRecord(932))
+			return rec.PodID, filepath.Join(w.root, VMReapSubdir, "932.json")
+		}, false, true},
+		{"a live helper beside an unreadable record", func(t *testing.T, w *adoptWorld) (string, string) {
+			w.record(t, adoptableRecord(933))
+			rec := w.record(t, adoptableRecord(934))
+			return rec.PodID, filepath.Join(w.root, VMReapSubdir, "933.json")
+		}, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newAdoptWorld(t)
+			podID, lock := tc.plant(t, w)
+			if err := os.Chmod(lock, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lock, 0o700) })
+			b := w.backend()
+
+			_, running, err := b.ProbeUnadoptedHelper(podID)
+			if running != tc.wantRunning {
+				t.Errorf("ProbeUnadoptedHelper running = %v, want %v", running, tc.wantRunning)
+			}
+			if gotErr := errors.Is(err, ErrVMRecordsUnreadable); gotErr != tc.wantErr {
+				t.Errorf("ProbeUnadoptedHelper err = %v, want ErrVMRecordsUnreadable: %v", err, tc.wantErr)
+			}
+			if _, ok := b.UnadoptedHelper(podID); ok != tc.wantRunning {
+				t.Errorf("UnadoptedHelper = %v, want %v", ok, tc.wantRunning)
+			}
+		})
+	}
+}

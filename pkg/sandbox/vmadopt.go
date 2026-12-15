@@ -511,23 +511,44 @@ func (b *VMBackend) DetachVMs() {
 // a second guest is never booted beside it; the fail-closed outcome is a pod
 // that cannot be created until the helper is adopted or stopped (the next
 // daemon start decides it), never two guests for one pod.
+//
+// A store or record it cannot read answers false; ProbeUnadoptedHelper is the
+// form that reports that doubt.
 func (b *VMBackend) UnadoptedHelper(podID string) (int, bool) {
+	pid, running, _ := b.ProbeUnadoptedHelper(podID)
+	return pid, running
+}
+
+// ErrVMRecordsUnreadable is returned by ProbeUnadoptedHelper when the vm reap
+// store, or a record in it, cannot be read: an unread record may be the pod's
+// live helper, so whether one runs cannot be told.
+var ErrVMRecordsUnreadable = errors.New("sandbox: the vm reap store cannot be read")
+
+// ProbeUnadoptedHelper is UnadoptedHelper for a caller that acts destructively
+// on a "no": a helper found running is reported as UnadoptedHelper reports
+// it, and otherwise a store or any record it could not read is an error
+// wrapping ErrVMRecordsUnreadable, never a "no". Records are named by process
+// group, not by pod, so any unread record may be podID's.
+func (b *VMBackend) ProbeUnadoptedHelper(podID string) (int, bool, error) {
 	b.mu.Lock()
 	_, live := b.live[podID]
 	b.mu.Unlock()
 	if live {
-		return 0, false
+		return 0, false, nil
 	}
-	records, _, err := b.listVMProcRecords()
+	records, _, unreadable, err := b.readVMProcRecords()
 	if err != nil {
-		return 0, false
+		return 0, false, fmt.Errorf("%w: %w", ErrVMRecordsUnreadable, err)
 	}
 	for _, r := range records {
 		if r.PodID == podID && r.Pgid > 1 && r.StartUnixNano != 0 && b.groupIsRecordedVMInstance(r) {
-			return r.Pgid, true
+			return r.Pgid, true, nil
 		}
 	}
-	return 0, false
+	if unreadable > 0 {
+		return 0, false, fmt.Errorf("%w: %d record(s) could not be read", ErrVMRecordsUnreadable, unreadable)
+	}
+	return 0, false, nil
 }
 
 // vmRunDirProven reports whether rec's run dir is inside this node's run tree,
