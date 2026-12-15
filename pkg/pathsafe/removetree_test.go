@@ -313,3 +313,77 @@ func chflags(t *testing.T, p string, flags int) {
 		t.Fatal(err)
 	}
 }
+
+// TestOpenDirForRemovalRefusesASwappedEntry pins the identity checks behind
+// Unlock: when the name the walk recorded as a directory is swapped before
+// it is unlocked, nothing is chmodded or unflagged and the step is refused.
+// The unreadable-directory row reaches the name-based fchmodat fallback, the
+// read-only row the descriptor path (unlockDir).
+func TestOpenDirForRemovalRefusesASwappedEntry(t *testing.T) {
+	cases := []struct {
+		name string
+		// swap puts something else at leaf and returns it.
+		swap         func(t *testing.T, base, leaf string)
+		wantSymlinky bool // the refusal is ErrSymlinkedPath
+	}{
+		{"an unreadable directory", func(t *testing.T, _, leaf string) {
+			mkdir(t, leaf)
+			chmod(t, leaf, 0o000)
+		}, true},
+		{"a read-only directory", func(t *testing.T, _, leaf string) {
+			mkdir(t, leaf)
+			chmod(t, leaf, 0o555)
+		}, true},
+		{"a hard link to an unreadable file outside", func(t *testing.T, base, leaf string) {
+			outside := filepath.Join(base, "outside")
+			plantFile(t, outside)
+			chmod(t, outside, 0o000)
+			if err := os.Link(outside, leaf); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			relaxTree(t, base)
+			leaf := filepath.Join(base, "d")
+			mkdir(t, leaf)
+			pfd, err := unix.Open(base, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(pfd)
+			var st unix.Stat_t
+			if err := unix.Fstatat(pfd, "d", &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				t.Fatal(err)
+			}
+			// The swap: the recorded directory moves aside and the name now
+			// means something else.
+			if err := os.Rename(leaf, filepath.Join(base, "aside")); err != nil {
+				t.Fatal(err)
+			}
+			tc.swap(t, base, leaf)
+			var before unix.Stat_t
+			if err := unix.Lstat(leaf, &before); err != nil {
+				t.Fatal(err)
+			}
+
+			fd, err := openDirForRemoval(pfd, "d", &st, true)
+			if err == nil {
+				unix.Close(fd)
+				t.Fatal("openDirForRemoval accepted an entry that is not the recorded directory")
+			}
+			if tc.wantSymlinky && !errors.Is(err, ErrSymlinkedPath) {
+				t.Errorf("err = %v, want ErrSymlinkedPath", err)
+			}
+			var after unix.Stat_t
+			if err := unix.Lstat(leaf, &after); err != nil {
+				t.Fatal(err)
+			}
+			if after.Mode != before.Mode || after.Flags != before.Flags {
+				t.Errorf("the swapped-in entry changed: mode %o -> %o, flags %#x -> %#x", before.Mode, after.Mode, before.Flags, after.Flags)
+			}
+		})
+	}
+}

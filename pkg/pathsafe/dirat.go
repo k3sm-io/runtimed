@@ -105,8 +105,10 @@ func openChildDir(dirfd int, name string, create bool, mode uint32) (int, error)
 // owner rwx before its entries are removed, and the user immutable and
 // append-only flags are cleared from a directory and from a regular file with
 // a single link. Every change goes through a descriptor opened with
-// O_NOFOLLOW, or, for a directory that cannot be opened, through fchmodat
-// with AT_SYMLINK_NOFOLLOW, so it never reaches through a link. A file with a
+// O_NOFOLLOW and checked to be the entry the walk recorded, or, for a
+// directory that cannot be opened, through fchmodat with AT_SYMLINK_NOFOLLOW
+// after the same check (openDirForRemoval names the race that leaves), so it
+// never reaches through a link. A file with a
 // second link keeps its flags, since the other link may be outside the tree;
 // its unlink then fails and is reported. Unlocking is best effort: a change
 // the kernel refuses is left to the removal that follows to report.
@@ -208,7 +210,7 @@ func removeStep(pfd int, leaf string, unlock bool, count func() error) (sub stri
 		}
 		return "", true, nil
 	}
-	fd, err := openDirForRemoval(pfd, leaf, unlock)
+	fd, err := openDirForRemoval(pfd, leaf, &st, unlock)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "", true, count()
@@ -271,35 +273,69 @@ const userLockFlags = unix.UF_IMMUTABLE | unix.UF_APPEND
 // search and empty it.
 const ownerRWX = 0o700
 
-// openDirForRemoval opens the directory leaf under pfd for RemoveTreeAt.
-// With unlock set, a directory that cannot be opened for lack of permission
-// is given owner rwx through fchmodat with AT_SYMLINK_NOFOLLOW (a link put in
-// its place is changed itself, never its target) and opened again, and the
-// opened directory is unlocked through its descriptor (unlockDir).
-func openDirForRemoval(pfd int, leaf string, unlock bool) (int, error) {
+// openDirForRemoval opens the directory leaf under pfd for RemoveTreeAt; st
+// is the walk's Fstatat of leaf (not following a link). With unlock set:
+//
+//   - a directory that cannot be opened for lack of permission (mode 000:
+//     opening a directory for reading needs read permission on it, which no
+//     descriptor-relative open avoids) is first Fstatat'd again and must still
+//     be a directory with the dev and inode the walk recorded; only then is it
+//     given owner rwx (its own mode plus 0700) through fchmodat with
+//     AT_SYMLINK_NOFOLLOW, and opened again. That chmod acts on a name, so a
+//     race remains between the re-check and the chmod: a process that can
+//     still write the parent could swap the name in that window for a hard
+//     link to a file it may link, which would gain owner rwx. RemoveTreeAt's
+//     callers remove trees whose writers have stopped, which closes it in
+//     practice;
+//   - the opened directory must be the one the walk recorded (dev and inode),
+//     or it is refused with ErrSymlinkedPath; it is then unlocked through its
+//     descriptor (unlockDir).
+func openDirForRemoval(pfd int, leaf string, st *unix.Stat_t, unlock bool) (int, error) {
 	fd, err := unix.Openat(pfd, leaf, DirFlags, 0)
 	if !unlock {
 		return fd, err
 	}
 	if errors.Is(err, unix.EACCES) {
-		if unix.Fchmodat(pfd, leaf, ownerRWX, unix.AT_SYMLINK_NOFOLLOW) == nil {
+		var now unix.Stat_t
+		if serr := unix.Fstatat(pfd, leaf, &now, unix.AT_SYMLINK_NOFOLLOW); serr != nil {
+			return -1, serr
+		}
+		if !sameDir(&now, st) {
+			return -1, fmt.Errorf("%w: %s changed during the removal", ErrSymlinkedPath, leaf)
+		}
+		if unix.Fchmodat(pfd, leaf, uint32(now.Mode)&0o7777|ownerRWX, unix.AT_SYMLINK_NOFOLLOW) == nil {
 			fd, err = unix.Openat(pfd, leaf, DirFlags, 0)
 		}
 	}
 	if err != nil {
 		return -1, err
 	}
-	unlockDir(fd)
+	if err := unlockDir(fd, st); err != nil {
+		unix.Close(fd)
+		return -1, fmt.Errorf("%s: %w", leaf, err)
+	}
 	return fd, nil
 }
 
+// sameDir reports whether a and b describe the same directory: both
+// directories, same device and inode.
+func sameDir(a, b *unix.Stat_t) bool {
+	return uint32(a.Mode)&unix.S_IFMT == unix.S_IFDIR && uint32(b.Mode)&unix.S_IFMT == unix.S_IFDIR &&
+		a.Dev == b.Dev && a.Ino == b.Ino
+}
+
 // unlockDir clears the user lock flags of the open directory fd and gives
-// its owner rwx, so its entries can be removed. Best effort: a refused change
+// its owner rwx, so its entries can be removed. fd must be the directory the
+// walk recorded as want (dev and inode), or nothing is changed and it is
+// refused with ErrSymlinkedPath. Otherwise best effort: a refused change
 // surfaces as the removal's own error.
-func unlockDir(fd int) {
+func unlockDir(fd int, want *unix.Stat_t) error {
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil {
-		return
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if !sameDir(&st, want) {
+		return fmt.Errorf("%w: the directory changed during the removal", ErrSymlinkedPath)
 	}
 	if st.Flags&userLockFlags != 0 {
 		_ = unix.Fchflags(fd, int(st.Flags&^userLockFlags)) // best effort, see above
@@ -307,6 +343,7 @@ func unlockDir(fd int) {
 	if mode := uint32(st.Mode); mode&ownerRWX != ownerRWX {
 		_ = unix.Fchmod(fd, mode&0o7777|ownerRWX) // best effort, see above
 	}
+	return nil
 }
 
 // unlockFile clears the user lock flags of name under dirfd, which st (its
