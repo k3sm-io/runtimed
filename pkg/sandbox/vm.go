@@ -393,6 +393,10 @@ type VMBackend struct {
 	// SUCCESSFUL CreateVM (or AdoptVM) and its stop, so membership means "this
 	// node holds a booted guest for this pod".
 	live map[string]*vmProc
+	// stopping counts the StopVM calls in progress per pod. StopVM takes the
+	// pod out of live before its stop, so this is what keeps Holds true until
+	// the helper is gone. Nil until the first stop.
+	stopping map[string]int
 	// sweepStarted is set when ReapOrphanVMs begins. From then on AdoptVM
 	// refuses: the sweep has classified the records, and a helper adopted after
 	// it would be one the sweep may already be killing.

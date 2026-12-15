@@ -112,16 +112,30 @@ type vmContainerStartStore interface {
 var _ vmContainerStartStore = (*sandbox.VMBackend)(nil)
 
 // refuseBesideUnadoptedHelper returns ErrVMHelperUnadoptable (wrapped) for a vm
-// pod whose recorded helper is alive and unowned, and nil otherwise.
+// pod whose recorded helper is alive and unowned, and nil otherwise. A vm reap
+// store or record the backend cannot read is refused too (wrapping
+// sandbox.ErrVMRecordsUnreadable, whose message names the store): the helper
+// it may hide would share the pod dir a failed create removes, and an
+// unreadable store is abnormal enough that a refused create is the right cost.
 func (r *Runtime) refuseBesideUnadoptedHelper(box *runtimev1.PodBox) error {
 	if box.GetSandboxProfile().GetBackend() != runtimev1.SandboxBackend_SANDBOX_BACKEND_VM {
 		return nil
 	}
-	pr, ok := r.vmBackend.(unadoptedHelperProber)
-	if !ok {
-		return nil
+	var pid int
+	var live bool
+	switch vb := r.vmBackend.(type) {
+	case unadoptedHelperChecker:
+		var err error
+		pid, live, err = vb.ProbeUnadoptedHelper(box.GetPodId())
+		if err != nil {
+			r.log.Warn("not creating a vm pod while the vm reap store cannot be read; fix its permissions",
+				"pod", box.GetPodId(), "err", err)
+			return fmt.Errorf("create pod %s: refusing while an earlier helper cannot be ruled out; fix the vm reap store's permissions so this runtime can read it: %w",
+				box.GetPodId(), err)
+		}
+	case unadoptedHelperProber:
+		pid, live = vb.UnadoptedHelper(box.GetPodId())
 	}
-	pid, live := pr.UnadoptedHelper(box.GetPodId())
 	if !live {
 		return nil
 	}

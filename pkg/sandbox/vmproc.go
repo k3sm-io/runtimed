@@ -338,10 +338,23 @@ func (b *VMBackend) StopVM(ctx context.Context, podID string, grace time.Duratio
 	b.mu.Lock()
 	vp, ok := b.live[podID]
 	delete(b.live, podID)
+	if ok {
+		if b.stopping == nil {
+			b.stopping = make(map[string]int)
+		}
+		b.stopping[podID]++
+	}
 	b.mu.Unlock()
 	if !ok {
 		return nil
 	}
+	defer func() {
+		b.mu.Lock()
+		if b.stopping[podID]--; b.stopping[podID] <= 0 {
+			delete(b.stopping, podID)
+		}
+		b.mu.Unlock()
+	}()
 	return b.stopProc(ctx, vp, deletionStopWait(grace, vp.helperGrace))
 }
 

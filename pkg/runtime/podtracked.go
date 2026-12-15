@@ -17,8 +17,34 @@ limitations under the License.
 package runtime
 
 import (
+	"errors"
+
 	"k3sm.io/runtimed/pkg/image"
+	"k3sm.io/runtimed/pkg/sandbox"
 )
+
+// unadoptedHelperChecker is the fail-closed form of unadoptedHelperProber: it
+// reports a vm reap store or record it cannot read as an error rather than as
+// "no helper runs". podUntracked prefers it, because its answer decides a
+// removal (DeletePod) as well as a GC skip. *sandbox.VMBackend has it.
+type unadoptedHelperChecker interface {
+	ProbeUnadoptedHelper(podID string) (pid int, running bool, err error)
+}
+
+// The shipped backend must report the doubt, or an unreadable store reads as
+// an untracked pod.
+var _ unadoptedHelperChecker = (*sandbox.VMBackend)(nil)
+
+// vmPodHolder is the vm backend capability that says it still holds a pod's
+// helper live. A vm pod's DeletePod forgets the pod before it stops the
+// helper, so for that whole stop only the backend knows the pod is live.
+type vmPodHolder interface {
+	Holds(podID string) bool
+}
+
+// The shipped backend must say so, or a second DeletePod during the first
+// one's guest stop would find the pod untracked.
+var _ vmPodHolder = (*sandbox.VMBackend)(nil)
 
 // endCreatingLocked ends one in-flight CreatePod for podID. r.mu must be held.
 func (r *Runtime) endCreatingLocked(podID string) {
@@ -42,8 +68,26 @@ func (r *Runtime) endCreatingLocked(podID string) {
 //   - a durable process record under the pod-reap store names a process group
 //     a previous run left, and a reap-store read error is a doubt (a reap
 //     directory with no record file in it is not a record);
-//   - a vm host helper that still runs for the pod, unadopted, holds a guest.
+//   - a vm backend that still holds the pod's helper live (a guest being
+//     stopped by a DeletePod that already forgot the pod) holds the pod;
+//   - a vm host helper that still runs for the pod, unadopted, holds a guest,
+//     and a vm reap store or record that cannot be read may name one (records
+//     are named by process group, so any unread record may be this pod's).
 func (r *Runtime) podUntracked(id image.PodID) bool {
+	untracked, _ := r.podTracking(id)
+	return untracked
+}
+
+// errPodReapStoreUnreadable is podTracking's doubt when the pod-reap store
+// cannot be read for the pod.
+var errPodReapStoreUnreadable = errors.New("the pod reap store cannot be read")
+
+// podTracking is podUntracked with the doubt behind a false, if any: an error
+// when it answered false because a store could not be read or parsed (the pod
+// reap store, or the vm reap store through ProbeUnadoptedHelper), and nil when
+// something provably holds the pod or the startup reap has not run. A caller
+// that skips a cleanup on a doubt says so; one held pod is not news.
+func (r *Runtime) podTracking(id image.PodID) (untracked bool, doubt error) {
 	podID := id.String()
 	r.mu.Lock()
 	_, live := r.pods[podID]
@@ -51,15 +95,31 @@ func (r *Runtime) podUntracked(id image.PodID) bool {
 	reaped := r.podReapStarted
 	r.mu.Unlock()
 	if !reaped || live || inFlight {
-		return false
+		return false, nil
 	}
-	if has, ok := r.podHasReapRecord(podID); !ok || has {
-		return false
+	has, ok := r.podHasReapRecord(podID)
+	if !ok {
+		return false, errPodReapStoreUnreadable
 	}
-	if pr, ok := r.vmBackend.(unadoptedHelperProber); ok {
-		if _, running := pr.UnadoptedHelper(podID); running {
-			return false
+	if has {
+		return false, nil
+	}
+	if h, ok := r.vmBackend.(vmPodHolder); ok && h.Holds(podID) {
+		return false, nil
+	}
+	switch vb := r.vmBackend.(type) {
+	case unadoptedHelperChecker:
+		_, running, err := vb.ProbeUnadoptedHelper(podID)
+		if err != nil {
+			return false, err
+		}
+		if running {
+			return false, nil
+		}
+	case unadoptedHelperProber:
+		if _, running := vb.UnadoptedHelper(podID); running {
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }

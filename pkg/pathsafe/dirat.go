@@ -99,13 +99,60 @@ func openChildDir(dirfd int, name string, create bool, mode uint32) (int, error)
 // removal may go, counting name itself as 1, and must be positive; Entries is
 // how many entries (files, links and directories, name included) it may
 // remove, 0 for no bound.
+//
+// Unlock lets the removal take a tree its owner made read-only, which a
+// process that is not root otherwise cannot empty: each directory is given
+// owner rwx before its entries are removed, and the user immutable and
+// append-only flags are cleared from a directory and from a regular file with
+// a single link. Every change goes through a descriptor opened with
+// O_NOFOLLOW and checked to be the entry the walk recorded, or, for a
+// directory that cannot be opened, through fchmodat with AT_SYMLINK_NOFOLLOW
+// after the same check (openDirForRemoval names the race that leaves), so it
+// never reaches through a link. A file with a
+// second link keeps its flags, since the other link may be outside the tree;
+// its unlink then fails and is reported. Unlocking is best effort: a change
+// the kernel refuses is left to the removal that follows to report.
+//
+// Unlock also keeps the removal on one device: every entry must be on the
+// device name itself is on, so a directory with another mounted there is
+// neither entered, changed nor removed; the removal stops at it with
+// ErrCrossDevice, naming it, and leaves it in place.
 type TreeBounds struct {
 	Depth, Entries int
+	Unlock         bool
+
+	// devOf is the device check's seam: the device an entry's stat names.
+	// Nil is the stat's own st_dev; a test sets it, because a mount point is
+	// not a unit-test fixture.
+	devOf func(st *unix.Stat_t) uint64
 }
 
 // ErrTreeTooLarge is returned by RemoveTreeAt when the tree passes its
 // TreeBounds. What was not yet removed is left on disk.
 var ErrTreeTooLarge = errors.New("tree is larger than its bound")
+
+// ErrCrossDevice is returned by RemoveTreeAt with Unlock when the tree holds
+// an entry on another device than its root (a mount point). That entry and
+// what is below it are left on disk.
+var ErrCrossDevice = errors.New("tree crosses onto another device")
+
+// stDev is the device an entry's stat names.
+func stDev(st *unix.Stat_t) uint64 { return uint64(st.Dev) }
+
+// stepOpts carries RemoveTreeAt's per-tree choices into each removeStep.
+type stepOpts struct {
+	unlock bool
+	// onDev, when set, reports whether an entry is on the tree's device.
+	onDev func(st *unix.Stat_t) bool
+}
+
+// crossDevice reports an entry the device guard refuses, as ErrCrossDevice.
+func (o stepOpts) crossDevice(st *unix.Stat_t, name string) error {
+	if o.onDev == nil || o.onDev(st) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrCrossDevice, name)
+}
 
 // removeBatch is how many names RemoveTreeAt reads from a directory at once.
 const removeBatch = 256
@@ -127,6 +174,22 @@ const removeBatch = 256
 func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 	if b.Depth < 1 {
 		return fmt.Errorf("remove %s: no depth bound", name)
+	}
+	opts := stepOpts{unlock: b.Unlock}
+	if b.Unlock {
+		var root unix.Stat_t
+		if err := unix.Fstatat(dirfd, name, &root, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				return nil
+			}
+			return fmt.Errorf("remove %s: %w", name, err)
+		}
+		devOf := b.devOf
+		if devOf == nil {
+			devOf = stDev
+		}
+		rootDev := devOf(&root)
+		opts.onDev = func(st *unix.Stat_t) bool { return devOf(st) == rootDev }
 	}
 	path := []string{name}
 	removed := 0
@@ -152,7 +215,7 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 			return fmt.Errorf("remove %s: %w", strings.Join(path, "/"), err)
 		}
 		leaf := path[len(path)-1]
-		sub, done, err := removeStep(pfd, leaf, count)
+		sub, done, err := removeStep(pfd, leaf, opts, count)
 		unix.Close(pfd)
 		if err != nil {
 			return fmt.Errorf("remove %s: %w", strings.Join(path, "/"), err)
@@ -175,8 +238,10 @@ func RemoveTreeAt(dirfd int, name string, b TreeBounds) error {
 // removeBatch of its non-directory entries unlinked and returns its first
 // subdirectory to descend into, or, empty, is removed itself (done).
 // Every removal, and every entry found gone, is counted, so each step that
-// does not descend counts at least once.
-func removeStep(pfd int, leaf string, count func() error) (sub string, done bool, err error) {
+// does not descend counts at least once. An entry on another device than the
+// tree's (o.onDev) is refused before anything is done to it or below it.
+func removeStep(pfd int, leaf string, o stepOpts, count func() error) (sub string, done bool, err error) {
+	unlock := o.unlock
 	var st unix.Stat_t
 	if err := unix.Fstatat(pfd, leaf, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
@@ -184,16 +249,22 @@ func removeStep(pfd int, leaf string, count func() error) (sub string, done bool
 		}
 		return "", false, err
 	}
+	if err := o.crossDevice(&st, leaf); err != nil {
+		return "", false, err
+	}
 	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFDIR {
 		if err := count(); err != nil {
 			return "", false, err
+		}
+		if unlock {
+			unlockFile(pfd, leaf, &st)
 		}
 		if err := unix.Unlinkat(pfd, leaf, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			return "", false, err
 		}
 		return "", true, nil
 	}
-	fd, err := unix.Openat(pfd, leaf, DirFlags, 0)
+	fd, err := openDirForRemoval(pfd, leaf, &st, unlock)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "", true, count()
@@ -219,6 +290,10 @@ func removeStep(pfd int, leaf string, count func() error) (sub string, done bool
 			d.Close()
 			return "", false, err
 		}
+		if err := o.crossDevice(&cst, n); err != nil {
+			d.Close()
+			return "", false, err
+		}
 		if uint32(cst.Mode)&unix.S_IFMT == unix.S_IFDIR {
 			d.Close()
 			return n, false, nil
@@ -226,6 +301,9 @@ func removeStep(pfd int, leaf string, count func() error) (sub string, done bool
 		if err := count(); err != nil {
 			d.Close()
 			return "", false, err
+		}
+		if unlock {
+			unlockFile(fd, n, &cst)
 		}
 		if err := unix.Unlinkat(fd, n, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 			d.Close()
@@ -243,6 +321,81 @@ func removeStep(pfd int, leaf string, count func() error) (sub string, done bool
 		return "", false, err
 	}
 	return "", true, nil
+}
+
+// ownerRWX is the permission a directory needs for its owner to list,
+// search and empty it.
+const ownerRWX = 0o700
+
+// openDirForRemoval opens the directory leaf under pfd for RemoveTreeAt; st
+// is the walk's Fstatat of leaf (not following a link). With unlock set:
+//
+//   - a directory that cannot be opened for lack of permission (mode 000:
+//     opening a directory for reading needs read permission on it, which no
+//     descriptor-relative open avoids) is first Fstatat'd again and must still
+//     be a directory with the dev and inode the walk recorded; only then is it
+//     given owner rwx (its own mode plus 0700) through fchmodat with
+//     AT_SYMLINK_NOFOLLOW, and opened again. That chmod acts on a name, so a
+//     race remains between the re-check and the chmod: a process that can
+//     still write the parent could swap the name in that window for a hard
+//     link to a file it may link, which would gain owner rwx. RemoveTreeAt's
+//     callers remove trees whose writers have stopped, which closes it in
+//     practice;
+//   - the opened directory must be the one the walk recorded (dev and inode),
+//     or it is refused with ErrSymlinkedPath; it is then unlocked through its
+//     descriptor (unlockDir).
+func openDirForRemoval(pfd int, leaf string, st *unix.Stat_t, unlock bool) (int, error) {
+	fd, err := unix.Openat(pfd, leaf, DirFlags, 0)
+	if !unlock {
+		return fd, err
+	}
+	if errors.Is(err, unix.EACCES) {
+		var now unix.Stat_t
+		if serr := unix.Fstatat(pfd, leaf, &now, unix.AT_SYMLINK_NOFOLLOW); serr != nil {
+			return -1, serr
+		}
+		if !sameDir(&now, st) {
+			return -1, fmt.Errorf("%w: %s changed during the removal", ErrSymlinkedPath, leaf)
+		}
+		if unix.Fchmodat(pfd, leaf, uint32(now.Mode)&0o7777|ownerRWX, unix.AT_SYMLINK_NOFOLLOW) == nil {
+			fd, err = unix.Openat(pfd, leaf, DirFlags, 0)
+		}
+	}
+	if err != nil {
+		return -1, err
+	}
+	if err := unlockDir(fd, st); err != nil {
+		unix.Close(fd)
+		return -1, fmt.Errorf("%s: %w", leaf, err)
+	}
+	return fd, nil
+}
+
+// sameDir reports whether a and b describe the same directory: both
+// directories, same device and inode.
+func sameDir(a, b *unix.Stat_t) bool {
+	return uint32(a.Mode)&unix.S_IFMT == unix.S_IFDIR && uint32(b.Mode)&unix.S_IFMT == unix.S_IFDIR &&
+		a.Dev == b.Dev && a.Ino == b.Ino
+}
+
+// unlockDir clears the user lock flags of the open directory fd and gives
+// its owner rwx, so its entries can be removed. fd must be the directory the
+// walk recorded as want (dev and inode), or nothing is changed and it is
+// refused with ErrSymlinkedPath. Otherwise best effort: a refused change
+// surfaces as the removal's own error.
+func unlockDir(fd int, want *unix.Stat_t) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if !sameDir(&st, want) {
+		return fmt.Errorf("%w: the directory changed during the removal", ErrSymlinkedPath)
+	}
+	clearLockFlags(fd, &st)
+	if mode := uint32(st.Mode); mode&ownerRWX != ownerRWX {
+		_ = unix.Fchmod(fd, mode&0o7777|ownerRWX) // best effort, see above
+	}
+	return nil
 }
 
 // openPathAt opens the directory reached from dirfd through names, each

@@ -961,6 +961,7 @@ func (r *Runtime) ReapOrphanedPods() error {
 		r.mu.Unlock()
 		if closed {
 			r.sweepExposures()
+			r.reportUnheldPodDirs()
 		}
 	})
 	return r.podReapErr

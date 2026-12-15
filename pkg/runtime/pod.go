@@ -773,7 +773,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// already the derivation (rootfsPath), so this is defence at the
 	// sink — the recursive group-rwx + setgid grant refuses any root outside that
 	// dir regardless of how the caller obtained it, the same shape
-	// removePodDir puts on its RemoveAll. A pods-root bound would be one level too
+	// removePodDir puts on its removal. A pods-root bound would be one level too
 	// wide to be a real second layer — <PodsRoot>/<victim-id>/rootfs is strictly
 	// under it, so it would wave through the cross-pod case that is hazard #1 for
 	// the primary guard, and the two layers would fail together.
@@ -4143,8 +4143,12 @@ func (r *Runtime) podDir(podID string) (string, error) {
 // not removed here — lifecycle decoupling (ReclaimPolicy Retain): the
 // PV survives pod stop/restart/delete and the next pod that mounts the same
 // claim reuses it. A PVC's pod-side symlink lives inside the pod dir and is
-// removed, but os.RemoveAll unlinks the symlink without following it, so the
+// removed, but the removal unlinks a symlink without following it, so the
 // target dir under <Root>/storage is untouched.
+//
+// The tree is removed even where the pod made it read-only (removePodTree): a
+// read-only directory anywhere in it used to stop a plain os.RemoveAll, run as
+// the unprivileged service user, and leave the whole dir behind.
 func (r *Runtime) removePodDir(podID string) error {
 	dir, err := r.podDir(podID)
 	if err != nil {
@@ -4165,7 +4169,7 @@ func (r *Runtime) removePodDir(podID string) error {
 	// The per-pod user dir links live outside the pod dir, in the shared T and
 	// C trees, so RemoveAll would leave them dangling.
 	r.removePodUserDirLinks(podID)
-	return os.RemoveAll(dir)
+	return removePodTree(r.cache.PodsRoot(), dir)
 }
 
 // hasPersistentVolume reports whether box carries any PVC-backed volume source
