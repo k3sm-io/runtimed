@@ -86,6 +86,10 @@ var errPodDirRemoving = errors.New("runtime: the pod's dir is being removed by a
 // ends, so a CreatePod for it either began first (and podUntracked sees it in
 // flight) or is refused (errPodDirRemoving); none can build a dir this then
 // deletes. A second DeletePod meanwhile leaves the removal to the first.
+//
+// A dir kept because a store could not be read or parsed (podTracking's
+// doubt) is logged once at Warn with the pod and the reason, so a cleanup the
+// doubt disables is visible.
 func (r *Runtime) removeUntrackedPodDir(podID string) {
 	id, err := image.ParsePodID(podID)
 	if err != nil {
@@ -103,7 +107,12 @@ func (r *Runtime) removeUntrackedPodDir(podID string) {
 		delete(r.removingDir, podID)
 		r.mu.Unlock()
 	}()
-	if !r.podUntracked(id) {
+	untracked, doubt := r.podTracking(id)
+	if doubt != nil {
+		r.log.Warn("not removing a deleted pod's dir: whether something still holds the pod cannot be told",
+			"pod", podID, "reason", doubt)
+	}
+	if !untracked {
 		return
 	}
 	r.removePodDirOrWarn(podID)

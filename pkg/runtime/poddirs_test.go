@@ -188,6 +188,55 @@ func (unreadableVMStore) ProbeUnadoptedHelper(string) (int, bool, error) {
 	return 0, false, sandbox.ErrVMRecordsUnreadable
 }
 
+// TestDeletePodLogsADoubt pins that a deleted pod's dir kept because a store
+// cannot be read is visible: one Warn naming the pod and the reason. A dir
+// kept because something provably holds the pod logs no such line.
+func TestDeletePodLogsADoubt(t *testing.T) {
+	cases := []struct {
+		name     string
+		vm       VMBackend
+		creating bool
+		wantWarn bool
+	}{
+		{"an unreadable vm reap store", unreadableVMStore{&fakeVMBackend{}}, false, true},
+		{"an in-flight create", nil, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs lockedBuffer
+			rt := newTestRuntimeCfg(t, Config{Logger: slog.New(slog.NewTextHandler(&logs, nil))}, Deps{VMBackend: tc.vm})
+			if err := rt.ReapOrphanedPods(); err != nil {
+				t.Fatalf("ReapOrphanedPods: %v", err)
+			}
+			const podID = "pod-doubt"
+			podDir := rt.cache.PodDir(putUntrackedPodDir(t, rt, podID))
+			if tc.creating {
+				rt.mu.Lock()
+				rt.creating[podID]++
+				rt.mu.Unlock()
+			}
+
+			if _, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID}); err != nil {
+				t.Fatalf("DeletePod: %v", err)
+			}
+			if _, err := os.Lstat(podDir); err != nil {
+				t.Errorf("the dir was removed despite the doubt: %v", err)
+			}
+			const msg = "not removing a deleted pod's dir"
+			out := logs.String()
+			n := strings.Count(out, msg)
+			switch {
+			case tc.wantWarn && n != 1:
+				t.Errorf("%d doubt warnings, want 1:\n%s", n, out)
+			case tc.wantWarn && (!strings.Contains(out, "level=WARN") || !strings.Contains(out, "pod="+podID) || !strings.Contains(out, sandbox.ErrVMRecordsUnreadable.Error())):
+				t.Errorf("the doubt warning does not name the pod and the reason:\n%s", out)
+			case !tc.wantWarn && n != 0:
+				t.Errorf("a pod held by an in-flight create was logged as a doubt:\n%s", out)
+			}
+		})
+	}
+}
+
 // heldVMBackend is a vm backend that still holds every pod's helper live, as
 // the shipped one does while a DeletePod stops a guest it already forgot.
 type heldVMBackend struct{ *fakeVMBackend }

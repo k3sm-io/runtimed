@@ -17,6 +17,8 @@ limitations under the License.
 package runtime
 
 import (
+	"errors"
+
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/sandbox"
 )
@@ -72,6 +74,20 @@ func (r *Runtime) endCreatingLocked(podID string) {
 //     and a vm reap store or record that cannot be read may name one (records
 //     are named by process group, so any unread record may be this pod's).
 func (r *Runtime) podUntracked(id image.PodID) bool {
+	untracked, _ := r.podTracking(id)
+	return untracked
+}
+
+// errPodReapStoreUnreadable is podTracking's doubt when the pod-reap store
+// cannot be read for the pod.
+var errPodReapStoreUnreadable = errors.New("the pod reap store cannot be read")
+
+// podTracking is podUntracked with the doubt behind a false, if any: an error
+// when it answered false because a store could not be read or parsed (the pod
+// reap store, or the vm reap store through ProbeUnadoptedHelper), and nil when
+// something provably holds the pod or the startup reap has not run. A caller
+// that skips a cleanup on a doubt says so; one held pod is not news.
+func (r *Runtime) podTracking(id image.PodID) (untracked bool, doubt error) {
 	podID := id.String()
 	r.mu.Lock()
 	_, live := r.pods[podID]
@@ -79,23 +95,31 @@ func (r *Runtime) podUntracked(id image.PodID) bool {
 	reaped := r.podReapStarted
 	r.mu.Unlock()
 	if !reaped || live || inFlight {
-		return false
+		return false, nil
 	}
-	if has, ok := r.podHasReapRecord(podID); !ok || has {
-		return false
+	has, ok := r.podHasReapRecord(podID)
+	if !ok {
+		return false, errPodReapStoreUnreadable
+	}
+	if has {
+		return false, nil
 	}
 	if h, ok := r.vmBackend.(vmPodHolder); ok && h.Holds(podID) {
-		return false
+		return false, nil
 	}
 	switch vb := r.vmBackend.(type) {
 	case unadoptedHelperChecker:
-		if _, running, err := vb.ProbeUnadoptedHelper(podID); err != nil || running {
-			return false
+		_, running, err := vb.ProbeUnadoptedHelper(podID)
+		if err != nil {
+			return false, err
+		}
+		if running {
+			return false, nil
 		}
 	case unadoptedHelperProber:
 		if _, running := vb.UnadoptedHelper(podID); running {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
