@@ -323,10 +323,6 @@ func removeStep(pfd int, leaf string, o stepOpts, count func() error) (sub strin
 	return "", true, nil
 }
 
-// userLockFlags are the file flags an owner may set that stop an entry, or
-// the entries of a directory, from being removed: uchg and uappnd.
-const userLockFlags = unix.UF_IMMUTABLE | unix.UF_APPEND
-
 // ownerRWX is the permission a directory needs for its owner to list,
 // search and empty it.
 const ownerRWX = 0o700
@@ -395,35 +391,11 @@ func unlockDir(fd int, want *unix.Stat_t) error {
 	if !sameDir(&st, want) {
 		return fmt.Errorf("%w: the directory changed during the removal", ErrSymlinkedPath)
 	}
-	if st.Flags&userLockFlags != 0 {
-		_ = unix.Fchflags(fd, int(st.Flags&^userLockFlags)) // best effort, see above
-	}
+	clearLockFlags(fd, &st)
 	if mode := uint32(st.Mode); mode&ownerRWX != ownerRWX {
 		_ = unix.Fchmod(fd, mode&0o7777|ownerRWX) // best effort, see above
 	}
 	return nil
-}
-
-// unlockFile clears the user lock flags of name under dirfd, which st (its
-// Fstatat without following) describes, so it can be unlinked. Only a regular
-// file with a single link is changed, through a descriptor opened with
-// O_NOFOLLOW and checked to be the same file st describes: a second link may
-// be outside the tree, and its flags are not this removal's to clear. Best
-// effort: a file left locked fails its unlink, which reports it.
-func unlockFile(dirfd int, name string, st *unix.Stat_t) {
-	if st.Flags&userLockFlags == 0 || uint32(st.Mode)&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
-		return
-	}
-	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return
-	}
-	defer unix.Close(fd)
-	var fst unix.Stat_t
-	if unix.Fstat(fd, &fst) != nil || fst.Dev != st.Dev || fst.Ino != st.Ino || fst.Nlink != 1 {
-		return
-	}
-	_ = unix.Fchflags(fd, int(fst.Flags&^userLockFlags)) // best effort, see above
 }
 
 // openPathAt opens the directory reached from dirfd through names, each
