@@ -136,6 +136,7 @@ func TestDeletePodRemovesUntrackedPodDir(t *testing.T) {
 			rt.mu.Unlock()
 		}, false},
 		{"an unreadable vm reap store", unreadableVMStore{&fakeVMBackend{}}, true, nil, false},
+		{"a vm helper the backend still holds live", heldVMBackend{&fakeVMBackend{}}, true, nil, false},
 		{"a durable reap record", nil, true, func(t *testing.T, rt *Runtime, id string) {
 			dir, err := rt.podReapDir(id)
 			if err != nil {
@@ -184,6 +185,12 @@ type unreadableVMStore struct{ *fakeVMBackend }
 func (unreadableVMStore) ProbeUnadoptedHelper(string) (int, bool, error) {
 	return 0, false, sandbox.ErrVMRecordsUnreadable
 }
+
+// heldVMBackend is a vm backend that still holds every pod's helper live, as
+// the shipped one does while a DeletePod stops a guest it already forgot.
+type heldVMBackend struct{ *fakeVMBackend }
+
+func (heldVMBackend) Holds(string) bool { return true }
 
 // TestCreateVMPodRefusedOnUnreadableVMStore pins CreatePod's fail-closed check:
 // with a vm reap store it cannot read, the backend cannot rule out a live

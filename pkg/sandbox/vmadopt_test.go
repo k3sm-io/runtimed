@@ -163,6 +163,9 @@ type adoptWorld struct {
 	recycled sync.Map
 	// log, when set, receives the backend's log output.
 	log *slog.Logger
+	// onSend, when set, runs on each signal before the signalled helper exits:
+	// a look at the backend while a stop is in progress.
+	onSend func(pgid int)
 }
 
 func newAdoptWorld(t *testing.T) *adoptWorld {
@@ -195,6 +198,9 @@ func (w *adoptWorld) record(t *testing.T, rec vmProcRecord) vmProcRecord {
 }
 
 func (w *adoptWorld) send(pgid int, _ os.Signal) error {
+	if w.onSend != nil {
+		w.onSend(pgid)
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.sent = append(w.sent, pgid)
@@ -582,5 +588,44 @@ func TestProbeUnadoptedHelperFailsClosed(t *testing.T) {
 				t.Errorf("UnadoptedHelper = %v, want %v", ok, tc.wantRunning)
 			}
 		})
+	}
+}
+
+// TestHoldsTracksTheLiveHelper pins Holds: a backend holds a pod's helper
+// once it adopts it, and a backend that does not own it does not.
+func TestHoldsTracksTheLiveHelper(t *testing.T) {
+	w := newAdoptWorld(t)
+	rec := w.record(t, adoptableRecord(950))
+	holder, other := w.backend(), w.backend()
+	if holder.Holds(rec.PodID) {
+		t.Fatal("a backend holds a helper before adopting it")
+	}
+	if err := holder.AdoptVM(context.Background(), rec.PodID); err != nil {
+		t.Fatalf("AdoptVM: %v", err)
+	}
+	if !holder.Holds(rec.PodID) {
+		t.Error("the adopting backend does not hold the helper")
+	}
+	if other.Holds(rec.PodID) {
+		t.Error("a backend that does not own the helper holds it")
+	}
+
+	// StopVM takes the pod out of the live set before its stop; the pod is
+	// still held while the helper is being stopped, and not once it is gone.
+	var heldDuringStop []bool
+	w.onSend = func(int) { heldDuringStop = append(heldDuringStop, holder.Holds(rec.PodID)) }
+	if err := holder.StopVM(context.Background(), rec.PodID, 0); err != nil {
+		t.Fatalf("StopVM: %v", err)
+	}
+	if len(heldDuringStop) == 0 {
+		t.Fatal("precondition: the stop sent no signal, so nothing was observed during it")
+	}
+	for i, held := range heldDuringStop {
+		if !held {
+			t.Errorf("signal %d: the pod was not held while its helper was being stopped", i)
+		}
+	}
+	if holder.Holds(rec.PodID) {
+		t.Error("the pod is still held after its helper's stop finished")
 	}
 }

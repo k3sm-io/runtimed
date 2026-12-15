@@ -33,6 +33,17 @@ type unadoptedHelperChecker interface {
 // an untracked pod.
 var _ unadoptedHelperChecker = (*sandbox.VMBackend)(nil)
 
+// vmPodHolder is the vm backend capability that says it still holds a pod's
+// helper live. A vm pod's DeletePod forgets the pod before it stops the
+// helper, so for that whole stop only the backend knows the pod is live.
+type vmPodHolder interface {
+	Holds(podID string) bool
+}
+
+// The shipped backend must say so, or a second DeletePod during the first
+// one's guest stop would find the pod untracked.
+var _ vmPodHolder = (*sandbox.VMBackend)(nil)
+
 // endCreatingLocked ends one in-flight CreatePod for podID. r.mu must be held.
 func (r *Runtime) endCreatingLocked(podID string) {
 	if r.creating[podID] <= 1 {
@@ -55,6 +66,8 @@ func (r *Runtime) endCreatingLocked(podID string) {
 //   - a durable process record under the pod-reap store names a process group
 //     a previous run left, and a reap-store read error is a doubt (a reap
 //     directory with no record file in it is not a record);
+//   - a vm backend that still holds the pod's helper live (a guest being
+//     stopped by a DeletePod that already forgot the pod) holds the pod;
 //   - a vm host helper that still runs for the pod, unadopted, holds a guest,
 //     and a vm reap store or record that cannot be read may name one (records
 //     are named by process group, so any unread record may be this pod's).
@@ -69,6 +82,9 @@ func (r *Runtime) podUntracked(id image.PodID) bool {
 		return false
 	}
 	if has, ok := r.podHasReapRecord(podID); !ok || has {
+		return false
+	}
+	if h, ok := r.vmBackend.(vmPodHolder); ok && h.Holds(podID) {
 		return false
 	}
 	switch vb := r.vmBackend.(type) {

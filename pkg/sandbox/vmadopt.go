@@ -503,6 +503,16 @@ func (b *VMBackend) DetachVMs() {
 	}
 }
 
+// Holds reports whether this backend holds podID's helper: one it spawned or
+// adopted and has not stopped, or one a StopVM is stopping now. A pod being
+// torn down is held until its helper's stop finishes.
+func (b *VMBackend) Holds(podID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, live := b.live[podID]
+	return live || b.stopping[podID] > 0
+}
+
 // UnadoptedHelper reports whether a helper recorded for podID is alive as the
 // recorded instance (groupIsRecordedVMInstance) while this runtime does not
 // own it, and its pid. Such a helper is still running a guest for the pod: it
