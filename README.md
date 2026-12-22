@@ -65,6 +65,8 @@ never talks to the control plane directly.
   A volume mounted at several paths is one directory, and each extra path is a symlink to it.
   A mount nested under such a path, under an image, PVC or exposure mount, or under a Secret
   or other credential volume is refused when the Pod is created.
+  A Secret, or a projected volume carrying a Secret or a ServiceAccount token, is visible only to
+  the containers that mount it, `kubectl exec` sessions and ephemeral containers included.
   ConfigMap, Secret, downward API and projected volumes are always read-only, as under the
   kubelet. An emptyDir is read-only when mounted `readOnly: true`; a Pod has one sandbox profile
   for all its containers, so that is enforced per volume (and `subPath`): when one container mounts

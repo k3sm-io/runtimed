@@ -82,7 +82,8 @@ import (
 // The confinement profile IS rebuilt: it is recompiled from the spec and this
 // daemon's posture, through the pure halves of the create-time volume work
 // (mount.ScopeFor, volume.Binder.Plan), and the pod is adopted only when
-// that compilation hashes to the digest every adopted container recorded at
+// that compilation, narrowed to each adopted container's own mounts
+// (containerProfile), hashes to the digest that container recorded at
 // spawn (PodReapRecord.ProfileSHA256). A pod whose profile drifted — a changed
 // posture flag, a record from before the digest — is refused and created
 // afresh, so a restarted container never runs under a profile its siblings do
@@ -240,10 +241,17 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 	if err != nil {
 		return nil, fmt.Errorf("attach pod %s: compile the sandbox profile: %w: %w", podID, ErrNothingToAttach, err)
 	}
-	digest := profileDigest(profile)
 	for _, c := range attachableContainers(box) {
 		rec, ok := byName[c.GetName()]
-		if !ok || rec.ProfileSHA256 == digest {
+		if !ok {
+			continue
+		}
+		scoped, err := r.containerProfile(box, profile, c)
+		if err != nil {
+			return nil, fmt.Errorf("attach pod %s: %w: %w", podID, ErrNothingToAttach, err)
+		}
+		digest := profileDigest(scoped)
+		if rec.ProfileSHA256 == digest {
 			continue
 		}
 		r.log.Warn("attach: sandbox profile drift; the pod will be created afresh",
