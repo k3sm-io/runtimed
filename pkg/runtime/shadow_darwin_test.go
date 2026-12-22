@@ -28,6 +28,7 @@ import (
 	"strings"
 	"testing"
 
+	"k3sm.io/runtimed/internal/shadowexec"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/supervisor"
 )
@@ -90,7 +91,7 @@ const installedShadowDir = "/Library/k3sm/shadow"
 func requireTrustedShadowSet(t *testing.T) {
 	t.Helper()
 	for _, n := range []string{"bash", "env"} {
-		if err := verifyShadow(installedShadowDir, filepath.Join(installedShadowDir, n), lstatShadow); err != nil {
+		if err := shadowexec.Verify(installedShadowDir, filepath.Join(installedShadowDir, n), shadowexec.Lstat); err != nil {
 			t.Skipf("SKIP: no trusted installed shadow set (run sudo k3sm install): %v", err)
 		}
 	}
@@ -99,7 +100,7 @@ func requireTrustedShadowSet(t *testing.T) {
 // TestShadowShellIsNotRestricted is the gate for the re-signed shell
 // copies. It clones /bin/bash and /usr/bin/env the way the installer does
 // (cp -c + image.AdHocSign), runs the pod shape "sh -c '...'" through
-// shadowRewrite with the built path shim inserted, and asserts:
+// shadowexec.Rewrite with the built path shim inserted, and asserts:
 //
 //   - the shell's own csflags carry neither CS_PLATFORM_BINARY nor
 //     CS_RESTRICT, so dyld keeps DYLD_INSERT_LIBRARIES in it;
@@ -126,18 +127,18 @@ func TestShadowShellIsNotRestricted(t *testing.T) {
 	env := []string{
 		"PATH=/usr/bin:/bin",
 		dyldInsertEnv + "=" + shim,
-		shadowDirEnv + "=" + dir,
+		shadowexec.DirEnv + "=" + dir,
 	}
 	const posix = "read _; case \":$SHELLOPTS:\" in *:posix:*) echo SHELL=POSIX;; esac; "
-	shell := func(t *testing.T, sdir, execTail string) (shadowExec, shellRun, []string) {
+	shell := func(t *testing.T, sdir, execTail string) (shadowexec.Exec, shellRun, []string) {
 		argv := []string{"/bin/sh", "-c", posix + execTail}
-		sx, ok := shadowRewrite("/bin/sh", argv, execRewrite{dir: sdir, readHead: readShebangHead})
-		if !ok || sx.path != filepath.Join(sdir, "bash") {
-			t.Fatalf("shadowRewrite(/bin/sh) = %+v, %v; want the bash copy", sx, ok)
+		sx, ok := shadowexec.Rewrite("/bin/sh", argv, shadowexec.Rules{Dir: sdir, ReadHead: shadowexec.ReadHead})
+		if !ok || sx.Path != filepath.Join(sdir, "bash") {
+			t.Fatalf("shadowexec.Rewrite(/bin/sh) = %+v, %v; want the bash copy", sx, ok)
 		}
 		e := append([]string{}, env...)
-		e[2] = shadowDirEnv + "=" + sdir
-		return sx, runHeldShell(t, sx.path, sx.argv, e), argv
+		e[2] = shadowexec.DirEnv + "=" + sdir
+		return sx, runHeldShell(t, sx.Path, sx.Argv, e), argv
 	}
 
 	_, shadow, argv := shell(t, dir, "exec "+filepath.Join(dir, "env"))
@@ -239,7 +240,7 @@ func TestGoCallerExecIsInterposed(t *testing.T) {
 	t.Run("sh -c exec env keeps DYLD through a trusted set", func(t *testing.T) {
 		requireTrustedShadowSet(t)
 		cmd := exec.Command(caller, "/bin/sh", "-c", "exec /usr/bin/env")
-		cmd.Env = []string{"PATH=/usr/bin:/bin", dyldInsertEnv + "=" + shim, shadowDirEnv + "=" + installedShadowDir}
+		cmd.Env = []string{"PATH=/usr/bin:/bin", dyldInsertEnv + "=" + shim, shadowexec.DirEnv + "=" + installedShadowDir}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("Go caller: %v\n%s", err, out)

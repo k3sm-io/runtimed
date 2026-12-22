@@ -31,7 +31,7 @@ limitations under the License.
 //
 //   - the node installer copies each Entry.Source to <shadow dir>/<Entry.Copy>
 //     and re-signs it;
-//   - the runtime (pkg/runtime shadowRewrite) swaps a container's main exec
+//   - the runtime (internal/shadowexec Rewrite) swaps a container's main exec
 //     of any Entry.Hosts path for the copy;
 //   - the path-rebase interposer (shim/pathrebase_shim.c) does the same at
 //     every execve/posix_spawn inside the pod, from shim/shadow_table.h, which

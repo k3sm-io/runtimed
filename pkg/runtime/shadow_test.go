@@ -34,6 +34,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
+	"k3sm.io/runtimed/internal/shadowexec"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/shadowset"
 	"k3sm.io/runtimed/pkg/supervisor"
@@ -67,7 +68,7 @@ func TestExecRewriteFollowsShebangs(t *testing.T) {
 		}
 		return []byte{0xcf, 0xfa, 0xed, 0xfe}, nil // a Mach-O magic: not a script
 	}
-	mounted := mountRebaser(rootfs, []string{"/etc/tool/"})
+	mounted := shadowexec.MountRebaser(rootfs, []string{"/etc/tool/"})
 
 	tests := []struct {
 		name     string
@@ -131,33 +132,33 @@ func TestExecRewriteFollowsShebangs(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := shadowRewrite(tc.path, tc.argv, execRewrite{dir: tc.dir, readHead: readHead, rebase: tc.rebase})
+			got, ok := shadowexec.Rewrite(tc.path, tc.argv, shadowexec.Rules{Dir: tc.dir, ReadHead: readHead, Rebase: tc.rebase})
 			if tc.wantArgv == nil {
 				if ok {
-					t.Fatalf("rewrote to %q %q, want untouched", got.path, got.argv)
+					t.Fatalf("rewrote to %q %q, want untouched", got.Path, got.Argv)
 				}
 				return
 			}
 			if !ok {
 				t.Fatalf("untouched, want %q %q", tc.wantPath, tc.wantArgv)
 			}
-			if got.path != tc.wantPath || !slices.Equal(got.argv, tc.wantArgv) {
-				t.Errorf("rewrite = %q %q, want %q %q", got.path, got.argv, tc.wantPath, tc.wantArgv)
+			if got.Path != tc.wantPath || !slices.Equal(got.Argv, tc.wantArgv) {
+				t.Errorf("rewrite = %q %q, want %q %q", got.Path, got.Argv, tc.wantPath, tc.wantArgv)
 			}
 		})
 	}
 
 	t.Run("an unreadable target is untouched", func(t *testing.T) {
 		fail := func(string) ([]byte, error) { return nil, errors.New("EACCES") }
-		if got, ok := shadowRewrite("/opt/app/x", []string{"/opt/app/x"}, execRewrite{dir: dir, readHead: fail}); ok {
-			t.Errorf("rewrote an unreadable file to %q", got.path)
+		if got, ok := shadowexec.Rewrite("/opt/app/x", []string{"/opt/app/x"}, shadowexec.Rules{Dir: dir, ReadHead: fail}); ok {
+			t.Errorf("rewrote an unreadable file to %q", got.Path)
 		}
 	})
 
 	t.Run("a refused copy falls through to the host binary", func(t *testing.T) {
 		refuse := func(string) bool { return false }
-		if got, ok := shadowRewrite("/bin/sh", []string{"/bin/sh"}, execRewrite{dir: dir, readHead: readHead, admit: refuse}); ok {
-			t.Errorf("used a refused copy: %q", got.path)
+		if got, ok := shadowexec.Rewrite("/bin/sh", []string{"/bin/sh"}, shadowexec.Rules{Dir: dir, ReadHead: readHead, Admit: refuse}); ok {
+			t.Errorf("used a refused copy: %q", got.Path)
 		}
 	})
 }
@@ -168,37 +169,37 @@ func TestExecRewriteFollowsShebangs(t *testing.T) {
 // binary with a warning naming the path and the failed property.
 func TestShadowCopyTrust(t *testing.T) {
 	const dir, file = "/Library/k3sm/shadow", "/Library/k3sm/shadow/bash"
-	ok := map[string]shadowStat{
-		dir:  {uid: 0, mode: unix.S_IFDIR | 0o755},
-		file: {uid: 0, mode: unix.S_IFREG | 0o755},
+	ok := map[string]shadowexec.Stat{
+		dir:  {UID: 0, Mode: unix.S_IFDIR | 0o755},
+		file: {UID: 0, Mode: unix.S_IFREG | 0o755},
 	}
 	cases := []struct {
 		name     string
-		override map[string]shadowStat
+		override map[string]shadowexec.Stat
 		wantErr  string // "" admits
 	}{
 		{"root-owned 0755 substitutes", nil, ""},
-		{"group-writable file", map[string]shadowStat{file: {uid: 0, mode: unix.S_IFREG | 0o775}}, file + ": group- or world-writable"},
-		{"non-root owner", map[string]shadowStat{file: {uid: 501, mode: unix.S_IFREG | 0o755}}, file + ": owned by uid 501"},
-		{"symlink", map[string]shadowStat{file: {uid: 0, mode: unix.S_IFLNK | 0o755}}, file + ": is a symlink"},
-		{"world-writable dir", map[string]shadowStat{dir: {uid: 0, mode: unix.S_IFDIR | 0o757}}, dir + ": group- or world-writable"},
-		{"dir that is a file", map[string]shadowStat{dir: {uid: 0, mode: unix.S_IFREG | 0o755}}, dir + ": not a directory"},
+		{"group-writable file", map[string]shadowexec.Stat{file: {UID: 0, Mode: unix.S_IFREG | 0o775}}, file + ": group- or world-writable"},
+		{"non-root owner", map[string]shadowexec.Stat{file: {UID: 501, Mode: unix.S_IFREG | 0o755}}, file + ": owned by uid 501"},
+		{"symlink", map[string]shadowexec.Stat{file: {UID: 0, Mode: unix.S_IFLNK | 0o755}}, file + ": is a symlink"},
+		{"world-writable dir", map[string]shadowexec.Stat{dir: {UID: 0, Mode: unix.S_IFDIR | 0o757}}, dir + ": group- or world-writable"},
+		{"dir that is a file", map[string]shadowexec.Stat{dir: {UID: 0, Mode: unix.S_IFREG | 0o755}}, dir + ": not a directory"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			lstat := func(p string) (shadowStat, error) {
+			lstat := func(p string) (shadowexec.Stat, error) {
 				if st, found := tc.override[p]; found {
 					return st, nil
 				}
 				return ok[p], nil
 			}
-			err := verifyShadow(dir, file, lstat)
+			err := shadowexec.Verify(dir, file, lstat)
 			if tc.wantErr == "" {
 				if err != nil {
-					t.Fatalf("verifyShadow = %v, want admitted", err)
+					t.Fatalf("shadowexec.Verify = %v, want admitted", err)
 				}
-			} else if err == nil || !errors.Is(err, errShadowUntrusted) || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("verifyShadow = %v, want an untrusted error naming %q", err, tc.wantErr)
+			} else if err == nil || !errors.Is(err, shadowexec.ErrUntrusted) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("shadowexec.Verify = %v, want an untrusted error naming %q", err, tc.wantErr)
 			}
 
 			// The same verdict at the spawn: substitute, or the host binary + a WARN.
@@ -228,9 +229,9 @@ func TestShadowCopyTrust(t *testing.T) {
 
 // rootOwnedLstat is the production lstat with the owner forced to root: unit
 // tests cannot create root-owned files, and every other property stays real.
-func rootOwnedLstat(p string) (shadowStat, error) {
-	st, err := lstatShadow(p)
-	st.uid = 0
+func rootOwnedLstat(p string) (shadowexec.Stat, error) {
+	st, err := shadowexec.Lstat(p)
+	st.UID = 0
 	return st, err
 }
 
@@ -246,19 +247,19 @@ func TestShadowRewriteCoversTheSet(t *testing.T) {
 	for _, e := range shadowset.Entries() {
 		for _, h := range e.Hosts {
 			argv := []string{h, "-x", "y"}
-			got, ok := shadowRewrite(h, argv, execRewrite{dir: dir, readHead: notScript})
-			if !ok || got.path != filepath.Join(dir, e.Copy) {
-				t.Errorf("shadowRewrite(%s) = %q, %v; want %s", h, got.path, ok, filepath.Join(dir, e.Copy))
+			got, ok := shadowexec.Rewrite(h, argv, shadowexec.Rules{Dir: dir, ReadHead: notScript})
+			if !ok || got.Path != filepath.Join(dir, e.Copy) {
+				t.Errorf("shadowexec.Rewrite(%s) = %q, %v; want %s", h, got.Path, ok, filepath.Join(dir, e.Copy))
 				continue
 			}
-			if want := shadowset.AppendFor(e.Copy, argv); !slices.Equal(got.argv, want) {
-				t.Errorf("shadowRewrite(%s) argv = %q, want %q (unchanged bar the entry's appends)", h, got.argv, want)
+			if want := shadowset.AppendFor(e.Copy, argv); !slices.Equal(got.Argv, want) {
+				t.Errorf("shadowexec.Rewrite(%s) argv = %q, want %q (unchanged bar the entry's appends)", h, got.Argv, want)
 			}
 		}
 	}
 	for _, h := range []string{"/usr/bin/python3", "/usr/bin/true", "/bin/ps", "/usr/bin/curl", "/usr/local/bin/tar", "/bin//cat", "/usr/bin/../bin/tar"} {
-		if got, ok := shadowRewrite(h, []string{h}, execRewrite{dir: dir, readHead: notScript}); ok {
-			t.Errorf("shadowRewrite(%s) = %q, want untouched (not in the list)", h, got.path)
+		if got, ok := shadowexec.Rewrite(h, []string{h}, shadowexec.Rules{Dir: dir, ReadHead: notScript}); ok {
+			t.Errorf("shadowexec.Rewrite(%s) = %q, want untouched (not in the list)", h, got.Path)
 		}
 	}
 }
@@ -303,8 +304,8 @@ func TestShadowRewriteReachesTheSpawn(t *testing.T) {
 	if spec.Launch == nil || spec.Launch.Argv0 != "/bin/sh" {
 		t.Errorf("launch payload Argv0 = %+v, want /bin/sh", spec.Launch)
 	}
-	if got := mustEnvValue(t, spec.Env, shadowDirEnv); got != dir {
-		t.Errorf("%s = %q, want %q", shadowDirEnv, got, dir)
+	if got := mustEnvValue(t, spec.Env, shadowexec.DirEnv); got != dir {
+		t.Errorf("%s = %q, want %q", shadowexec.DirEnv, got, dir)
 	}
 	if got := mustEnvValue(t, spec.Env, dyldInsertEnv); got != testShim {
 		t.Errorf("%s = %q, want the interposer %q even with no mounts", dyldInsertEnv, got, testShim)
@@ -338,7 +339,7 @@ func TestShadowRewriteReachesTheSpawn(t *testing.T) {
 		if got := spec.Argv[len(spec.Argv)-3]; got != "/bin/sh" {
 			t.Errorf("exec file = %q, want /bin/sh", got)
 		}
-		for _, k := range []string{shadowDirEnv, dyldInsertEnv} {
+		for _, k := range []string{shadowexec.DirEnv, dyldInsertEnv} {
 			if _, ok := envValue(spec.Env, k); ok {
 				t.Errorf("%s set with the feature off", k)
 			}
@@ -457,7 +458,7 @@ func TestExecEnvCarriesConfiguredShadowDir(t *testing.T) {
 	dir := shadowTestDir(t)
 	rt := newTestRuntimeCfg(t, Config{ShadowBinDir: dir, PathShimPath: testShim}, Deps{Backend: be, Waiter: w})
 	box := hostBinBox(rt, "pod-exec-shadow")
-	box.Containers[0].Env = []*runtimev1.EnvVar{{Name: shadowDirEnv, Value: t.TempDir()}}
+	box.Containers[0].Env = []*runtimev1.EnvVar{{Name: shadowexec.DirEnv, Value: t.TempDir()}}
 	mustCreatePod(t, rt, box)
 	defer w.release(1001)
 
@@ -483,12 +484,12 @@ func TestExecEnvCarriesConfiguredShadowDir(t *testing.T) {
 	}
 	var got []string
 	for _, e := range payload.Env {
-		if v, ok := strings.CutPrefix(e, shadowDirEnv+"="); ok {
+		if v, ok := strings.CutPrefix(e, shadowexec.DirEnv+"="); ok {
 			got = append(got, v)
 		}
 	}
 	if !slices.Equal(got, []string{dir}) {
-		t.Errorf("exec session %s = %q, want exactly the configured [%q]", shadowDirEnv, got, dir)
+		t.Errorf("exec session %s = %q, want exactly the configured [%q]", shadowexec.DirEnv, got, dir)
 	}
 }
 

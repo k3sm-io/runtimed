@@ -32,6 +32,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"k3sm.io/runtimed/internal/shadowexec"
 	"k3sm.io/runtimed/pkg/crilog"
 	"k3sm.io/runtimed/pkg/hostshare"
 	"k3sm.io/runtimed/pkg/image"
@@ -3837,7 +3838,7 @@ func (r *Runtime) containerEnv(box *runtimev1.PodBox, c *runtimev1.Container, ba
 		if len(inserts) == 0 {
 			inserts = append(inserts, r.cfg.PathShimPath)
 		}
-		env = append(env, shadowDirEnv+"="+r.cfg.ShadowBinDir)
+		env = append(env, shadowexec.DirEnv+"="+r.cfg.ShadowBinDir)
 	}
 	// The semaphore-name rewrite rides whichever of the two above loaded the
 	// shim: the pod's prefix, derived from the pod UID exactly as the profile's
@@ -3863,7 +3864,7 @@ func (r *Runtime) containerEnv(box *runtimev1.PodBox, c *runtimev1.Container, ba
 // runtime may set, so containerEnv drops a spec value for it.
 func runtimeOwnedEnv(e string) bool {
 	switch name, _, _ := strings.Cut(e, "="); name {
-	case shadowDirEnv, supervisor.ChildReportEnv, semPrefixEnv, userDirSuffixEnv,
+	case shadowexec.DirEnv, supervisor.ChildReportEnv, semPrefixEnv, userDirSuffixEnv,
 		imageRootEnv:
 		return true
 	}

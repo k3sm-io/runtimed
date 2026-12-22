@@ -23,6 +23,7 @@ import (
 	"strings"
 	"testing"
 
+	"k3sm.io/runtimed/internal/shadowexec"
 	"k3sm.io/runtimed/pkg/shadowset"
 )
 
@@ -49,7 +50,7 @@ int main(int argc, char **argv) {
 
 // TestShimAppendsTheCopysArgs is the gate on the interposer half of the
 // xcodebuild nested-sandbox defaults, and on its parity with the Go twin: for
-// each case the C fill and shadowset.AppendFor (which shadowRewrite applies on
+// each case the C fill and shadowset.AppendFor (which shadowexec.Rewrite applies on
 // the runtime's own spawn) give the same argv, and the expected one.
 func TestShimAppendsTheCopysArgs(t *testing.T) {
 	if _, err := exec.LookPath("clang"); err != nil {
@@ -139,7 +140,7 @@ int main(int argc, char **argv) { execv(argv[1], argv + 1); perror("exec"); retu
 		t.Fatalf("build the exec caller: %v\n%s", err, out)
 	}
 	cmd := exec.Command(caller, shadowset.XcodebuildSource, "-version")
-	cmd.Env = []string{"PATH=/usr/bin:/bin", dyldInsertEnv + "=" + shim, shadowDirEnv + "=" + t.TempDir()}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", dyldInsertEnv + "=" + shim, shadowexec.DirEnv + "=" + t.TempDir()}
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		t.Fatalf("the exec ran:\n%s", out)

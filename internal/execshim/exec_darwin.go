@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 
+	"k3sm.io/runtimed/internal/shadowexec"
 	"k3sm.io/runtimed/pkg/supervisor"
 )
 
@@ -41,7 +42,10 @@ func (sessionSeam) SandboxApply() error { return nil }
 // rlimit plan and QoS band (the two launch-spec tokens) and execs argv marked
 // pcontrol-KILL with the session's environment. A bare command name is
 // resolved on that environment's PATH (supervisor.ResolveExecPath), while
-// argv[0] stays the name the caller sent, as execvp does. It never drops
+// argv[0] stays the name the caller sent, as execvp does; the file is then
+// rewritten as the pod's path interposer would (shadowexec.Session), so a
+// session of /bin/sh runs the node's re-signed copy, as a container started
+// through /bin/sh does. It never drops
 // privilege — the resident shim already runs as the pod's credential — and
 // applies no profile. Unlike the container's launch child, it sets the band
 // from INSIDE the confinement, so the shim profile's self-only system-sched
@@ -86,9 +90,22 @@ func RunExecSession(rlimits, qos string, argv []string, fromPayload bool) error 
 	path, execArgv := argv[0], argv
 	// A bare name (`kubectl cp` sends `tar`) is searched on the session's own
 	// PATH; argv is untouched, so the program still sees the name it was given.
-	path, err = supervisor.ResolveExecPath(path, envValue(env, "PATH"), os.Stat)
+	// With the payload this process has no interposer loaded (its environ is
+	// empty), so the rewrite an interposer applies to the session's first exec
+	// is applied here: the node's re-signed copy of a host shell or tool, which
+	// keeps the DYLD_* variables the host binary loses, and mounted paths. The
+	// interposer that then loads into the command does the same for every later
+	// exec. An older resident shim's session still has it in this process.
+	var rewrite shadowexec.Session
+	if fromPayload {
+		rewrite = shadowexec.ForSession(func(name string) string { return envValue(env, name) })
+	}
+	path, err = supervisor.ResolveExecPath(path, envValue(env, "PATH"), rewrite.Stat(os.Stat))
 	if err != nil {
 		return err
+	}
+	if path, execArgv, err = rewrite.Exec(path, execArgv); err != nil {
+		return fmt.Errorf("exec: %w", err)
 	}
 	seam := sessionSeam{&podLaunchSeam{path: path, argv: execArgv, env: env}}
 	_, err = supervisor.RunLaunchSequence(seam, supervisor.LaunchSpec{Rlimits: plan, BgQoS: bg}, os.Geteuid())
