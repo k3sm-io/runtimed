@@ -217,6 +217,7 @@ func TestShimProfileIsThePodProfilePlusTheGrant(t *testing.T) {
 		`allow file-read* (subpath "/var/lib/k3sm/run/shim/0a1b2c3d")`,
 		`allow signal (target children)`,
 		`allow signal (target pgrp)`,
+		`allow sysctl-read (sysctl-name "kern.proc.pgrp.SHIM-GROUP")`,
 		`allow system-sched (target self)`,
 		`deny file-ioctl (ioctl-command TIOCSTI) (ioctl-command TIOCCONS)`,
 	}

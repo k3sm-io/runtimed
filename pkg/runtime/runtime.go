@@ -1289,6 +1289,13 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 	logRosettaProbe(log, ConditionRosettaGuestAvailable, rosettaGuest)
 	logGPUProbe(log, gpuFacts, gpuResult.Metal.DeviceName)
 
+	switch scoped, err := sandbox.ProcessInfoScoped(); {
+	case err != nil:
+		log.Error("native pods will fail to start: the pod profile cannot be rendered on this macOS", "err", err)
+	case !scoped:
+		log.Warn("this macOS does not accept the pod profile's process-information rule; native pods run without it (update macOS)")
+	}
+
 	volumeProbe := deps.VolumeMountPoint
 	if volumeProbe == nil {
 		volumeProbe = statfsMountPoint

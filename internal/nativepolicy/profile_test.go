@@ -95,3 +95,19 @@ func TestForApplication(t *testing.T) {
 		})
 	}
 }
+
+// TestForShimGroup pins that the shim's group rule names exactly the group it is
+// given, and names no group until then.
+func TestForShimGroup(t *testing.T) {
+	const head, tail = "(version 1)\n", "(deny file-write* (subpath \"/k\"))\n"
+	if strings.ContainsAny(ShimGroupRule, "0123456789") {
+		t.Errorf("the unfilled rule %q names a process group", ShimGroupRule)
+	}
+	want := head + "(allow sysctl-read (sysctl-name \"kern.proc.pgrp.4242\"))\n" + tail
+	if got := ForShimGroup(head+ShimGroupRule+tail, 4242); got != want {
+		t.Errorf("ForShimGroup = %q, want %q", got, want)
+	}
+	if got := ForShimGroup(head+tail, 4242); got != head+tail {
+		t.Errorf("a profile without the rule changed: %q", got)
+	}
+}

@@ -20,6 +20,7 @@ package nativepolicy
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 )
 
@@ -107,4 +108,23 @@ func HasDeny(profile string) bool {
 		}
 	}
 	return false
+}
+
+// shimGroupPlaceholder stands for the resident shim's process group id in
+// ShimGroupRule. It is no number, so a profile applied without ForShimGroup
+// names no process group.
+const shimGroupPlaceholder = "SHIM-GROUP"
+
+// ShimGroupRule lets the resident shim list the members of the one process
+// group it leads, which is the pod's: its group signal goes to every member but
+// itself. The daemon renders the profile before the shim exists, so the group id
+// is a placeholder the shim fills in with ForShimGroup.
+const ShimGroupRule = "(allow sysctl-read (sysctl-name \"kern.proc.pgrp." + shimGroupPlaceholder + "\"))\n"
+
+// ForShimGroup returns profile with every ShimGroupRule naming process group
+// pgid. A profile without the rule (one an older daemon stored) is returned
+// unchanged.
+func ForShimGroup(profile string, pgid int) string {
+	return strings.ReplaceAll(profile, ShimGroupRule,
+		strings.Replace(ShimGroupRule, shimGroupPlaceholder, strconv.Itoa(pgid), 1))
 }
