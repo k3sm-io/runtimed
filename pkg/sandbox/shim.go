@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"k3sm.io/runtimed/internal/nativepolicy"
 )
 
 // ShimSubdir is the parent of every container's resident-shim dir:
@@ -100,6 +102,10 @@ type ShimGrant struct {
 //     pid, and a renice of another pid, stay EPERM), so a session can change
 //     only its own scheduling, which an unprivileged process may only lower
 //     or toggle in and out of the background band (TestShimProfileReach).
+//   - the member list of the process group the shim leads
+//     (nativepolicy.ShimGroupRule), which the shim reads to signal every member
+//     but itself. The shim fills in its own group id before it applies the
+//     profile; every other process table stays refused (podProcessInfo).
 //
 // It grants NO write of any kind. Everything the shim writes it opened before it
 // confined itself (the exit record, the CRI log) or was handed as a descriptor
@@ -143,6 +149,7 @@ func ShimProfile(podProfile string, g ShimGrant) (string, error) {
 	b.WriteString(podTTYIoctlDeny)
 	b.WriteString(shimSignal)
 	b.WriteString(shimSched)
+	b.WriteString(nativepolicy.ShimGroupRule)
 	b.WriteString(keystore)
 	return b.String(), nil
 }

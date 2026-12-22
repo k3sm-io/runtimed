@@ -137,6 +137,31 @@ var systemProtectedPrefixes = []string{
 // carries (shimSignal).
 const podSignal = "(allow signal (target children))\n(allow signal (target pgrp))\n"
 
+// podProcessInfo is the native pod profile's process-information tier: a
+// process reads the state of the processes in its own sandbox instance and of
+// no other. The denies are written out, not left to (deny default) or to the
+// system.sb baseline.
+//
+//   - (target same-sandbox) is the sandbox instance, not the profile text: the
+//     container's launch child applies the profile once, and every descendant
+//     inherits that instance, including one that called setsid(2) or was
+//     orphaned to launchd. Every other container is another instance, one of
+//     the same pod included, as if each had its own pid namespace. An exec
+//     session runs in the resident shim's instance, not the container's.
+//   - process-info-codesignature is an operation of its own, which
+//     process-info* does not cover.
+//   - The sysctl names are the kern.proc tables and kern.procargs*. A per-pid
+//     read (kern.proc.pid.N, kern.procargs2.N) is admitted when either the
+//     sysctl-read rule or the process-info rule for that pid admits it, so
+//     with this pair a process reads its own instance's and no other's. A
+//     table read (kern.proc.all, .uid, .pgrp) and process-info-listpids name
+//     no single process, so they are refused.
+//
+// Measured with sandbox-exec on macOS 27.2.
+const podProcessInfo = "(deny process-info* process-info-codesignature)\n" +
+	"(allow process-info* process-info-codesignature (target same-sandbox))\n" +
+	"(deny sysctl-read (sysctl-name-prefix \"kern.proc.\") (sysctl-name-prefix \"kern.procargs\"))\n"
+
 // podPTY lets a pod process allocate and use pseudo-terminals of its own and
 // nothing else under /dev beyond the four literals of the read tier. It is the
 // App Sandbox's own pty stanza (/System/Library/Sandbox/Profiles/application.sb
@@ -902,6 +927,8 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	// never an unfiltered (allow signal): see shimSignal in shim.go and
 	// TestNativeProfileAllowsSignalsWithinPod.
 	b.WriteString(podSignal)
+	b.WriteString(";; process information: this sandbox instance only.\n")
+	b.WriteString(podProcessInfo)
 
 	// --- allows (lowest precedence) ---------------------------------------
 	b.WriteString(";; read: OS + frameworks + validated extra read paths.\n")
