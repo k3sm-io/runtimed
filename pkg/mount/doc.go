@@ -66,9 +66,17 @@ limitations under the License.
 // downwardAPI and projected mount is read-only whatever its read_only flag
 // says, as the kubelet has mounted these API-data volumes since 1.10.
 //
+// A credential is also scoped to the containers that mount it. The data volume
+// is shared, so its files are on disk for the whole pod, and
+// UnmountedCredentials names, per container, the credential selections that
+// container does not mount: sandbox.ContainerProfile denies them to it. This is
+// the one rule that differs between the containers of a pod. A configMap,
+// downwardAPI, emptyDir or other projected mount stays visible to every
+// container of the pod, at its mount path.
+//
 // An emptyDir is read-only only when read_only is asked of it everywhere. The
-// pod's containers share ONE Seatbelt profile (the runtime compiles it per pod,
-// and every spawn and exec of the pod runs under it), so read_only is enforced
+// pod's containers share ONE Seatbelt write scope (the runtime compiles it per
+// pod, and every spawn and exec of the pod runs under it), so read_only is enforced
 // per selection (a volume plus its subPath), not per container: an emptyDir
 // mount is read-only only when every container that mounts the selection, at
 // any path, sets read_only. Where one container mounts it read-only and another

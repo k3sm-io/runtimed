@@ -170,6 +170,7 @@ func removeShimDirs(dirs map[string]string) {
 // shimLaunchPlan is what startContainer hands spawnBesideShim.
 type shimLaunchPlan struct {
 	podID, container string
+	profile          string // the container's profile (containerProfile)
 	shimPath         string
 	shimArgv         []string // WrapCommand's argv: [shim, launch, spec=4, <tokens>...]
 	env              []string
@@ -180,7 +181,7 @@ type shimLaunchPlan struct {
 
 // spawnBesideShim builds the Process of a container that runs beside a resident
 // shim: it creates the container's log file (the shim opens it for append),
-// renders the shim profile — the pod profile plus the shim grant, written beside
+// renders the shim profile — the container's profile plus the shim grant, written beside
 // the staged pod profile so cleanup and the startup sweep remove both — clears
 // any earlier instance's exit record from the dir, and returns the Process plus
 // the cleanup extended to the shim profile, and the device and inode of the log
@@ -191,7 +192,7 @@ type shimLaunchPlan struct {
 // interposes included, crosses over the shim's stdin, and the shim spawns the
 // container's launch-mode shim with an empty environment too, handing it on as
 // the launch payload (supervisor.ShimSpec.ContainerSpawn).
-func (r *Runtime) spawnBesideShim(p *pod, plan shimLaunchPlan, dir string, cleanup func() error) (*supervisor.Process, func() error, logFileIdent, error) {
+func (r *Runtime) spawnBesideShim(plan shimLaunchPlan, dir string, cleanup func() error) (*supervisor.Process, func() error, logFileIdent, error) {
 	// crilog.OpenAppend is the CRI log open itself (its flags, mode and
 	// directory creation), so this is the file the shim then appends to. Its
 	// device and inode are taken from the open descriptor, never re-resolved.
@@ -204,7 +205,7 @@ func (r *Runtime) spawnBesideShim(p *pod, plan shimLaunchPlan, dir string, clean
 	if err != nil {
 		return nil, cleanup, logFileIdent{}, fmt.Errorf("stat container log %s: %w", plan.logPath, err)
 	}
-	shimText, err := sandbox.ShimProfile(p.profile, sandbox.ShimGrant{Dir: dir})
+	shimText, err := sandbox.ShimProfile(plan.profile, sandbox.ShimGrant{Dir: dir})
 	if err != nil {
 		return nil, cleanup, logFileIdent{}, err
 	}
