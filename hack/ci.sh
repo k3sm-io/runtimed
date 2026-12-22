@@ -59,7 +59,7 @@ CGO=1   # runtimed needs cgo (darwin syscall shims: libsandbox, memorystatus, cl
 STATICCHECK_VERSION=2026.2.2   # keep equal to the install pin in docs/GO-STANDARDS.md §Commit gates
 GOVULNCHECK_VERSION=v1.9.0   # the govulncheck the gate requires; keep equal across the k3sm repos and k3sm/hack/etcd-wrapper.sh
 
-ci_tmp="$(mktemp -d)"
+ci_tmp="$(mktemp -d "${TMPDIR:-/tmp}/runtimed-ci.XXXXXX")"
 # Record this run in the gitignored .ci/last.json (read by the workspace hack/ci-last.sh), best effort,
 # never changing the exit status. A stage is the text of the last `echo "==> ..."` printed;
 # on a red run that stage is the one that failed. ci_cleanup is the cleanup the EXIT
@@ -220,7 +220,7 @@ if [ -n "$go_pkgs" ]; then
 	# binary ships inside the pinned initramfs, which has no libc.
 	if [ -d cmd/k3sm-guest-init ]; then
 		echo "==> [runtimed] guest-init cross-build (linux/arm64 + linux/amd64, CGO off)"
-		guestout="$(mktemp -d)"
+		guestout="$(mktemp -d "${TMPDIR:-/tmp}/runtimed-guest.XXXXXX")"
 		for arch in arm64 amd64; do
 			GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -o "$guestout/k3sm-guest-init.$arch" ./cmd/k3sm-guest-init
 		done

@@ -30,7 +30,7 @@ if ! xcrun --find clang >/dev/null 2>&1; then
 fi
 
 run_re="^($(IFS='|'; echo "${tests[*]}"))\$"
-log="$(mktemp)"
+log="$(mktemp "${TMPDIR:-/tmp}/pathshim.XXXXXX")"
 trap 'rm -f "$log"' EXIT
 rc=0
 CGO_ENABLED=1 go test -race -count=1 -v -run "$run_re" "$pkg" > "$log" 2>&1 || rc=$?
