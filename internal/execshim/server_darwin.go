@@ -87,6 +87,9 @@ type shimServer struct {
 	sessMu   sync.Mutex
 	sessions map[int]struct{}
 
+	// terms holds the terminal sessions (terminal.go).
+	terms terminals
+
 	mu     sync.Mutex
 	exit   *supervisor.ExitRecord
 	exited chan struct{}
@@ -134,6 +137,7 @@ func (s *shimServer) Status(_ context.Context, req *shimv1.StatusRequest) (*shim
 	}
 	s.mu.Unlock()
 	resp.Running = !s.isExited()
+	resp.Terminals = s.terms.statuses()
 	return resp, nil
 }
 
@@ -294,10 +298,15 @@ func (s *shimServer) Exec(stream shimv1.ContainerShim_ExecServer) error {
 // closes this shim's copy of the payload's read end; call it once the command
 // has started (or failed to); it is safe to call more than once.
 func (s *shimServer) sessionCommand(ctx context.Context, cmdv []string) (*exec.Cmd, func(), error) {
+	return s.sessionCommandEnv(ctx, cmdv, s.spec.Env)
+}
+
+// sessionCommandEnv is sessionCommand with env in place of the container's.
+func (s *shimServer) sessionCommandEnv(ctx context.Context, cmdv, env []string) (*exec.Cmd, func(), error) {
 	args := append([]string{supervisor.ShimModeExec, supervisor.LaunchSpecToken, s.spec.Launch[3], s.spec.Launch[4]}, cmdv...)
 	cmd := exec.CommandContext(ctx, s.self, args...)
 	cmd.Dir = s.spec.ExecDir
-	release, err := supervisor.AttachLaunchPayload(cmd, supervisor.LaunchPayload{Env: s.spec.Env})
+	release, err := supervisor.AttachLaunchPayload(cmd, supervisor.LaunchPayload{Env: env})
 	if err != nil {
 		return nil, nil, err
 	}

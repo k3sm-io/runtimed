@@ -303,6 +303,9 @@ func (s *shimServer) run(sigs chan os.Signal) int {
 	signal.Stop(sigs)
 	close(sigs)
 
+	// A terminal session is the container's, so it ends with it, and its viewers
+	// see the exit before the server stops.
+	s.endTerminals()
 	// Exec sessions still open when the container exited keep the shim
 	// serving, Status included, until they end or stopGrace passes; with none
 	// open it stops at once. (GracefulStop would refuse every new RPC while it

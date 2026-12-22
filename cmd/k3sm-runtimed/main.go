@@ -52,12 +52,14 @@ func main() {
 		version    = flag.String("runtime-version", "dev", "daemon version reported by GetRuntimeInfo")
 		podLogsDir = flag.String("pod-logs-dir", sandbox.DefaultPodLogsDir,
 			"root of the node's container-log tree (the kubelet's --pod-logs-dir); denied to every confined pod")
+		terminals = flag.Bool("terminal-sessions", false,
+			"serve terminal sessions: a terminal in a container that keeps running with no viewer attached (alpha)")
 	)
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	if err := run(*socketPath, *root, *version, *podLogsDir, log); err != nil {
+	if err := run(*socketPath, *root, *version, *podLogsDir, *terminals, log); err != nil {
 		log.Error("k3sm-runtimed exited", "err", err)
 		os.Exit(1)
 	}
@@ -66,7 +68,7 @@ func main() {
 // run builds the runtime, opens the root unix socket, and serves until SIGINT/
 // SIGTERM. It returns the first fatal error (or nil on a clean signal-driven
 // shutdown). Kept separate from main so the wiring is exercisable.
-func run(socketPath, root, version, podLogsDir string, log *slog.Logger) error {
+func run(socketPath, root, version, podLogsDir string, terminals bool, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), unix.SIGINT, unix.SIGTERM)
 	defer stop()
 
@@ -100,10 +102,11 @@ func run(socketPath, root, version, podLogsDir string, log *slog.Logger) error {
 	}
 
 	rt, err := runtime.New(runtime.Config{
-		Root:           root,
-		RuntimeVersion: version,
-		PodLogsDir:     podLogsDir,
-		Logger:         log,
+		Root:             root,
+		RuntimeVersion:   version,
+		PodLogsDir:       podLogsDir,
+		TerminalSessions: terminals,
+		Logger:           log,
 	}, deps)
 	if err != nil {
 		return err

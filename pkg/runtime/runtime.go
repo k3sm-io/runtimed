@@ -258,6 +258,9 @@ type Config struct {
 	// its own subtree in log_directory; this is the ROOT the deny is written
 	// against, never a path runtimed derives a log file from.
 	PodLogsDir string
+	// TerminalSessions turns on terminal sessions (terminal.go) for containers
+	// started from now on. Off by default.
+	TerminalSessions bool
 	// StatusRecordDir is where the node's status records really live (the k3sm
 	// data root's status directory), threaded into
 	// sandbox.Posture.StatusRecordDir, where it renders a read+write DENY for every

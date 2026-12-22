@@ -55,7 +55,7 @@ const (
 	// ShimSockName is the gRPC socket in a container's shim dir.
 	ShimSockName = "shim.sock"
 	// ShimPtySockName is the descriptor hand-off socket in a container's shim
-	// dir: pty slaves and rotated log files (see SendHandoff).
+	// dir: pty masters and slaves, and rotated log files (see SendHandoff).
 	ShimPtySockName = "pty.sock"
 	// ShimExitFile is the persisted exit record in a container's shim dir. It is
 	// the AUTHORITY for the container's exit status on every path: the shim
@@ -73,8 +73,12 @@ const (
 	ShimModeExec   = "exec"
 
 	// ShimPtyTokenKey is the gRPC metadata key an Exec stream names its handed-off
-	// pty slave by (SendHandoff). Present only on a tty session.
+	// pty slave by (SendHandoff), present only on a tty session, and an
+	// OpenTerminal call its own.
 	ShimPtyTokenKey = "k3sm-pty-token"
+	// ShimPtyMasterTokenKey is the gRPC metadata key an OpenTerminal call names
+	// its handed-off pty master by (SendHandoff).
+	ShimPtyMasterTokenKey = "k3sm-pty-master-token"
 	// ShimLogTokenKey is the gRPC metadata key a ReopenLog call names its
 	// handed-off log descriptor by (SendHandoff).
 	ShimLogTokenKey = "k3sm-log-token"
@@ -112,6 +116,8 @@ const (
 	ShimStatusTimeout = 2 * time.Second
 	ShimSignalTimeout = 5 * time.Second
 	ShimReopenTimeout = 5 * time.Second
+	// ShimTerminalTimeout covers EndTerminal's hangup and kill graces.
+	ShimTerminalTimeout = 10 * time.Second
 )
 
 var (
@@ -266,6 +272,9 @@ type ShimSpec struct {
 	// ExecDir is the container's working directory, which an exec session
 	// also runs in.
 	ExecDir string `json:"execDir"`
+	// Terminals is true when the shim serves terminal sessions (OpenTerminal and
+	// the calls beside it); it refuses them otherwise.
+	Terminals bool `json:"terminals,omitempty"`
 	// ExecSync is true when the shim inherited the exec-sync pipe on fd 3; the
 	// shim relays it to the container as fd 3 and closes its own copy.
 	ExecSync bool `json:"execSync,omitempty"`
@@ -531,6 +540,39 @@ func (c *ShimConn) ExecTTY(ctx context.Context, slave *os.File) (shimv1.Containe
 	return c.client.Exec(metadata.AppendToOutgoingContext(ctx, ShimPtyTokenKey, token))
 }
 
+// OpenTerminal starts a terminal session on the pty (master, slave) the caller
+// opened. The shim keeps its own copies of both ends, so the session does not
+// depend on this process; the caller closes its own.
+func (c *ShimConn) OpenTerminal(ctx context.Context, master, slave *os.File, req *shimv1.OpenTerminalRequest) (*shimv1.TerminalStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, ShimTerminalTimeout)
+	defer cancel()
+	mt, err := c.handoff(ctx, HandoffPtyMaster, master)
+	if err != nil {
+		return nil, err
+	}
+	st, err := c.handoff(ctx, HandoffPty, slave)
+	if err != nil {
+		return nil, err
+	}
+	req.Container = c.id.Container
+	resp, err := c.client.OpenTerminal(metadata.AppendToOutgoingContext(ctx, ShimPtyMasterTokenKey, mt, ShimPtyTokenKey, st), req)
+	return resp.GetStatus(), err
+}
+
+// AttachTerminal opens a viewer's stream; the caller sends the start frame.
+func (c *ShimConn) AttachTerminal(ctx context.Context) (shimv1.ContainerShim_AttachTerminalClient, error) {
+	return c.client.AttachTerminal(ctx)
+}
+
+// EndTerminal ends the session called name, and only the instance uid when that
+// is set.
+func (c *ShimConn) EndTerminal(ctx context.Context, name, uid string) (*shimv1.TerminalStatus, error) {
+	ctx, cancel := context.WithTimeout(ctx, ShimTerminalTimeout)
+	defer cancel()
+	resp, err := c.client.EndTerminal(ctx, &shimv1.EndTerminalRequest{Container: c.id.Container, Name: name, Uid: uid})
+	return resp.GetStatus(), err
+}
+
 // Follow subscribes to the container's live output.
 func (c *ShimConn) Follow(ctx context.Context) (shimv1.ContainerShim_FollowClient, error) {
 	return c.client.Follow(ctx, &shimv1.FollowRequest{Container: c.id.Container})
@@ -545,14 +587,15 @@ const handoffTokenBytes = 16
 // The hand-off kinds: the first byte of a hand-off message names what the
 // descriptor is for, so a pty slave can never be claimed as a log or the reverse.
 const (
-	HandoffPty byte = 'p'
-	HandoffLog byte = 'l'
+	HandoffPty       byte = 'p'
+	HandoffPtyMaster byte = 'm'
+	HandoffLog       byte = 'l'
 )
 
 // SendHandoff passes f to the shim over conn (SCM_RIGHTS) with its kind and a
 // fresh random token, waits for the shim's one-byte acknowledgement, and returns
 // the token hex-encoded for the RPC that claims it (ShimPtyTokenKey on an Exec,
-// ShimLogTokenKey on a ReopenLog).
+// ShimLogTokenKey on a ReopenLog, both pty keys on an OpenTerminal).
 //
 // Why descriptors cross a socket at all: the shim is confined, and its profile
 // grants no open of a terminal and no write on any path. The daemon opens the
@@ -607,7 +650,7 @@ func RecvHandoff(conn *net.UnixConn, accept func(kind byte, token string, f *os.
 		return fmt.Errorf("receive descriptor: want one (%v)", err)
 	}
 	f := os.NewFile(uintptr(fds[0]), "handoff")
-	kept := n == len(buf) && (buf[0] == HandoffPty || buf[0] == HandoffLog) &&
+	kept := n == len(buf) && (buf[0] == HandoffPty || buf[0] == HandoffPtyMaster || buf[0] == HandoffLog) &&
 		accept(buf[0], fmt.Sprintf("%x", buf[1:]), f)
 	ack := byte(0)
 	if kept {

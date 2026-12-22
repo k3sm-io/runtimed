@@ -35,6 +35,9 @@ import (
 // resident shim's session command runs its own binary with the exec mode token
 // as argv[1], which a test run never passes.
 func TestMain(m *testing.M) {
+	if code, ok := terminalRole(); ok {
+		os.Exit(code)
+	}
 	if len(os.Args) > 1 && os.Args[1] == supervisor.ShimModeExec {
 		os.Exit(fakeExecSession(os.Args[2:]))
 	}

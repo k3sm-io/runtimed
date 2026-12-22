@@ -238,6 +238,7 @@ func (r *Runtime) spawnBesideShim(p *pod, plan shimLaunchPlan, dir string, clean
 				Env:         plan.env,
 				Argv0:       plan.argv0,
 				ExecDir:     plan.workingDir,
+				Terminals:   r.cfg.TerminalSessions,
 			},
 			Dialer:    r.shimDialer,
 			ProcStart: r.procStart,
