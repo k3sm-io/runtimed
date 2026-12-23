@@ -123,12 +123,16 @@ func (r *Runtime) Exec(stream runtimev1.Runtime_ExecServer) error {
 	}
 
 	// Reuse the pod's confinement: WrapCommand returns the exec-shim invocation
-	// that re-applies the pod's profile + drop + rlimit plan + qos band (the full
+	// that re-applies the container's profile + drop + rlimit plan + qos band (the full
 	// supervisor.LaunchSpec — an exec session gets the POD's limits, one code
 	// path). This is the same seam the container spawn (startContainer) and the
 	// launch-order tests exercise, so a future profile change
 	// automatically covers exec too.
-	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, p.profile, cmdv, resolveLaunchSpec(p.box, cred))
+	profile, err := r.containerProfile(p.box, p.profile, c)
+	if err != nil {
+		return status.Errorf(codes.Internal, "exec: %v", err)
+	}
+	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, profile, cmdv, resolveLaunchSpec(p.box, cred))
 	if err != nil {
 		return status.Errorf(codes.Internal, "exec: wrap command: %v", err)
 	}

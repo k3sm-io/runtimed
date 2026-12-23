@@ -1027,6 +1027,30 @@ func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roSco
 	return profile, nil
 }
 
+// containerProfile derives the profile container c of box runs under from the
+// pod's compiled profile: the same text, plus a deny for each credential mount
+// of the pod that c does not mount. Every spawn of c, its resident shim (whose
+// exec sessions inherit it) and every direct exec into it use this one
+// derivation, and AttachPod verifies an adopted container against it.
+func (r *Runtime) containerProfile(box *runtimev1.PodBox, podProfile string, c *runtimev1.Container) (string, error) {
+	if len(box.GetVolumes()) == 0 {
+		return podProfile, nil
+	}
+	rootfs, err := r.rootfsPath(box)
+	if err != nil {
+		return "", fmt.Errorf("container %s profile: %w", c.GetName(), err)
+	}
+	unmounted, err := mount.UnmountedCredentials(box, rootfs, c)
+	if err != nil {
+		return "", fmt.Errorf("container %s profile: %w", c.GetName(), err)
+	}
+	profile, err := sandbox.ContainerProfile(podProfile, unmounted)
+	if err != nil {
+		return "", fmt.Errorf("container %s profile: %w", c.GetName(), err)
+	}
+	return profile, nil
+}
+
 // profileDigest is the hex sha256 of a compiled SBPL profile: the identity
 // createPod records per container (PodReapRecord.ProfileSHA256) and AttachPod
 // compares against its own recompilation before it lets a re-attached pod's
@@ -1941,7 +1965,8 @@ func (r *Runtime) blockRemainingLocked(p *pod, fromInit int) {
 //
 // isInit records that c was declared in the pod's init list (containerProc.
 // initDeclared), from which sidecar() derives the lifecycle class. It does not
-// alter confinement: the SBPL profile is pod-scoped (p.profile) and the rootfs
+// alter confinement: the SBPL profile is the pod's, narrowed by the container's
+// own volumeMounts (containerProfile), and the rootfs
 // resolution is pod-scoped too (the caller passes r.rootfsPath), identical for
 // init, sidecar, and main containers.
 //
@@ -2006,7 +2031,11 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
 			fmt.Errorf("container %s: %w", c.GetName(), err)
 	}
-	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, p.profile, execArgv, resolveLaunchSpec(p.box, cred))
+	profile, err := r.containerProfile(p.box, p.profile, c)
+	if err != nil {
+		return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP, err
+	}
+	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, profile, execArgv, resolveLaunchSpec(p.box, cred))
 	if err != nil {
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP,
 			fmt.Errorf("wrap command for %s: %w", c.GetName(), err)
@@ -2065,8 +2094,8 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 			_ = cleanup()
 			return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP, err
 		}
-		proc, cleanup, logIdent, err = r.spawnBesideShim(p, shimLaunchPlan{
-			podID: p.box.GetPodId(), container: c.GetName(),
+		proc, cleanup, logIdent, err = r.spawnBesideShim(shimLaunchPlan{
+			podID: p.box.GetPodId(), container: c.GetName(), profile: profile,
 			shimPath: shimPath, shimArgv: shimArgv,
 			env: env, argv0: argv0, workingDir: workingDir, logPath: logPath,
 		}, shimDir, cleanup)
@@ -2175,7 +2204,7 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	// across a daemon death. The just-spawned group is torn down through the
 	// injected seam (not a direct supervisor call) so the failure path is
 	// unit-observable.
-	rec, err := r.recordPodProc(p.box.GetPodId(), c.GetName(), proc.PID(), profileDigest(p.profile), shimDir)
+	rec, err := r.recordPodProc(p.box.GetPodId(), c.GetName(), proc.PID(), profileDigest(profile), shimDir)
 	if err != nil {
 		proc.NoteKill(syscall.SIGKILL)
 		_ = r.signalGroup(proc.PID(), killSignal)

@@ -118,8 +118,9 @@ type PodReapRecord struct {
 	RuntimeVersion string `json:"runtimeVersion,omitempty"`
 	// ProfileSHA256 is the hex sha256 of the SBPL profile the container was
 	// spawned under (profileDigest). AttachPod recompiles the pod's profile from
-	// its spec and this daemon's posture and adopts the pod only when every
-	// adopted record carries exactly that digest, so a re-attached pod's
+	// its spec and this daemon's posture, narrows it to each container's own
+	// mounts (containerProfile), and adopts the pod only when every adopted
+	// record carries exactly its container's digest, so a re-attached pod's
 	// containers are re-spawned under the profile their siblings still run
 	// under, never a drifted one. A record without it (written before the field
 	// existed) never attaches. It plays no part in the reap's kill decision.

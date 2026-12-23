@@ -126,9 +126,9 @@ func (r *Runtime) RestartContainer(ctx context.Context, req *runtimev1.RestartCo
 	// threaded through so an init-declared native sidecar stays a sidecar across a
 	// provider-driven restart (this RPC is the only sidecar restart path — the
 	// provider owns the restart decision/backoff; runtimed performs no exit-driven
-	// restarts). The flag never alters confinement — the SBPL profile is
-	// pod-scoped (p.profile) and the rootfs resolution (r.rootfsPath) is
-	// pod-scoped, identical for init and main containers — but it derives
+	// restarts). The flag never alters confinement — the SBPL profile
+	// follows the spec's own mounts (containerProfile) and the rootfs resolution
+	// (r.rootfsPath) is pod-scoped, whatever the class — but it derives
 	// sidecar(): dropping it would silently re-classify the restarted sidecar as a
 	// main, so its next exit would wrongly conclude the pod (mains-only phase
 	// accounting) and it would miss the reverse-order teardown. The supervision

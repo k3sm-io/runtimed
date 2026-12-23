@@ -37,8 +37,10 @@ import (
 //     policy, materialization into the pod's own rootfs, ad-hoc signing, and the
 //     signature gate under the pod's CREATE-TIME signature policy;
 //   - the process is confined by the pod's compiled profile (p.profile), which
-//     an append never recompiles or widens; an image that needs paths outside it
-//     fails at its first access, closed;
+//     an append never recompiles or widens, narrowed to its own volumeMounts
+//     (containerProfile): it reads a credential volume only if it mounts it.
+//     An image that needs paths outside the profile fails at its first access,
+//     closed;
 //   - its process group is recorded in the reap ledger like any container's, so
 //     a daemon crash leaves it for the startup reap, not orphaned, and DeletePod
 //     stops it with the mains.
