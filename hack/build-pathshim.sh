@@ -47,7 +47,7 @@ mkdir -p "$OUT_DIR"
 # Pin minimum macOS to 26.0 so building on a macOS 27+ host never stamps minos
 # 27.0 into any slice (asserted by pkg/runtime TestPathShimMinOS).
 MIN_MACOS="${K3SM_MACOSX_DEPLOYMENT_TARGET:-26.0}"
-CLANG_TMPDIR="$(mktemp -d)"
+CLANG_TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/pathshim-clang.XXXXXX")"
 trap 'rm -rf "$CLANG_TMPDIR"' EXIT
 TMPDIR="$CLANG_TMPDIR" MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS" clang \
   -mmacosx-version-min="$MIN_MACOS" \
