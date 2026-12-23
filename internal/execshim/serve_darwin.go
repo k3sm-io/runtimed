@@ -34,6 +34,7 @@ import (
 
 	shimv1 "k3sm.io/apis/shim/v1"
 
+	"k3sm.io/runtimed/internal/nativepolicy"
 	"k3sm.io/runtimed/pkg/crilog"
 	"k3sm.io/runtimed/pkg/supervisor"
 )
@@ -81,7 +82,8 @@ const stopGrace = 2 * time.Second
 //     shipped unprivileged posture);
 //  6. sandbox_applies its SHIM profile: the pod profile plus the shim grant
 //     (sandbox.ShimProfile), which writes nothing: reading its shim dir,
-//     ioctls on a tty it was handed, and signals to its own children and group;
+//     ioctls on a tty it was handed, signals to its own children and group,
+//     and that group's member list (nativepolicy.ForShimGroup names it);
 //  7. serves, and redirects its stdout and stderr to /dev/null: the daemon's
 //     diagnostics pipe reaching EOF is the readiness signal.
 //
@@ -245,7 +247,7 @@ func bringUp(spec supervisor.ShimSpec) (*shimServer, int, error) {
 	if err := dropShim(supervisor.UnixDropper{}, os.Chown, cred, os.Geteuid(), svc, nil, spec.Dir, spec.LogPath); err != nil {
 		return abort(supervisor.ShimExitSetup, fmt.Errorf("drop the shim to the pod credential: %w", err))
 	}
-	if err := confine(string(shimProfile)); err != nil {
+	if err := confine(nativepolicy.ForShimGroup(string(shimProfile), os.Getpid())); err != nil {
 		return abort(supervisor.ShimExitSetup, fmt.Errorf("confine the shim: %w", err))
 	}
 

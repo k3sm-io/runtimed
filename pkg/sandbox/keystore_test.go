@@ -157,12 +157,13 @@ const (
 	maybe
 )
 
-// sbplQuery is one access: a file operation on a path, or a unix-socket
-// connect (network-outbound) or bind (network-bind) at a path.
+// sbplQuery is one access: a file operation on a path, a unix-socket connect
+// (network-outbound) or bind (network-bind) at a path, a process operation on a
+// target, or a sysctl read of the name in path.
 type sbplQuery struct {
 	op     string
 	path   string
-	target string // for a process operation: self, children, pgrp or others
+	target string // for a process operation: self, children, pgrp, same-sandbox or others
 }
 
 func (q sbplQuery) socket() bool { return strings.HasPrefix(q.op, "network-") }
@@ -249,10 +250,31 @@ func filterMatches(t *testing.T, f sbplNode, q sbplQuery) tri {
 		switch f.list[1].atom {
 		case q.target:
 			return yes
+		case "same-sandbox":
+			switch q.target {
+			case "self":
+				return yes
+			case "others":
+				return no
+			}
+			return maybe
 		case "self", "children", "pgrp", "others":
 			return no
 		}
 		return maybe
+	case "sysctl-name", "sysctl-name-prefix":
+		if !strings.HasPrefix(q.op, "sysctl-") {
+			return no
+		}
+		for _, n := range f.list[1:] {
+			if !n.isStr {
+				return maybe
+			}
+			if q.path == n.str || (head == "sysctl-name-prefix" && strings.HasPrefix(q.path, n.str)) {
+				return yes
+			}
+		}
+		return no
 	case "remote", "local":
 		if !q.socket() || len(f.list) != 3 {
 			return no
@@ -615,22 +637,19 @@ func TestDataRootRefusesPodRootUnderKeystoreName(t *testing.T) {
 	}
 }
 
-// processInfoOps are the process-info operations a pod could aim at another
-// process to read its state (its memory map, descriptors, code signature) or
-// steer it.
+// processInfoOps are the process-info operations.
 var processInfoOps = []string{
 	"process-info-pidinfo", "process-info-pidfdinfo", "process-info-pidfileportinfo",
 	"process-info-setcontrol", "process-info-dirtycontrol", "process-info-rusage",
 	"process-info-codesignature", "process-info-listpids",
 }
 
-// TestPodProfileDeniesProcessInfoAndSignalToOthers pins that no pod profile
-// variant lets a pod inspect or signal a process outside it, the k3sm server
-// in particular, which runs as the same uid and holds key material in memory:
-// every process-info operation is refused on every target, and a signal is
-// refused to any process outside the pod's own children and process group,
-// which stay reachable as the control. It reads the profile as rendered today:
-// no rule grants process-info, and the only signal grants are podSignal's.
+// TestPodProfileDeniesProcessInfoAndSignalToOthers pins the process scope of
+// every pod profile variant by an explicit rule: process information follows the
+// sandbox instance, and a signal reaches the pod's own children and process
+// group. The controls stay admitted: process information inside the instance,
+// other sysctls, and a signal to the pod's children and group.
+// TestProcessInfoStaysInTheSandboxInstance is the same scope by effect.
 func TestPodProfileDeniesProcessInfoAndSignalToOthers(t *testing.T) {
 	const work = "/var/lib/k3sm"
 	dataVol := work + "/pods/p1/rootfs"
@@ -652,11 +671,26 @@ func TestPodProfileDeniesProcessInfoAndSignalToOthers(t *testing.T) {
 				t.Fatalf("Generate: %v", err)
 			}
 			rules := sbplRules(t, prof)
-			for _, target := range []string{"others", "self", "children", "pgrp"} {
-				for _, op := range processInfoOps {
-					if ok, by := verdict(t, rules, sbplQuery{op: op, target: target}); ok {
-						t.Errorf("%s on %s is allowed, by %s", op, target, by)
-					}
+			for _, op := range processInfoOps {
+				if ok, by := verdict(t, rules, sbplQuery{op: op, target: "others"}); ok || by == "(deny default)" {
+					t.Errorf("%s on a process outside the instance: allowed %v, by %s; want an explicit deny", op, ok, by)
+				}
+				if ok, by := verdict(t, rules, sbplQuery{op: op, target: "same-sandbox"}); !ok {
+					t.Errorf("control: %s inside the instance is refused, by %s", op, by)
+				}
+			}
+			for _, name := range []string{
+				"kern.proc.all", "kern.proc.pid.1", "kern.proc.pgrp.1", "kern.proc.tty.1", "kern.proc.uid.1",
+				"kern.proc.ruid.1", "kern.proc.lcid.1", "kern.procargs.1", "kern.procargs2.1",
+			} {
+				if ok, by := verdict(t, rules, sbplQuery{op: "sysctl-read", path: name}); ok || by == "(deny default)" {
+					t.Errorf("sysctl %s: allowed %v, by %s; want an explicit deny", name, ok, by)
+				}
+			}
+			// These are not the profile's to decide.
+			for _, name := range []string{"hw.ncpu", "kern.osproductversion", "kern.argmax", "kern.procname"} {
+				if _, by := verdict(t, rules, sbplQuery{op: "sysctl-read", path: name}); by != "(deny default)" {
+					t.Errorf("control: sysctl %s is decided by %s, want no rule of this profile", name, by)
 				}
 			}
 			if ok, by := verdict(t, rules, sbplQuery{op: "signal", target: "others"}); ok {

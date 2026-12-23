@@ -857,6 +857,10 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 			}
 		}
 	}
+	processInfo, err := processInfoTier()
+	if err != nil {
+		return "", err
+	}
 	// Range-checked before anything is written, and unconditionally — a malformed
 	// entry is the caller's bug whether or not this pod asked for network, and
 	// reporting it only for networked pods would hide it until the first pod that
@@ -902,6 +906,7 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	// never an unfiltered (allow signal): see shimSignal in shim.go and
 	// TestNativeProfileAllowsSignalsWithinPod.
 	b.WriteString(podSignal)
+	b.WriteString(processInfo)
 
 	// --- allows (lowest precedence) ---------------------------------------
 	b.WriteString(";; read: OS + frameworks + validated extra read paths.\n")
