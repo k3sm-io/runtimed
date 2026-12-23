@@ -1171,7 +1171,7 @@ typedef struct {
 
 /*
  * k3sm_plan_exec decides what an exec of path becomes, WITHOUT building any
- * argv. Order, identical to pkg/runtime shadowRewrite:
+ * argv. Order, identical to internal/shadowexec Rewrite:
  *   1. the target is rebased exactly as k3sm_open rebases (a path under a
  *      mount prefix becomes "<rootfs><path>");
  *   2. the rebased target has a copy and the copy is trusted: DIRECT;

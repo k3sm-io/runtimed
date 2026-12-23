@@ -29,6 +29,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"k3sm.io/runtimed/internal/shadowexec"
 	"k3sm.io/runtimed/pkg/artifact"
 	"k3sm.io/runtimed/pkg/hostshare"
 	"k3sm.io/runtimed/pkg/image"
@@ -305,7 +306,7 @@ type Config struct {
 	// sed, awk and grep), made by the installer, root-owned and never writable
 	// by the daemon user. When set, a host-binary container whose argv[0] is
 	// one of the list's exec paths, or a script whose shebang names one, runs
-	// the copy instead (shadowRewrite), and the path-rebase shim is injected
+	// the copy instead (shadowexec.Rewrite), and the path-rebase shim is injected
 	// with K3SM_SHADOW_DIR so the pod's own execs of those binaries (kubectl
 	// cp's tar among them) are rewritten the same way, from the shim's table
 	// generated from the same list. The copies are not platform binaries, so
@@ -549,10 +550,10 @@ type Runtime struct {
 	// production supervisor.RestrictedPlatformFile. Unit tests set it.
 	childRestricted func(path string) bool
 
-	// shadowLstat is the trust check's lstat (shadow.go verifyShadow); nil
-	// means the production lstatShadow. Unit tests set it, because they cannot
+	// shadowLstat is the trust check's lstat (shadow.go shadowexec.Verify); nil
+	// means the production shadowexec.Lstat. Unit tests set it, because they cannot
 	// create root-owned files.
-	shadowLstat func(string) (shadowStat, error)
+	shadowLstat func(string) (shadowexec.Stat, error)
 
 	// podReapOnce/podReapErr make the startup pod reap run exactly once per
 	// Runtime, before any CreatePod is served (same shape as the network

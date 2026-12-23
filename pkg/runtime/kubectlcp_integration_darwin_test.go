@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"k3sm.io/runtimed/internal/shadowexec"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
@@ -63,7 +64,7 @@ func cpShadowDir(t *testing.T, root string) string {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		for _, n := range []string{"tar", "cat"} {
-			if err := verifyShadow(installedShadowDir, filepath.Join(installedShadowDir, n), lstatShadow); err != nil {
+			if err := shadowexec.Verify(installedShadowDir, filepath.Join(installedShadowDir, n), shadowexec.Lstat); err != nil {
 				t.Skipf("SKIP: not root, and the installed shadow set has no trusted %s (run the test as root, or reinstall the node): %v", n, err)
 			}
 		}
@@ -87,7 +88,7 @@ func cpShadowDir(t *testing.T, root string) string {
 		if err := os.Chmod(dst, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := verifyShadow(dir, dst, lstatShadow); err != nil {
+		if err := shadowexec.Verify(dir, dst, shadowexec.Lstat); err != nil {
 			t.Fatalf("the built copy is not trusted: %v", err)
 		}
 	}
@@ -336,7 +337,7 @@ func TestKubectlCpReachesARebasedPath(t *testing.T) {
 		}
 		got := readReport(t)
 		for _, want := range []string{"/usr/bin/true", "/bin/ls"} {
-			if want == "/bin/ls" && verifyShadow(shadowDir, filepath.Join(shadowDir, "ls"), lstatShadow) == nil {
+			if want == "/bin/ls" && shadowexec.Verify(shadowDir, filepath.Join(shadowDir, "ls"), shadowexec.Lstat) == nil {
 				continue // an installed set may carry ls; then it is covered
 			}
 			if !slices.Contains(got, want) {
@@ -353,7 +354,7 @@ func TestKubectlCpReachesARebasedPath(t *testing.T) {
 		{"sed", "sed s/kubectl/k3sm/ < " + mount + "/hello.txt", strings.Replace(string(body), "kubectl", "k3sm", 1)},
 	} {
 		t.Run(c.name+"-reads-the-mount", func(t *testing.T) {
-			if err := verifyShadow(shadowDir, filepath.Join(shadowDir, c.name), lstatShadow); err != nil {
+			if err := shadowexec.Verify(shadowDir, filepath.Join(shadowDir, c.name), shadowexec.Lstat); err != nil {
 				t.Skipf("SKIP: the shadow set has no trusted %s copy: %v", c.name, err)
 			}
 			out, errOut, code := run(t, nil, "sh", "-c", c.prog)
@@ -369,7 +370,7 @@ func TestKubectlCpReachesARebasedPath(t *testing.T) {
 		})
 	}
 	t.Run("awk-copy-keeps-the-shim", func(t *testing.T) {
-		if err := verifyShadow(shadowDir, filepath.Join(shadowDir, "awk"), lstatShadow); err != nil {
+		if err := shadowexec.Verify(shadowDir, filepath.Join(shadowDir, "awk"), shadowexec.Lstat); err != nil {
 			t.Skipf("SKIP: the shadow set has no trusted awk copy: %v", err)
 		}
 		out, errOut, code := run(t, nil, "awk", `BEGIN { print ENVIRON["DYLD_INSERT_LIBRARIES"] }`)
