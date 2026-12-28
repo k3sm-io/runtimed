@@ -229,6 +229,9 @@ func bringUp(spec supervisor.ShimSpec) (*shimServer, int, error) {
 		handoffs:   newHandoffStore(),
 		sessions:   map[int]struct{}{},
 	}
+	if newShimExtension != nil {
+		s.ext = newShimExtension()
+	}
 	s.pumps.Add(2)
 	go s.pump(outR, s.out, crilog.StreamStdout)
 	go s.pump(errR, s.errs, crilog.StreamStderr)
@@ -305,6 +308,10 @@ func (s *shimServer) run(sigs chan os.Signal) int {
 	signal.Stop(sigs)
 	close(sigs)
 
+	// Before the server stops, so a client still attached sees the end.
+	if s.ext != nil {
+		s.ext.containerExited()
+	}
 	// Exec sessions still open when the container exited keep the shim
 	// serving, Status included, until they end or stopGrace passes; with none
 	// open it stops at once. (GracefulStop would refuse every new RPC while it
