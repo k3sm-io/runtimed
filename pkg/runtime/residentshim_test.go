@@ -131,7 +131,7 @@ func (d *claimDialer) DialShim(ctx context.Context, path string) (net.Conn, int,
 	return c, d.pid, err
 }
 
-// serveShim serves srv in a fresh short shim dir — and, for a *fakeShim, the
+// serveShim serves srv in a fresh short shim dir — and, for a fakeShim, the
 // descriptor hand-off socket — and returns the dir.
 func serveShim(t *testing.T, srv shimv1.ContainerShimServer) string {
 	t.Helper()
@@ -148,7 +148,9 @@ func serveShim(t *testing.T, srv shimv1.ContainerShimServer) string {
 	shimv1.RegisterContainerShimServer(g, srv)
 	go func() { _ = g.Serve(ln) }()
 	t.Cleanup(g.Stop)
-	if f, ok := srv.(*fakeShim); ok {
+	if f, ok := srv.(interface {
+		keep(kind byte, token string, f *os.File) bool
+	}); ok {
 		hl, err := net.ListenUnix("unix", &net.UnixAddr{Name: supervisor.ShimPtySockPath(dir), Net: "unix"})
 		if err != nil {
 			t.Fatal(err)

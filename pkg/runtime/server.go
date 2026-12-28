@@ -369,6 +369,11 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 	p.sidecarTeardown = true
 	p.mu.Unlock()
 
+	// Before the shims go: endExecSessions below needs what only they know.
+	if noteShimSessions != nil {
+		noteShimSessions(ctx, r, p)
+	}
+
 	// Phase 1: graceful-stop each MAIN container's process group, and a running
 	// plain init's, concurrently: the per-PID grace timers start together, so a
 	// multi-container pod shares one
