@@ -26,7 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	connectv1alpha1 "k3sm.io/apis/connect/v1alpha1"
+	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
@@ -50,7 +50,7 @@ func (st *sessionStore) open(s *session, start func() error) error {
 	if _, ok := st.m[name]; ok {
 		return status.Errorf(codes.AlreadyExists, "session: %q exists", name)
 	}
-	if len(st.m) >= connectv1alpha1.MaxSessionsPerContainer {
+	if len(st.m) >= wire.MaxSessionsPerContainer {
 		return status.Errorf(codes.ResourceExhausted, "session: the container holds %d sessions, the most it may", len(st.m))
 	}
 	if err := start(); err != nil {

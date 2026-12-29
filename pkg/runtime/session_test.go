@@ -35,7 +35,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	connectv1alpha1 "k3sm.io/apis/connect/v1alpha1"
+	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	shimv1 "k3sm.io/apis/shim/v1"
 
@@ -125,7 +125,7 @@ func (f *fakeSessionShim) EndSession(_ context.Context, req *runtimev1.EndSessio
 
 func keptStatus(name string, phase runtimev1.SessionPhase, pid int32) *runtimev1.SessionStatus {
 	return &runtimev1.SessionStatus{Name: name, Uid: "uid-" + name, PodId: "p1", Container: "main",
-		Kind: connectv1alpha1.KindTerminal, Phase: phase, Pid: pid, StartUnixNano: 99}
+		Kind: wire.KindTerminal, Phase: phase, Pid: pid, StartUnixNano: 99}
 }
 
 // sessionWorld is a runtime that holds pod p1, whose container main runs beside
@@ -219,7 +219,7 @@ func TestOpenSessionRefusals(t *testing.T) {
 		{"a name that is no label", func(r *runtimev1.OpenSessionRequest) { r.Name = "A" }, codes.InvalidArgument},
 		{"no command", func(r *runtimev1.OpenSessionRequest) { r.GetTerminal().Command = nil }, codes.InvalidArgument},
 		{"too long a command", func(r *runtimev1.OpenSessionRequest) {
-			r.GetTerminal().Command = []string{strings.Repeat("a", connectv1alpha1.MaxCommandBytes+1)}
+			r.GetTerminal().Command = []string{strings.Repeat("a", wire.MaxCommandBytes+1)}
 		}, codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

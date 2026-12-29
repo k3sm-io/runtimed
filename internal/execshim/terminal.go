@@ -27,7 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	connectv1alpha1 "k3sm.io/apis/connect/v1alpha1"
+	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
@@ -58,7 +58,7 @@ func terminalOptions(o *runtimev1.TerminalOptions) (*runtimev1.TerminalOptions, 
 	if len(o.GetCommand()) == 0 || o.GetCommand()[0] == "" {
 		return nil, status.Error(codes.InvalidArgument, "session: a terminal needs a command")
 	}
-	if err := connectv1alpha1.CheckCommand(o.GetCommand()); err != nil {
+	if err := wire.CheckCommand(o.GetCommand()); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "session: %v", err)
 	}
 	size, err := checkSize(o.GetSize())
@@ -66,7 +66,7 @@ func terminalOptions(o *runtimev1.TerminalOptions) (*runtimev1.TerminalOptions, 
 		return nil, err
 	}
 	if size == nil {
-		size = &runtimev1.TerminalSize{Width: connectv1alpha1.DefaultColumns, Height: connectv1alpha1.DefaultRows}
+		size = &runtimev1.TerminalSize{Width: wire.DefaultColumns, Height: wire.DefaultRows}
 	}
 	o = proto.Clone(o).(*runtimev1.TerminalOptions)
 	o.Size = size

@@ -36,7 +36,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
-	connectv1alpha1 "k3sm.io/apis/connect/v1alpha1"
+	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
@@ -256,7 +256,7 @@ type startOption func(*runtimev1.AttachSessionStart)
 
 func claim(mode runtimev1.SessionSeatClaimMode) startOption {
 	return func(s *runtimev1.AttachSessionStart) {
-		s.SeatClaim = &runtimev1.SessionSeatClaim{Name: connectv1alpha1.SeatWriter, Mode: mode}
+		s.SeatClaim = &runtimev1.SessionSeatClaim{Name: wire.SeatWriter, Mode: mode}
 	}
 }
 
@@ -370,18 +370,18 @@ func TestNewSessionChecksTheRequest(t *testing.T) {
 		{"a name that is no label", func(r *runtimev1.OpenSessionRequest) { r.Name = "a.b" }, codes.InvalidArgument},
 		{"presence", func(r *runtimev1.OpenSessionRequest) { r.PresenceRequired = true }, codes.FailedPrecondition},
 		{"a long subject", func(r *runtimev1.OpenSessionRequest) { r.OpenedBy.Username = strings.Repeat("a", maxSubjectBytes) }, codes.InvalidArgument},
-		{"the most replay", replay(connectv1alpha1.MaxReplayBytes), codes.OK},
-		{"too much replay", replay(connectv1alpha1.MaxReplayBytes + 1), codes.InvalidArgument},
-		{"the longest idle limit", idle(connectv1alpha1.MaxIdleTTL), codes.OK},
-		{"too long an idle limit", idle(connectv1alpha1.MaxIdleTTL + 1), codes.InvalidArgument},
+		{"the most replay", replay(wire.MaxReplayBytes), codes.OK},
+		{"too much replay", replay(wire.MaxReplayBytes + 1), codes.InvalidArgument},
+		{"the longest idle limit", idle(wire.MaxIdleTTL), codes.OK},
+		{"too long an idle limit", idle(wire.MaxIdleTTL + 1), codes.InvalidArgument},
 		{"a negative idle limit", idle(-1), codes.InvalidArgument},
-		{"the longest exit limit", exit(connectv1alpha1.MaxExitTTL), codes.OK},
-		{"too long an exit limit", exit(connectv1alpha1.MaxExitTTL + 1), codes.InvalidArgument},
+		{"the longest exit limit", exit(wire.MaxExitTTL), codes.OK},
+		{"too long an exit limit", exit(wire.MaxExitTTL + 1), codes.InvalidArgument},
 		{"no command", command(), codes.InvalidArgument},
 		{"an empty program", command("", "x"), codes.InvalidArgument},
-		{"the longest command", command("sh", strings.Repeat("a", connectv1alpha1.MaxCommandBytes-2)), codes.OK},
-		{"too long a command", command("sh", strings.Repeat("a", connectv1alpha1.MaxCommandBytes)), codes.InvalidArgument},
-		{"too many arguments", command(slices.Repeat([]string{"a"}, connectv1alpha1.MaxCommandArgs+1)...), codes.InvalidArgument},
+		{"the longest command", command("sh", strings.Repeat("a", wire.MaxCommandBytes-2)), codes.OK},
+		{"too long a command", command("sh", strings.Repeat("a", wire.MaxCommandBytes)), codes.InvalidArgument},
+		{"too many arguments", command(slices.Repeat([]string{"a"}, wire.MaxCommandArgs+1)...), codes.InvalidArgument},
 		{"half a size", size(5, 0), codes.InvalidArgument},
 		{"an impossible size", size(1<<16, 5), codes.InvalidArgument},
 	} {
@@ -401,20 +401,20 @@ func TestSessionStatusHoldsTheSpec(t *testing.T) {
 		s, _ := startFake(t, openRequest())
 		st := s.status()
 		term := st.GetTerminal()
-		if st.GetName() != "shell" || st.GetPodId() != "p1" || st.GetContainer() != "c" || st.GetUid() == "" || st.GetKind() != connectv1alpha1.KindTerminal ||
+		if st.GetName() != "shell" || st.GetPodId() != "p1" || st.GetContainer() != "c" || st.GetUid() == "" || st.GetKind() != wire.KindTerminal ||
 			st.GetPid() != 42 || st.GetStartUnixNano() != 7 || !st.GetCreatedAt().AsTime().Equal(time.Now()) {
 			t.Errorf("identity = %v", st)
 		}
 		if !proto.Equal(st.GetOpenedBy(), &runtimev1.SessionSubject{Username: "ann", Uid: "u-ann"}) {
 			t.Errorf("opened_by = %v", st.GetOpenedBy())
 		}
-		if st.GetReplayBytes() != connectv1alpha1.DefaultReplayBytes || st.GetIdleTtl().AsDuration() != connectv1alpha1.DefaultIdleTTL ||
-			term.GetSize().GetWidth() != connectv1alpha1.DefaultColumns || term.GetSize().GetHeight() != connectv1alpha1.DefaultRows ||
+		if st.GetReplayBytes() != wire.DefaultReplayBytes || st.GetIdleTtl().AsDuration() != wire.DefaultIdleTTL ||
+			term.GetSize().GetWidth() != wire.DefaultColumns || term.GetSize().GetHeight() != wire.DefaultRows ||
 			!slices.Equal(term.GetOptions().GetCommand(), []string{"/bin/sh"}) {
 			t.Errorf("spec = %v", st)
 		}
 		if st.GetPhase() != runtimev1.SessionPhase_SESSION_PHASE_RUNNING || st.GetEndReason() != notEnded || st.GetExit() != nil ||
-			st.GetLastAttachedAt() != nil || len(st.GetSeats()) != 1 || st.GetSeats()[0].GetName() != connectv1alpha1.SeatWriter || writer(st) != nil {
+			st.GetLastAttachedAt() != nil || len(st.GetSeats()) != 1 || st.GetSeats()[0].GetName() != wire.SeatWriter || writer(st) != nil {
 			t.Errorf("state = %v", st)
 		}
 	})
@@ -505,7 +505,7 @@ func TestAttachRefusals(t *testing.T) {
 			"resume, no uid":              {startOf("ann", "a", resume("", 0)), codes.InvalidArgument},
 			"no username":                 {startOf("", "a"), codes.InvalidArgument},
 			"no attachment id":            {startOf("ann", ""), codes.InvalidArgument},
-			"a long id":                   {startOf("ann", strings.Repeat("a", connectv1alpha1.MaxAttachmentIDBytes+1)), codes.InvalidArgument},
+			"a long id":                   {startOf("ann", strings.Repeat("a", wire.MaxAttachmentIDBytes+1)), codes.InvalidArgument},
 			"an id with a control byte":   {startOf("ann", "a\x1b"), codes.InvalidArgument},
 			"a label with a control byte": {startOf("ann", "a", func(s *runtimev1.AttachSessionStart) { s.Label = "\n" }), codes.InvalidArgument},
 			"a long subject":              {startOf(strings.Repeat("a", maxSubjectBytes+1), "a"), codes.InvalidArgument},
@@ -517,7 +517,7 @@ func TestAttachRefusals(t *testing.T) {
 				t.Errorf("%s: %v, want %v", name, err, tc.want)
 			}
 		}
-		for i := range connectv1alpha1.MaxAttachmentsPerSession {
+		for i := range wire.MaxAttachmentsPerSession {
 			if _, _, err := s.attach(startOf("ann", fmt.Sprint(i))); err != nil {
 				t.Fatalf("attachment %d: %v", i, err)
 			}
@@ -580,7 +580,7 @@ func TestSeat(t *testing.T) {
 		if w := s.status().GetTerminal().GetSize().GetWidth(); w != 100 {
 			t.Errorf("a watcher's size reached the terminal: %d", w)
 		}
-		b.in <- takeFrame(connectv1alpha1.SeatWriter)
+		b.in <- takeFrame(wire.SeatWriter)
 		b.typeIn(2, 0, "yes")
 		for name, c := range map[string]*client{"a": a, "b": b} {
 			fr := c.take()
@@ -598,7 +598,7 @@ func TestSeat(t *testing.T) {
 		// Input sent before a release is typed, though the terminal was busy.
 		pty.block(true)
 		b.typeIn(3, 0, "!")
-		b.in <- releaseFrame(connectv1alpha1.SeatWriter)
+		b.in <- releaseFrame(wire.SeatWriter)
 		if h := find(a.take(), (*runtimev1.AttachSessionResponse).GetSeat); len(h) != 0 {
 			t.Errorf("the seat was released before the input ahead of it: %v", h)
 		}
@@ -608,7 +608,7 @@ func TestSeat(t *testing.T) {
 			t.Errorf("after the release a heard %v, typed %q", h, pty.text())
 		}
 
-		b.in <- takeFrame(connectv1alpha1.SeatWriter)
+		b.in <- takeFrame(wire.SeatWriter)
 		b.take()
 		a.take()
 		b.cancel()
@@ -621,7 +621,7 @@ func TestSeat(t *testing.T) {
 // TestFrameRules sends one frame on a stream of its own and checks how it is
 // answered, how the stream fares and what is counted.
 func TestFrameRules(t *testing.T) {
-	both := takeFrame(connectv1alpha1.SeatWriter)
+	both := takeFrame(wire.SeatWriter)
 	both.KindFrame = sizeFrame(1, 1).KindFrame
 	start := &runtimev1.AttachSessionRequest{Frame: &runtimev1.AttachSessionRequest_Start{Start: startOf("ann", "a")}}
 	unknownKind := &runtimev1.AttachSessionRequest{KindFrame: &runtimev1.AttachSessionRequest_Terminal{Terminal: &runtimev1.TerminalFrame{}}}
@@ -635,14 +635,14 @@ func TestFrameRules(t *testing.T) {
 		counted uint64 // as refused input
 	}{
 		{name: "input without the right", frame: inputFrame(1, 0, "x"), opts: []startOption{readOnly}, refused: refusedNotPermitted, counted: 1},
-		{name: "a seat without the right", frame: takeFrame(connectv1alpha1.SeatWriter), opts: []startOption{readOnly}, refused: refusedNotPermitted},
+		{name: "a seat without the right", frame: takeFrame(wire.SeatWriter), opts: []startOption{readOnly}, refused: refusedNotPermitted},
 		{name: "input without the seat", frame: inputFrame(1, 0, "x"), refused: refusedSeatHeld, counted: 1},
-		{name: "input past its age", frame: inputFrame(1, connectv1alpha1.TerminalInputExpiry, "x"), opts: []startOption{ifFree}, refused: refusedStale, counted: 1},
+		{name: "input past its age", frame: inputFrame(1, wire.TerminalInputExpiry, "x"), opts: []startOption{ifFree}, refused: refusedStale, counted: 1},
 		{name: "a seat the kind has not", frame: takeFrame("other"), refused: refusedUnsupported},
 		{name: "close input", frame: closeFrame(), refused: refusedUnsupported},
 		{name: "input 0", frame: inputFrame(0, 0, "x"), opts: []startOption{ifFree}, ends: codes.InvalidArgument},
-		{name: "input over a frame", frame: inputFrame(1, 0, strings.Repeat("x", connectv1alpha1.MaxInputBytes+1)), opts: []startOption{ifFree}, ends: codes.InvalidArgument},
-		{name: "a seat name over its limit", frame: takeFrame(strings.Repeat("x", connectv1alpha1.MaxLabelBytes+1)), ends: codes.InvalidArgument},
+		{name: "input over a frame", frame: inputFrame(1, 0, strings.Repeat("x", wire.MaxInputBytes+1)), opts: []startOption{ifFree}, ends: codes.InvalidArgument},
+		{name: "a seat name over its limit", frame: takeFrame(strings.Repeat("x", wire.MaxLabelBytes+1)), ends: codes.InvalidArgument},
 		{name: "a size no terminal has", frame: sizeFrame(5, 0), ends: codes.InvalidArgument},
 		{name: "a frame only the shim sends", frame: resizedFrame(), ends: codes.InvalidArgument},
 		{name: "a second start", frame: start, ends: codes.InvalidArgument},
@@ -687,7 +687,7 @@ func TestTooManyUnknownFrames(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, _ := startFake(t, openRequest())
 		c := join(t, s, "ann", "a")
-		for range connectv1alpha1.MaxUnknownFrames {
+		for range wire.MaxUnknownFrames {
 			c.in <- &runtimev1.AttachSessionRequest{}
 		}
 		c.take()
@@ -700,8 +700,8 @@ func TestTooManyUnknownFrames(t *testing.T) {
 		if err := <-c.done; status.Code(err) != codes.ResourceExhausted {
 			t.Errorf("past the limit: %v", err)
 		}
-		if n := s.status().GetFramesUnknown(); n != connectv1alpha1.MaxUnknownFrames {
-			t.Errorf("%d unknown frames dropped, want %d", n, connectv1alpha1.MaxUnknownFrames)
+		if n := s.status().GetFramesUnknown(); n != wire.MaxUnknownFrames {
+			t.Errorf("%d unknown frames dropped, want %d", n, wire.MaxUnknownFrames)
 		}
 	})
 }
@@ -728,7 +728,7 @@ func TestInputIsWrittenOnceAndNeverLate(t *testing.T) {
 			t.Fatalf("the new stream's attached = %v", at)
 		}
 		b.typeIn(2, time.Second, "2")
-		b.typeIn(3, connectv1alpha1.TerminalInputExpiry, "old")
+		b.typeIn(3, wire.TerminalInputExpiry, "old")
 		b.typeIn(4, 0, "4")
 		if r := refusals(b.take()); len(r) != 1 || r[0].GetSequence() != 3 || r[0].GetReason() != refusedStale {
 			t.Errorf("refusals = %v", r)
@@ -738,7 +738,7 @@ func TestInputIsWrittenOnceAndNeverLate(t *testing.T) {
 		b.typeIn(5, 4*time.Second, "5")
 		b.typeIn(6, 0, "6")
 		synctest.Wait()
-		wait(connectv1alpha1.TerminalInputExpiry + time.Second)
+		wait(wire.TerminalInputExpiry + time.Second)
 		pty.block(false)
 		if r := refusals(b.take()); len(r) != 2 || r[0].GetSequence() != 5 || r[1].GetSequence() != 6 || r[1].GetReason() != refusedStale {
 			t.Errorf("refusals after a stall = %v", r)
@@ -779,14 +779,14 @@ func TestInputLimits(t *testing.T) {
 			s, pty := startFake(t, openRequest())
 			c := join(t, s, "ann", "a", ifFree)
 			pty.block(true)
-			const frame, fits = 32 << 10, connectv1alpha1.MaxPendingInputBytes / (32 << 10)
+			const frame, fits = 32 << 10, wire.MaxPendingInputBytes / (32 << 10)
 			for i := range uint64(fits + 2) {
 				c.typeIn(i+1, 0, strings.Repeat("x", frame))
 			}
 			if r := refusals(c.take()); len(r) != 2 || r[0].GetSequence() != fits+1 || r[0].GetReason() != refusedLimit {
 				t.Errorf("refused at once: %v, want the two past %d frames", r, fits)
 			}
-			wait(connectv1alpha1.TerminalInputExpiry + time.Second)
+			wait(wire.TerminalInputExpiry + time.Second)
 			pty.block(false)
 			if r := refusals(c.take()); len(r) != fits || pty.text() != "" {
 				t.Errorf("%d refused after the expiry, want %d; typed %d bytes late", len(r), fits, len(pty.text()))
@@ -817,17 +817,17 @@ func TestInputLimits(t *testing.T) {
 	t.Run("attachments remembered", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s, pty := startFake(t, openRequest())
-			for i := range connectv1alpha1.MaxAttachmentKeysPerSession + 1 {
+			for i := range wire.MaxAttachmentKeysPerSession + 1 {
 				c := join(t, s, "ann", fmt.Sprint(i), bySheer)
 				c.typeIn(1, 0, ".")
 				r := refusals(c.take())
-				if i < connectv1alpha1.MaxAttachmentKeysPerSession && len(r) != 0 || i == connectv1alpha1.MaxAttachmentKeysPerSession && (len(r) != 1 || r[0].GetReason() != refusedLimit) {
+				if i < wire.MaxAttachmentKeysPerSession && len(r) != 0 || i == wire.MaxAttachmentKeysPerSession && (len(r) != 1 || r[0].GetReason() != refusedLimit) {
 					t.Fatalf("attachment %d: refusals %v", i, r)
 				}
 				c.cancel()
 				<-c.done
 			}
-			if n := len(pty.text()); n != connectv1alpha1.MaxAttachmentKeysPerSession {
+			if n := len(pty.text()); n != wire.MaxAttachmentKeysPerSession {
 				t.Errorf("typed %d", n)
 			}
 			if got := join(t, s, "ann", "0").take()[0].GetAttached().GetLastInputSequence(); got != 1 {
@@ -856,7 +856,7 @@ func named(name string) func(*runtimev1.OpenSessionRequest) {
 func TestStoreLimits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var st sessionStore
-		for i := range connectv1alpha1.MaxSessionsPerContainer {
+		for i := range wire.MaxSessionsPerContainer {
 			if _, _, err := openFake(t, &st, openRequest(named(fmt.Sprintf("s%d", i)))); err != nil {
 				t.Fatal(err)
 			}
@@ -882,7 +882,7 @@ func TestStoreLimits(t *testing.T) {
 		if _, _, err := openFake(t, &st, openRequest(named("a"))); err != nil {
 			t.Errorf("after one was forgotten: %v", err)
 		}
-		if l := st.statuses(); len(l) != connectv1alpha1.MaxSessionsPerContainer || l[0].GetName() != "a" || l[1].GetName() != "s1" {
+		if l := st.statuses(); len(l) != wire.MaxSessionsPerContainer || l[0].GetName() != "a" || l[1].GetName() != "s1" {
 			t.Errorf("listed %v, want them by name", l)
 		}
 	})

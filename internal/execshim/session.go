@@ -35,7 +35,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	connectv1alpha1 "k3sm.io/apis/connect/v1alpha1"
+	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
@@ -45,7 +45,7 @@ import (
 // with its command, its container, its idle limit or EndSession.
 //
 // This file is what every kind of session shares, over the sessionKind seam. The
-// limits are the public API's (k3sm.io/apis/connect/v1alpha1), and the shim
+// limits are the public API's (k3sm.io/apis/connect/wire), and the shim
 // enforces them whatever a caller checked: it also holds the container's log and
 // exit record, so no request may size its memory.
 
@@ -64,7 +64,7 @@ const (
 	hangupGrace = 2 * time.Second
 	// unknownChannel stands for a frame this build does not know. The protocol
 	// never assigns it.
-	unknownChannel connectv1alpha1.Channel = 255
+	unknownChannel wire.Channel = 255
 )
 
 // The proto's enum names, shortened.
@@ -115,7 +115,7 @@ type sessionKind interface {
 // fields above it do not change after newSession.
 type session struct {
 	opened   *runtimev1.OpenSessionRequest // with the defaults filled in
-	row      *connectv1alpha1.ConnectionKind
+	row      wire.Kind
 	uid      string
 	created  time.Time
 	onExpire func()        // forgets the session; called without mu
@@ -201,12 +201,12 @@ func newSession(req *runtimev1.OpenSessionRequest, onExpire func(*session)) (*se
 	if err != nil {
 		return nil, err
 	}
-	row, ok := connectv1alpha1.LookupKind(name)
-	if !ok || name != connectv1alpha1.KindTerminal {
+	row, ok := wire.FindKind(name)
+	if !ok || name != wire.KindTerminal {
 		return nil, status.Errorf(codes.Unimplemented, "session: kind %q is not supported", name)
 	}
 	// The shim does not know the pod's name; the daemon checks the whole one.
-	if _, err := connectv1alpha1.SessionName("pod", req.GetContainer(), req.GetName()); err != nil {
+	if _, err := wire.SessionName("pod", req.GetContainer(), req.GetName()); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "session: %v", err)
 	}
 	if req.GetPresenceRequired() {
@@ -217,16 +217,16 @@ func newSession(req *runtimev1.OpenSessionRequest, onExpire func(*session)) (*se
 	}
 	limit := req.GetReplayBytes()
 	if limit == 0 {
-		limit = connectv1alpha1.DefaultReplayBytes
+		limit = wire.DefaultReplayBytes
 	}
-	if limit > connectv1alpha1.MaxReplayBytes {
-		return nil, status.Errorf(codes.InvalidArgument, "session: %d bytes of replay, the most is %d", limit, connectv1alpha1.MaxReplayBytes)
+	if limit > wire.MaxReplayBytes {
+		return nil, status.Errorf(codes.InvalidArgument, "session: %d bytes of replay, the most is %d", limit, wire.MaxReplayBytes)
 	}
-	idle, err := sessionTTL("idle", req.GetIdleTtl(), connectv1alpha1.DefaultIdleTTL, connectv1alpha1.MaxIdleTTL)
+	idle, err := sessionTTL("idle", req.GetIdleTtl(), wire.DefaultIdleTTL, wire.MaxIdleTTL)
 	if err != nil {
 		return nil, err
 	}
-	keep, err := sessionTTL("exit", req.GetExitTtl(), connectv1alpha1.DefaultExitTTL, connectv1alpha1.MaxExitTTL)
+	keep, err := sessionTTL("exit", req.GetExitTtl(), wire.DefaultExitTTL, wire.MaxExitTTL)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +428,7 @@ func (s *session) attach(start *runtimev1.AttachSessionStart) (*attachment, *run
 	if err := checkSubject(who); err != nil {
 		return nil, nil, err
 	}
-	if err := connectv1alpha1.CheckAttachment(start.GetAttachmentId(), start.GetLabel()); err != nil {
+	if err := wire.CheckAttachment(start.GetAttachmentId(), start.GetLabel()); err != nil {
 		return nil, nil, status.Errorf(codes.InvalidArgument, "session: %v", err)
 	}
 	switch {
@@ -479,7 +479,7 @@ func (s *session) attach(start *runtimev1.AttachSessionStart) (*attachment, *run
 		old.notify()
 		s.removeLocked(old)
 	}
-	if len(s.attachments) >= connectv1alpha1.MaxAttachmentsPerSession {
+	if len(s.attachments) >= wire.MaxAttachmentsPerSession {
 		return nil, nil, status.Errorf(codes.ResourceExhausted, "session: %d clients are attached", len(s.attachments))
 	}
 	s.attachments = append(s.attachments, a)
@@ -626,7 +626,7 @@ func (s *session) input(a *attachment, in *runtimev1.SessionInput, arrived time.
 	case a.queued == 0 && !s.seatedLocked(a.key):
 		// Refused here, so a client without the seat cannot fill the queue.
 		refuse(refusedSeatHeld)
-	case s.pending+len(in.GetData()) > connectv1alpha1.MaxPendingInputBytes || len(s.queue) >= maxQueuedFrames:
+	case s.pending+len(in.GetData()) > wire.MaxPendingInputBytes || len(s.queue) >= maxQueuedFrames:
 		refuse(refusedLimit)
 	default:
 		s.enqueueLocked(queued{a: a, in: in, arrived: arrived})
@@ -679,9 +679,9 @@ func (s *session) writeNext() bool {
 	}()
 
 	var deadline time.Time
-	if e := s.row.InputExpiry; e != nil {
+	if e := s.row.InputExpiry; e != 0 {
 		// arrived is fixed, so the wait in the queue adds to the stated age.
-		deadline = q.arrived.Add(e.Duration - time.Duration(q.in.GetAgeMillis())*time.Millisecond)
+		deadline = q.arrived.Add(e - time.Duration(q.in.GetAgeMillis())*time.Millisecond)
 	}
 	last, known := s.used[a.key]
 	why := runtimev1.SessionRefusal_SESSION_REFUSAL_UNSPECIFIED
@@ -698,7 +698,7 @@ func (s *session) writeNext() bool {
 		why = refusedSeatHeld
 	case !deadline.IsZero() && !time.Now().Before(deadline):
 		why = refusedStale
-	case !known && len(s.used) >= connectv1alpha1.MaxAttachmentKeysPerSession:
+	case !known && len(s.used) >= wire.MaxAttachmentKeysPerSession:
 		why = refusedLimit
 	}
 	if why != runtimev1.SessionRefusal_SESSION_REFUSAL_UNSPECIFIED {
@@ -889,7 +889,7 @@ func (s *session) serve(stream sessionStream, start *runtimev1.AttachSessionStar
 		return err
 	}
 	go func() { // ends with the stream, whose end fails Recv
-		receiver := connectv1alpha1.NewReceiver(s.row.Name, connectv1alpha1.ToServer)
+		receiver := wire.NewReceiver(s.row.Name, wire.ToServer)
 		for {
 			req, err := stream.Recv()
 			if errors.Is(err, io.EOF) {
@@ -924,14 +924,14 @@ func (s *session) serve(stream sessionStream, start *runtimev1.AttachSessionStar
 
 // handle acts on one frame after the first, which arrived at arrived. An error
 // ends the stream.
-func (s *session) handle(a *attachment, receiver *connectv1alpha1.Receiver, req *runtimev1.AttachSessionRequest, arrived time.Time) error {
+func (s *session) handle(a *attachment, receiver *wire.Receiver, req *runtimev1.AttachSessionRequest, arrived time.Time) error {
 	msg, err := streamMessage(req)
 	if err != nil {
 		return status.Errorf(codes.InvalidArgument, "session: %v", err)
 	}
 	_, _, known, err := receiver.Receive(msg)
 	switch {
-	case errors.Is(err, connectv1alpha1.ErrTooManyUnknownFrames):
+	case errors.Is(err, wire.ErrTooManyUnknownFrames):
 		return status.Errorf(codes.ResourceExhausted, "session: %v", err)
 	case err != nil:
 		return status.Errorf(codes.InvalidArgument, "session: %v", err)
@@ -963,42 +963,42 @@ var (
 )
 
 // streamMessage returns the message of the public attach stream that says what
-// req says, so that one set of rules (connectv1alpha1.Receiver) decides what a
+// req says, so that one set of rules (wire.Receiver) decides what a
 // client may send on either hop: the limits, the direction and what is unknown. A
 // frame this build does not know becomes a message on a channel nobody owns.
 func streamMessage(req *runtimev1.AttachSessionRequest) ([]byte, error) {
 	if req.GetFrame() != nil && req.GetKindFrame() != nil {
 		return nil, errBothFrames
 	}
-	control := func(typ connectv1alpha1.ControlType, name string) ([]byte, error) {
-		if len(name) > connectv1alpha1.MaxLabelBytes {
+	control := func(typ wire.ControlType, name string) ([]byte, error) {
+		if len(name) > wire.MaxLabelBytes {
 			return nil, errLongSeatName // a refusal would repeat it
 		}
-		b, err := json.Marshal(connectv1alpha1.Control{Type: typ, Name: name})
-		return connectv1alpha1.Frame(connectv1alpha1.ChannelControl, b), err
+		b, err := json.Marshal(wire.Control{Type: typ, Name: name})
+		return wire.Frame(wire.ChannelControl, b), err
 	}
 	switch f := req.GetFrame().(type) {
 	case *runtimev1.AttachSessionRequest_Start:
 		return nil, errStartTwice
 	case *runtimev1.AttachSessionRequest_Data:
-		b, err := connectv1alpha1.InputFrame{
+		b, err := wire.InputFrame{
 			Sequence: f.Data.GetSequence(),
 			Age:      time.Duration(f.Data.GetAgeMillis()) * time.Millisecond,
 			Data:     f.Data.GetData(),
 		}.MarshalBinary()
-		return connectv1alpha1.Frame(connectv1alpha1.ChannelInput, b), err
+		return wire.Frame(wire.ChannelInput, b), err
 	case *runtimev1.AttachSessionRequest_TakeSeat:
-		return control(connectv1alpha1.ControlTakeSeat, f.TakeSeat.GetName())
+		return control(wire.ControlTakeSeat, f.TakeSeat.GetName())
 	case *runtimev1.AttachSessionRequest_ReleaseSeat:
-		return control(connectv1alpha1.ControlReleaseSeat, f.ReleaseSeat.GetName())
+		return control(wire.ControlReleaseSeat, f.ReleaseSeat.GetName())
 	case *runtimev1.AttachSessionRequest_CloseInput:
-		return control(connectv1alpha1.ControlCloseInput, "")
+		return control(wire.ControlCloseInput, "")
 	}
 	switch req.GetTerminal().GetFrame().(type) {
 	case *runtimev1.TerminalFrame_Resize:
-		return connectv1alpha1.Frame(connectv1alpha1.ChannelResize, nil), nil // the kind checks the size
+		return wire.Frame(wire.ChannelResize, nil), nil // the kind checks the size
 	case *runtimev1.TerminalFrame_Resized:
-		return control(connectv1alpha1.ControlSize, "")
+		return control(wire.ControlSize, "")
 	}
-	return connectv1alpha1.Frame(unknownChannel, nil), nil
+	return wire.Frame(unknownChannel, nil), nil
 }

@@ -29,7 +29,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	connectv1alpha1 "k3sm.io/apis/connect/v1alpha1"
+	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
 
 	"k3sm.io/runtimed/pkg/execsession"
@@ -54,7 +54,7 @@ func (r *Runtime) OpenSession(ctx context.Context, req *runtimev1.OpenSessionReq
 	if err != nil {
 		return nil, err
 	}
-	if kind != connectv1alpha1.KindTerminal {
+	if kind != wire.KindTerminal {
 		return nil, status.Errorf(codes.Unimplemented, "session: kind %q is not supported", kind)
 	}
 	p, cp, conn, err := r.sessionShim(req.GetPodId(), req.GetContainer())
@@ -63,14 +63,14 @@ func (r *Runtime) OpenSession(ctx context.Context, req *runtimev1.OpenSessionReq
 	}
 	// The shim checks the rest of the request. These are checked here because it
 	// does not know the pod's name, and before the command is resolved.
-	if _, err := connectv1alpha1.SessionName(p.box.GetName(), req.GetContainer(), req.GetName()); err != nil {
+	if _, err := wire.SessionName(p.box.GetName(), req.GetContainer(), req.GetName()); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "session: %v", err)
 	}
 	command := req.GetTerminal().GetCommand()
 	if len(command) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "session: a terminal needs a command")
 	}
-	if err := connectv1alpha1.CheckCommand(command); err != nil {
+	if err := wire.CheckCommand(command); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "session: %v", err)
 	}
 	resolved, err := r.resolveExecCommand(ctx, p, cp.spec, command)

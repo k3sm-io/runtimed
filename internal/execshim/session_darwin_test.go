@@ -40,7 +40,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
-	connectv1alpha1 "k3sm.io/apis/connect/v1alpha1"
+	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	shimv1 "k3sm.io/apis/shim/v1"
 
@@ -145,7 +145,7 @@ func daemonRole(dir, shimPid string) error {
 }
 
 func takeWriter() *runtimev1.SessionSeatClaim {
-	return &runtimev1.SessionSeatClaim{Name: connectv1alpha1.SeatWriter, Mode: runtimev1.SessionSeatClaimMode_SESSION_SEAT_CLAIM_MODE_TAKE}
+	return &runtimev1.SessionSeatClaim{Name: wire.SeatWriter, Mode: runtimev1.SessionSeatClaimMode_SESSION_SEAT_CLAIM_MODE_TAKE}
 }
 
 func endNamed(conn *supervisor.ShimConn, name, uid string) (*runtimev1.SessionStatus, error) {
