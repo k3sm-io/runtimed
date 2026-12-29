@@ -11,7 +11,7 @@ import CoreText
 import Foundation
 import Vision
 
-let want = "HELLO TAX FORM"
+let want = "HELLO PLAIN TEXT"
 
 func arg(_ key: String) -> String? {
     let a = CommandLine.arguments

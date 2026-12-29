@@ -5,7 +5,7 @@ native pod, and which sandbox refusal stops it when it does not. It is kept for 
 re-measuring after a macOS update or a profile change. It is not shipped and nothing in `runtimed`
 builds or imports it.
 
-The input is synthetic. `ocrprobe` draws the string `HELLO TAX FORM` into an in-memory bitmap and
+The input is synthetic. `ocrprobe` draws the string `HELLO PLAIN TEXT` into an in-memory bitmap and
 asks Vision to read it back, so the spike never opens a document.
 
 - `ocrprobe.swift` runs four cases: the fast and the accurate recognition level, each with the default
