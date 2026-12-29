@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -68,7 +69,8 @@ func TestReplayRingKeepsTheTail(t *testing.T) {
 	}
 }
 
-// fakePTY records what is typed. blocked makes it take nothing.
+// fakePTY records what is typed. blocked makes it take nothing. As with a real
+// pty, a blocked write fails once the command is gone.
 type fakePTY struct {
 	s       *session
 	mu      sync.Mutex
@@ -90,7 +92,11 @@ func (p *fakePTY) write(b []byte, deadline time.Time, keep func() bool) (int, er
 		if !time.Now().Before(deadline) || !keep() {
 			return 0, nil
 		}
-		wait(10 * time.Millisecond)
+		select {
+		case <-p.s.ended:
+			return 0, os.ErrClosed
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
