@@ -340,6 +340,15 @@ func (r *Runtime) endSessionWithStream(p *pod, sc shimv1.ContainerShim_ExecClien
 // build whose shims keep none; only an init may set it.
 var noteShimSessions func(ctx context.Context, r *Runtime, p *pod)
 
+// adoptShimSessions takes over the sessions that st, the Status of the shim of
+// p's re-attached container cp, lists; endShimSessions sees to it that nothing of
+// p's is left, once endExecSessions has ended their commands. Both are set and nil
+// as noteShimSessions is.
+var (
+	adoptShimSessions func(r *Runtime, p *pod, cp *containerProc, st *shimv1.StatusResponse)
+	endShimSessions   func(r *Runtime, p *pod)
+)
+
 // endExecSessions ends every exec session still listed on p (DeletePod), each
 // through EndExecSession's exact-instance SIGTERM, grace, SIGKILL, and waits for
 // them. Sessions lead their own groups by design, so no group signal of the

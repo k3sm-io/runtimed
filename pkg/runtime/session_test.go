@@ -22,11 +22,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -46,6 +48,7 @@ import (
 // a real shim holds is what the test puts in sessions.
 type fakeSessionShim struct {
 	*fakeShim
+	dir  string
 	down atomic.Bool // Status fails
 
 	smu      sync.Mutex // guards the fields below
@@ -86,7 +89,9 @@ func (f *fakeSessionShim) OpenSession(ctx context.Context, req *runtimev1.OpenSe
 	f.smu.Lock()
 	defer f.smu.Unlock()
 	f.opened, f.program, f.pty = req, one(supervisor.ShimProgramKey), master != nil && slave != nil
-	return &runtimev1.OpenSessionResponse{Status: keptStatus(req.GetName(), runtimev1.SessionPhase_SESSION_PHASE_RUNNING, 4321)}, nil
+	st := keptStatus(req.GetName(), runtimev1.SessionPhase_SESSION_PHASE_RUNNING, leaderPid)
+	f.sessions = append(f.sessions, st)
+	return &runtimev1.OpenSessionResponse{Status: st}, nil
 }
 
 // AttachSession answers start, sends each input back as output, and ends with
@@ -120,7 +125,19 @@ func (f *fakeSessionShim) EndSession(_ context.Context, req *runtimev1.EndSessio
 	f.smu.Lock()
 	defer f.smu.Unlock()
 	f.ended = append(f.ended, req)
-	return &runtimev1.EndSessionResponse{Status: keptStatus(req.GetName(), runtimev1.SessionPhase_SESSION_PHASE_ENDED, 4321)}, nil
+	f.sessions = nil
+	st := keptStatus(req.GetName(), runtimev1.SessionPhase_SESSION_PHASE_ENDED, leaderPid)
+	st.EndReason = runtimev1.SessionEndReason_SESSION_END_REASON_DELETED
+	return &runtimev1.EndSessionResponse{Status: st}, nil
+}
+
+// end makes the shim report its one session as ended for reason.
+func (f *fakeSessionShim) end(reason runtimev1.SessionEndReason) {
+	f.smu.Lock()
+	defer f.smu.Unlock()
+	st := keptStatus("shell", runtimev1.SessionPhase_SESSION_PHASE_ENDED, leaderPid)
+	st.EndReason = reason
+	f.sessions = []*runtimev1.SessionStatus{st}
 }
 
 func keptStatus(name string, phase runtimev1.SessionPhase, pid int32) *runtimev1.SessionStatus {
@@ -128,25 +145,136 @@ func keptStatus(name string, phase runtimev1.SessionPhase, pid int32) *runtimev1
 		Kind: wire.KindTerminal, Phase: phase, Pid: pid, StartUnixNano: 99}
 }
 
+// The processes of a sessionWorld.
+const (
+	shimPid      = 100
+	containerPid = 101
+	leaderPid    = 4321 // the session's
+	escapedPid   = 4322 // the leader's child, in a session of its own
+	strangerPid  = 4400 // no process of the pod's
+)
+
+// fakeProcs is the host's process table. A signal to a process or a group kills
+// it, and what it leaves is launchd's.
+type fakeProcs struct {
+	waiter *blockingWaiter
+
+	mu     sync.Mutex
+	table  map[int]supervisor.ProcEntry
+	killed []int // by killProcess
+}
+
+func newFakeProcs() *fakeProcs {
+	f := &fakeProcs{waiter: newBlockingWaiter(), table: map[int]supervisor.ProcEntry{}}
+	for _, e := range []supervisor.ProcEntry{
+		{Pid: shimPid, Ppid: 1, Pgid: shimPid, Sid: shimPid, StartUnixNano: 5000},
+		{Pid: containerPid, Ppid: shimPid, Pgid: shimPid, Sid: shimPid, StartUnixNano: 5500},
+		{Pid: 700, Ppid: shimPid, Pgid: 700, Sid: 700, StartUnixNano: 99},
+		{Pid: leaderPid, Ppid: shimPid, Pgid: leaderPid, Sid: leaderPid, StartUnixNano: 99},
+		{Pid: escapedPid, Ppid: leaderPid, Pgid: escapedPid, Sid: escapedPid, StartUnixNano: 101},
+		{Pid: strangerPid, Ppid: 1, Pgid: strangerPid, Sid: strangerPid, StartUnixNano: 102},
+	} {
+		f.table[e.Pid] = e
+	}
+	return f
+}
+
+func (f *fakeProcs) read() ([]supervisor.ProcEntry, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]supervisor.ProcEntry, 0, len(f.table))
+	for _, e := range f.table {
+		out = append(out, e)
+	}
+	return out, true
+}
+
+func (f *fakeProcs) start(pid int) (int64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, ok := f.table[pid]
+	return e.StartUnixNano, ok
+}
+
+// exit ends pid, which need not run.
+func (f *fakeProcs) exit(pid int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.table[pid]; !ok {
+		return
+	}
+	delete(f.table, pid)
+	for c, e := range f.table {
+		if e.Ppid == pid {
+			e.Ppid = 1
+			f.table[c] = e
+		}
+	}
+	f.waiter.release(pid)
+}
+
+func (f *fakeProcs) signalGroup(pgid int, _ os.Signal) error {
+	entries, _ := f.read()
+	for _, e := range entries {
+		if e.Pgid == pgid {
+			f.exit(e.Pid)
+		}
+	}
+	return nil
+}
+
+func (f *fakeProcs) killProcess(pid int, _ syscall.Signal) error {
+	f.mu.Lock()
+	f.killed = append(f.killed, pid)
+	f.mu.Unlock()
+	f.exit(pid)
+	return nil
+}
+
+// endLog is a slog.Handler that passes on the end of each session as logged.
+type endLog struct{ ends chan map[string]string }
+
+func (endLog) Enabled(context.Context, slog.Level) bool { return true }
+func (h endLog) WithAttrs([]slog.Attr) slog.Handler     { return h }
+func (h endLog) WithGroup(string) slog.Handler          { return h }
+func (h endLog) Handle(_ context.Context, r slog.Record) error {
+	if r.Message != "session ended" {
+		return nil
+	}
+	m := map[string]string{}
+	r.Attrs(func(a slog.Attr) bool { m[a.Key] = a.Value.String(); return true })
+	h.ends <- m
+	return nil
+}
+
 // sessionWorld is a runtime that holds pod p1, whose container main runs beside
 // shim.
 func sessionWorld(t *testing.T) (*Runtime, *pod, *fakeSessionShim) {
 	t.Helper()
-	const pgid, start, child, cstart = 100, int64(5000), 101, int64(5500)
-	shim := &fakeSessionShim{fakeShim: &fakeShim{pid: pgid, start: start, child: child, cstart: cstart}}
-	starts := map[int]int64{pgid: start, child: cstart}
-	rt := newTestRuntime(t, Deps{
-		ProcGroup: fakeGroups{members: map[int][]supervisor.ProcMember{pgid: {mem(pgid, start), mem(child, cstart)}}}.inspect,
-		ProcStartTime: func(pid int) (int64, bool) {
-			v, ok := starts[pid]
-			return v, ok
-		},
-		AdoptedWaiter: unknownExitWaiter{newBlockingWaiter()},
+	rt, p, shim, _, _ := sessionWorldWith(t)
+	return rt, p, shim
+}
+
+// sessionWorldWith is sessionWorld with its processes and its log. The shim holds
+// sessions when the daemon re-attaches the pod.
+func sessionWorldWith(t *testing.T, sessions ...*runtimev1.SessionStatus) (*Runtime, *pod, *fakeSessionShim, *fakeProcs, chan map[string]string) {
+	t.Helper()
+	const pgid, start, child, cstart = shimPid, int64(5000), containerPid, int64(5500)
+	shim := &fakeSessionShim{fakeShim: &fakeShim{pid: pgid, start: start, child: child, cstart: cstart}, sessions: sessions}
+	procs := newFakeProcs()
+	log := endLog{ends: make(chan map[string]string, 16)}
+	rt := newTestRuntimeCfg(t, Config{Logger: slog.New(log)}, Deps{
+		ProcGroup:     fakeGroups{members: map[int][]supervisor.ProcMember{pgid: {mem(pgid, start), mem(child, cstart)}}}.inspect,
+		ProcStartTime: procs.start,
+		ProcTable:     procs.read,
+		KillProcess:   procs.killProcess,
+		AdoptedWaiter: unknownExitWaiter{procs.waiter},
 		ShimDialer:    &claimDialer{pid: pgid},
-		SignalGroup:   func(int, os.Signal) error { return nil },
+		SignalGroup:   procs.signalGroup,
 	})
+	shim.dir = serveShim(t, shim)
 	seedRecord(t, rt, attachableRecord(t, rt, podProcRecord{PodID: "p1", Container: "main", Pgid: pgid, StartUnixNano: start,
-		ShimDir: serveShim(t, shim), ChildPid: child, ChildStartUnixNano: cstart}))
+		ShimDir: shim.dir, ChildPid: child, ChildStartUnixNano: cstart}))
 	if _, err := rt.AttachPod(context.Background(), hostBinBox(rt, "p1")); err != nil {
 		t.Fatalf("AttachPod: %v", err)
 	}
@@ -155,7 +283,7 @@ func sessionWorld(t *testing.T) (*Runtime, *pod, *fakeSessionShim) {
 	if !ok {
 		t.Fatal("the pod is not registered")
 	}
-	return rt, p, shim
+	return rt, p, shim, procs, log.ends
 }
 
 func sessionRequest() *runtimev1.OpenSessionRequest {
@@ -317,14 +445,18 @@ type fakeSessionStream struct {
 	grpc.ServerStream // nil: the bridge uses none of it
 	ctx               context.Context
 	in                chan *runtimev1.AttachSessionRequest
-	out               chan *runtimev1.AttachSessionResponse
+	out               chan *runtimev1.AttachSessionResponse // a send blocks while it is full
 }
 
 func (s *fakeSessionStream) Context() context.Context { return s.ctx }
 
 func (s *fakeSessionStream) Send(f *runtimev1.AttachSessionResponse) error {
-	s.out <- f
-	return nil
+	select {
+	case s.out <- f:
+		return nil
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
 }
 
 func (s *fakeSessionStream) Recv() (*runtimev1.AttachSessionRequest, error) {
@@ -368,5 +500,173 @@ func TestAttachSessionNeedsAStart(t *testing.T) {
 	stream.in <- &runtimev1.AttachSessionRequest{}
 	if err := rt.AttachSession(stream); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("a first frame that is no start: %v", err)
+	}
+}
+
+// TestSessionEndIsLoggedOnce ends a session each way and expects one record, with
+// the reason, and what the session left in a session of its own killed. A stranger
+// lives.
+func TestSessionEndIsLoggedOnce(t *testing.T) {
+	const (
+		command   = runtimev1.SessionEndReason_SESSION_END_REASON_COMMAND_EXITED
+		idle      = runtimev1.SessionEndReason_SESSION_END_REASON_IDLE_TIMEOUT
+		container = runtimev1.SessionEndReason_SESSION_END_REASON_CONTAINER_EXITED
+		deleted   = runtimev1.SessionEndReason_SESSION_END_REASON_DELETED
+		oom       = runtimev1.SessionEndReason_SESSION_END_REASON_OOM_KILLED
+	)
+	type world struct {
+		rt    *Runtime
+		p     *pod
+		shim  *fakeSessionShim
+		procs *fakeProcs
+	}
+	exitContainer := func(t *testing.T, w world) {
+		if err := supervisor.WriteExitRecord(w.shim.dir, supervisor.ExitRecord{ExitCode: 1}); err != nil {
+			t.Fatal(err)
+		}
+		w.shim.down.Store(true)
+		w.procs.exit(containerPid)
+		w.procs.exit(shimPid)
+	}
+	for _, tc := range []struct {
+		name string
+		end  func(*testing.T, world)
+		want runtimev1.SessionEndReason
+	}{
+		{"the command exits", func(_ *testing.T, w world) { w.shim.end(command); w.procs.exit(leaderPid) }, command},
+		{"nobody is attached for too long", func(_ *testing.T, w world) { w.shim.end(idle); w.procs.exit(leaderPid) }, idle},
+		{"the container exits", exitContainer, container},
+		{"the pod runs out of memory", func(t *testing.T, w world) {
+			w.p.mu.Lock()
+			w.p.oomKilled = true
+			w.p.mu.Unlock()
+			exitContainer(t, w)
+		}, oom},
+		{"EndSession", func(t *testing.T, w world) {
+			if _, err := w.rt.EndSession(context.Background(), &runtimev1.EndSessionRequest{PodId: "p1", Container: "main", Name: "shell"}); err != nil {
+				t.Fatal(err)
+			}
+			w.procs.exit(leaderPid)
+		}, deleted},
+		{"the pod is deleted", func(*testing.T, world) {}, deleted}, // as every case ends
+	} {
+		for _, opened := range []struct {
+			name string
+			here bool
+		}{{"opened here", true}, {"opened by the daemon before", false}} {
+			t.Run(tc.name+", "+opened.name, func(t *testing.T) {
+				var kept []*runtimev1.SessionStatus
+				if !opened.here {
+					st := keptStatus("shell", runtimev1.SessionPhase_SESSION_PHASE_RUNNING, leaderPid)
+					st.StartUnixNano = 0 // as from a shim that may not read it
+					kept = append(kept, st)
+				}
+				rt, p, shim, procs, ends := sessionWorldWith(t, kept...)
+				if opened.here {
+					if _, err := rt.OpenSession(context.Background(), sessionRequest()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p.mu.Lock()
+				k := p.sessionsLocked().live["uid-shell"]
+				p.mu.Unlock()
+				if k == nil || k.proc == nil {
+					t.Fatalf("the session is not tracked: %+v", k)
+				}
+				tc.end(t, world{rt, p, shim, procs})
+				var got map[string]string
+				if tc.name != "the pod is deleted" {
+					got = <-ends
+					<-k.proc.Done() // the sweep comes before it
+				}
+				if _, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: "p1"}); err != nil {
+					t.Fatal(err)
+				}
+				if got == nil {
+					got = <-ends
+				}
+				if got["reason"] != tc.want.String() || got["uid"] != "uid-shell" || got["session"] != "shell" || got["pod"] != "p1" || got["container"] != "main" {
+					t.Errorf("logged %v, want the reason %v", got, tc.want)
+				}
+				select {
+				case more := <-ends:
+					t.Errorf("logged a second end: %v", more)
+				default:
+				}
+				if _, runs := procs.start(leaderPid); runs {
+					t.Error("the session's command outlived it")
+				}
+				if _, runs := procs.start(escapedPid); runs {
+					t.Error("a process that left the session's group outlived it")
+				}
+				if _, runs := procs.start(strangerPid); !runs {
+					t.Error("a process that was never the session's was killed")
+				}
+			})
+		}
+	}
+}
+
+// TestSessionEndSweepsBeforeThePodStops checks the sweep that ends with the
+// session itself, not with the pod.
+func TestSessionEndSweepsBeforeThePodStops(t *testing.T) {
+	rt, _, shim, procs, ends := sessionWorldWith(t)
+	if _, err := rt.OpenSession(context.Background(), sessionRequest()); err != nil {
+		t.Fatal(err)
+	}
+	shim.end(runtimev1.SessionEndReason_SESSION_END_REASON_COMMAND_EXITED)
+	procs.exit(leaderPid)
+	<-ends // logged after the sweep
+	procs.mu.Lock()
+	defer procs.mu.Unlock()
+	if !slices.Equal(procs.killed, []int{escapedPid}) {
+		t.Errorf("killed %v, want the process that left the session's group alone", procs.killed)
+	}
+	if _, runs := procs.table[containerPid]; !runs {
+		t.Error("the container was killed with the session")
+	}
+}
+
+// TestReattachWithoutReadingAtTheDaemon re-attaches one client many times, none of
+// whose streams is read: each new stream ends the one before, whose send is
+// blocked, and one is left.
+func TestReattachWithoutReadingAtTheDaemon(t *testing.T) {
+	rt, p, _ := sessionWorld(t)
+	bridges := func() (n int) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, slot := range p.sessionsLocked().bridges {
+			for _, b := range []*bridge{slot.live, slot.opening} {
+				if b != nil {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	var last chan error
+	for i := range 20 {
+		ctx, over := context.WithCancel(t.Context())
+		stream := &fakeSessionStream{ctx: ctx, in: make(chan *runtimev1.AttachSessionRequest, 2), out: make(chan *runtimev1.AttachSessionResponse)}
+		stream.in <- &runtimev1.AttachSessionRequest{Frame: &runtimev1.AttachSessionRequest_Start{Start: &runtimev1.AttachSessionStart{
+			PodId: "p1", Container: "main", Name: "shell", AttachmentId: "a", Subject: &runtimev1.SessionSubject{Username: "ann"}}}}
+		stream.in <- &runtimev1.AttachSessionRequest{Frame: &runtimev1.AttachSessionRequest_Data{Data: &runtimev1.SessionInput{Sequence: 1, Data: []byte("x")}}}
+		done := make(chan error, 1)
+		go func() {
+			err := rt.AttachSession(stream)
+			over() // as gRPC does when a handler returns
+			done <- err
+		}()
+		if last != nil {
+			if err := <-last; status.Code(err) != codes.Aborted {
+				t.Fatalf("stream %d ended with %v, want it replaced", i-1, err)
+			}
+		} else {
+			<-stream.out // it is attached; the frame after this is never read
+		}
+		if n := bridges(); n != 1 {
+			t.Fatalf("%d streams of one attachment after stream %d", n, i)
+		}
+		last = done
 	}
 }

@@ -440,6 +440,9 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 	p.mu.Unlock()
 	for _, s := range slots {
 		if s.cp.proc != nil {
+			if adoptShimSessions != nil && s.shim.conn != nil {
+				adoptShimSessions(r, p, s.cp, s.shim.st)
+			}
 			go r.watchContainerExit(podCtx, p, s.cp, nil)
 		}
 	}

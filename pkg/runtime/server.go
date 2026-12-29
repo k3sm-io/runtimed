@@ -479,6 +479,9 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 	// sampler before this, and a refused pod never had one armed, so no kill
 	// here can be read as an OOM.
 	r.endExecSessions(p)
+	if endShimSessions != nil {
+		endShimSessions(r, p)
+	}
 	survivors := r.sweepPodTrees(podID, p)
 	// The group signals and the tree sweep above cannot reach a process that
 	// called setsid and whose parent then exited: launchd is its parent and it

@@ -25,12 +25,14 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"k3sm.io/apis/connect/wire"
 	runtimev1 "k3sm.io/apis/runtime/v1"
+	shimv1 "k3sm.io/apis/shim/v1"
 
 	"k3sm.io/runtimed/pkg/execsession"
 	"k3sm.io/runtimed/pkg/supervisor"
@@ -43,10 +45,18 @@ import (
 // same build that re-attaches the pod serves the same ones from the shims. A
 // daemon of another build re-attaches no pod, so its sessions end with it.
 //
+// What a session leaves running when it ends is this daemon's to kill: the shim is
+// confined and may signal its own children only (trackSession). So is the record
+// of the end, since the shim has no log (sessionEnded).
+//
 // The caller has authorized the user. The subject of an attachment and opened_by
 // are the caller's word, passed on as given.
 
-func init() { noteShimSessions = noteKeptSessions }
+func init() {
+	noteShimSessions = noteKeptSessions
+	adoptShimSessions = adoptKeptSessions
+	endShimSessions = endKeptSessions
+}
 
 // OpenSession starts a kept session. The command is resolved as an Exec's is.
 func (r *Runtime) OpenSession(ctx context.Context, req *runtimev1.OpenSessionRequest) (*runtimev1.OpenSessionResponse, error) {
@@ -89,7 +99,8 @@ func (r *Runtime) OpenSession(ctx context.Context, req *runtimev1.OpenSessionReq
 	if err != nil {
 		return nil, sessionError(err)
 	}
-	if !p.keepSession(st) {
+	k := r.trackSession(p, conn, st)
+	if !p.keepSession(k) {
 		// The pod began to stop meanwhile, after it listed its sessions.
 		_, _ = conn.EndSession(context.WithoutCancel(ctx), &runtimev1.EndSessionRequest{
 			PodId: req.GetPodId(), Container: cp.name, Name: st.GetName(), Uid: st.GetUid()})
@@ -98,11 +109,16 @@ func (r *Runtime) OpenSession(ctx context.Context, req *runtimev1.OpenSessionReq
 	// Never the command: it may hold a secret.
 	r.log.Info("session opened", "pod", st.GetPodId(), "container", st.GetContainer(),
 		"session", st.GetName(), "uid", st.GetUid(), "kind", st.GetKind())
+	go r.awaitSessionEnd(p, cp.proc, conn, k)
 	return &runtimev1.OpenSessionResponse{Status: st}, nil
 }
 
 // AttachSession bridges a client's stream to the shim, frame for frame. The shim
 // enforces what a client may send.
+//
+// One stream of an attachment is bridged. The one that takes an attachment over
+// ends the stream before it here too, because that one may be blocked in a send to
+// a client that does not read, and would not learn that the shim let go of it.
 func (r *Runtime) AttachSession(stream runtimev1.Runtime_AttachSessionServer) error {
 	first, err := stream.Recv()
 	if err != nil {
@@ -112,19 +128,46 @@ func (r *Runtime) AttachSession(stream runtimev1.Runtime_AttachSessionServer) er
 	if start == nil {
 		return status.Error(codes.InvalidArgument, "session: the first frame must be start")
 	}
-	_, _, conn, err := r.sessionShim(start.GetPodId(), start.GetContainer())
+	p, _, conn, err := r.sessionShim(start.GetPodId(), start.GetContainer())
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(stream.Context())
-	defer cancel() // detaches the client at the shim, however this returns
+	ctx, end := context.WithCancelCause(stream.Context())
+	defer end(nil) // detaches the client at the shim, however this returns
+	b := &bridge{end: end}
+	key := bridgeKey{container: start.GetContainer(), session: start.GetName(),
+		username: start.GetSubject().GetUsername(), uid: start.GetSubject().GetUid(), id: start.GetAttachmentId()}
+	if !p.openBridge(key, b) {
+		return status.Error(codes.Unavailable, "session: the attachment is being opened on another stream")
+	}
+	defer p.closeBridge(key, b)
+	// failed is err as the client learns it: why the stream was ended here, if it was.
+	failed := func(err error) error {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		return err
+	}
+	opening := time.AfterFunc(supervisor.ShimSessionTimeout, func() {
+		end(status.Error(codes.DeadlineExceeded, "session: the container's shim did not answer"))
+	})
+	defer opening.Stop()
 	sc, err := conn.AttachSession(ctx)
 	if err != nil {
-		return sessionError(err)
+		return failed(sessionError(err))
 	}
 	if err := sc.Send(first); err != nil && !errors.Is(err, io.EOF) {
-		return sessionError(err)
+		return failed(sessionError(err))
 	}
+	// The shim answers once it has accepted the attachment, or refuses it; only
+	// then may this stream end the one before it.
+	attached, err := sc.Recv()
+	if err != nil {
+		return failed(sessionError(err))
+	}
+	opening.Stop()
+	p.settleBridge(key, b)
+
 	go func() { // ends with stream, whose end fails Recv
 		for {
 			req, err := stream.Recv()
@@ -133,25 +176,39 @@ func (r *Runtime) AttachSession(stream runtimev1.Runtime_AttachSessionServer) er
 				return
 			}
 			if err != nil {
-				cancel()
+				end(err)
 				return
 			}
 			if sc.Send(req) != nil {
-				return // the loop below learns why
+				return // the sends below learn why
 			}
 		}
 	}()
-	for {
-		resp, err := sc.Recv()
-		if errors.Is(err, io.EOF) {
+	sent := make(chan error, 1)
+	go func() { // ends with stream, whose end fails Send, or with ctx
+		for resp := attached; ; {
+			if err := stream.Send(resp); err != nil {
+				sent <- err
+				return
+			}
+			var err error
+			if resp, err = sc.Recv(); errors.Is(err, io.EOF) {
+				sent <- nil
+				return
+			} else if err != nil {
+				sent <- sessionError(err)
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-sent:
+		if err == nil {
 			return nil
 		}
-		if err != nil {
-			return sessionError(err)
-		}
-		if err := stream.Send(resp); err != nil {
-			return err
-		}
+		return failed(err)
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	}
 }
 
@@ -165,11 +222,7 @@ func (r *Runtime) EndSession(ctx context.Context, req *runtimev1.EndSessionReque
 	if err != nil {
 		return nil, sessionError(err)
 	}
-	p.mu.Lock()
-	delete(p.execSessions, execSession{pid: int(st.GetPid()), start: st.GetStartUnixNano()})
-	p.mu.Unlock()
-	r.log.Info("session ended", "pod", st.GetPodId(), "container", st.GetContainer(),
-		"session", st.GetName(), "uid", st.GetUid(), "kind", st.GetKind(), "reason", st.GetEndReason().String())
+	r.sessionEnded(p, st.GetUid(), st.GetEndReason(), false)
 	return &runtimev1.EndSessionResponse{Status: st}, nil
 }
 
@@ -286,30 +339,277 @@ func (p *pod) sessionShims(container string) []namedShim {
 	return out
 }
 
-// keepSession lists a running session's process with p's exec sessions, for
+const (
+	// sessionReasonWait bounds how long the shim is asked why a session whose
+	// command has exited ended. It records that once the last output is in.
+	sessionReasonWait = 5 * time.Second
+	// sessionReasonPoll is the pause between two such questions.
+	sessionReasonPoll = 100 * time.Millisecond
+)
+
+// podSessions is what this daemon knows of a pod's kept sessions (pod.extension).
+// pod.mu guards it.
+type podSessions struct {
+	live    map[string]*keptSession // by uid, until the end is logged
+	bridges map[bridgeKey]*bridgeSlot
+}
+
+// sessionsLocked returns p's podSessions. Caller holds p.mu.
+func (p *pod) sessionsLocked() *podSessions {
+	s, ok := p.extension.(*podSessions)
+	if !ok {
+		s = &podSessions{live: map[string]*keptSession{}, bridges: map[bridgeKey]*bridgeSlot{}}
+		p.extension = s
+	}
+	return s
+}
+
+// bridgeKey names an attachment of a pod's session, as the shim does.
+type bridgeKey struct{ container, session, username, uid, id string }
+
+// bridge is one client's stream through this daemon. end ends it, also when it is
+// blocked in a send.
+type bridge struct{ end context.CancelCauseFunc }
+
+// bridgeSlot holds an attachment's stream and the one that is taking it over. There
+// is at most one of each, so a client that re-attaches and never reads costs no
+// more than that.
+type bridgeSlot struct{ live, opening *bridge }
+
+// openBridge claims the attachment for b, or reports that another stream is
+// just being opened for it.
+func (p *pod) openBridge(key bridgeKey, b *bridge) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	bridges := p.sessionsLocked().bridges
+	slot := bridges[key]
+	if slot == nil {
+		slot = &bridgeSlot{}
+		bridges[key] = slot
+	}
+	if slot.opening != nil {
+		return false
+	}
+	slot.opening = b
+	return true
+}
+
+// settleBridge makes b, which openBridge admitted, the attachment's stream and
+// ends the one it replaces.
+func (p *pod) settleBridge(key bridgeKey, b *bridge) {
+	p.mu.Lock()
+	slot := p.sessionsLocked().bridges[key]
+	old := slot.live
+	slot.live, slot.opening = b, nil
+	p.mu.Unlock()
+	if old != nil {
+		old.end(status.Error(codes.Aborted, "session: the attachment moved to another stream"))
+	}
+}
+
+// closeBridge lets go of b. The slot may be gone: a stream that took b's place may
+// have closed first.
+func (p *pod) closeBridge(key bridgeKey, b *bridge) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	bridges := p.sessionsLocked().bridges
+	slot := bridges[key]
+	if slot == nil {
+		return
+	}
+	if slot.live == b {
+		slot.live = nil
+	}
+	if slot.opening == b {
+		slot.opening = nil
+	}
+	if *slot == (bridgeSlot{}) {
+		delete(bridges, key)
+	}
+}
+
+// keptSession is a session whose end this daemon has yet to log. It does not
+// change after trackSession.
+type keptSession struct {
+	name, uid, container, kind string
+	leader                     execSession         // zero when it could not be identified
+	proc                       *supervisor.Process // the leader, its tree tracked; nil with a zero leader
+}
+
+// trackSession returns the session st reports. Its leader is adopted as a pod's
+// process is, so the leader's exit is observed and what descends from it is killed
+// by the sweep that ends a container's process tree (supervisor.TrackTree): a
+// background job in a group of its own, or a process that called setsid. A process
+// that left the group and lost its parent between two reads of the process table is
+// in no such tree; the pod's descendant sweep finds it by its policy.
+func (r *Runtime) trackSession(p *pod, conn *supervisor.ShimConn, st *runtimev1.SessionStatus) *keptSession {
+	k := &keptSession{name: st.GetName(), uid: st.GetUid(), container: st.GetContainer(), kind: st.GetKind()}
+	start, ok := r.sessionStart(conn, st)
+	if !ok {
+		return k
+	}
+	proc, err := supervisor.AdoptProcess(p.supCtx, r.adoptWaiter, int(st.GetPid()))
+	if err != nil {
+		r.log.Warn("cannot watch a session's process", "pod", st.GetPodId(), "container", k.container,
+			"session", k.name, "uid", k.uid, "err", err)
+		return k
+	}
+	r.trackTree(p.supCtx, proc)
+	k.leader, k.proc = execSession{pid: int(st.GetPid()), start: start}, proc
+	return k
+}
+
+// sessionStart returns the start time of the session's leader, and false when its
+// pid cannot be shown to name it still. A confined shim may be unable to read the
+// time and report 0; the leader is then known as the shim's own child, which it is
+// until the shim reaps it.
+func (r *Runtime) sessionStart(conn *supervisor.ShimConn, st *runtimev1.SessionStatus) (int64, bool) {
+	pid := int(st.GetPid())
+	if pid <= 1 {
+		return 0, false
+	}
+	if want := st.GetStartUnixNano(); want != 0 {
+		start, ok := r.procStart(pid)
+		return want, ok && start == want
+	}
+	if r.procTable == nil {
+		return 0, false
+	}
+	entries, _ := r.procTable()
+	for _, e := range entries {
+		if e.Pid == pid {
+			return e.StartUnixNano, e.Ppid == conn.Identity().Pid
+		}
+	}
+	return 0, false
+}
+
+// keepSession lists k as live, and its process with p's exec sessions, for
 // endExecSessions. It reports false, and lists nothing, when p is stopping.
-func (p *pod) keepSession(st *runtimev1.SessionStatus) bool {
+func (p *pod) keepSession(k *keptSession) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.stopping {
 		return false
 	}
-	p.noteSessionLocked(st)
+	p.sessionsLocked().live[k.uid] = k
+	p.noteSessionLocked(k.leader)
 	return true
 }
 
-func (p *pod) noteSessionLocked(st *runtimev1.SessionStatus) {
-	if st.GetPhase() != runtimev1.SessionPhase_SESSION_PHASE_RUNNING || st.GetPid() <= 1 {
+func (p *pod) noteSessionLocked(leader execSession) {
+	if leader.pid <= 1 {
 		return
 	}
 	if p.execSessions == nil {
 		p.execSessions = map[execSession]struct{}{}
 	}
-	p.execSessions[execSession{pid: int(st.GetPid()), start: st.GetStartUnixNano()}] = struct{}{}
+	p.execSessions[leader] = struct{}{}
 }
 
-// noteKeptSessions is noteShimSessions. It asks the shims, because a daemon that
-// re-attached the pod did not open its sessions.
+// awaitSessionEnd waits for k to end, kills what it left running and logs the
+// end. container is the container's process, whose shim holds k's terminal: when
+// it is gone, k is ended here. It returns at once when supervision stops, since the
+// session then runs on, or ends with the pod (endKeptSessions).
+func (r *Runtime) awaitSessionEnd(p *pod, container *supervisor.Process, conn *supervisor.ShimConn, k *keptSession) {
+	if k.proc != nil {
+		select {
+		case <-k.proc.Done():
+		case <-container.Done():
+			if p.supCtx.Err() != nil {
+				return
+			}
+			supervisor.EndExecSession(k.leader.pid, k.leader.start, r.procStart, r.signalGroup, execSessionGrace)
+			<-k.proc.Done() // or the end of p.supCtx
+		}
+		if _, _, err := k.proc.Wait(context.WithoutCancel(p.supCtx)); err != nil && !errors.Is(err, supervisor.ErrExitUnknown) {
+			return // not seen to exit
+		}
+		// The exit swept the tree already, unless it came before the tracking.
+		k.proc.KillTree()
+	}
+	reason, gone := r.sessionEndReason(p.supCtx, container, conn, k.uid)
+	r.sessionEnded(p, k.uid, reason, gone)
+}
+
+// sessionEndReason asks the shim why a session whose command has exited ended.
+// gone reports that the container's process is gone and the shim with it.
+func (r *Runtime) sessionEndReason(ctx context.Context, container *supervisor.Process, conn *supervisor.ShimConn, uid string) (reason runtimev1.SessionEndReason, gone bool) {
+	limit := time.NewTimer(sessionReasonWait)
+	defer limit.Stop()
+	tick := time.NewTicker(sessionReasonPoll)
+	defer tick.Stop()
+	for {
+		if st, err := conn.Status(ctx); err == nil {
+			i := slices.IndexFunc(st.GetSessions(), func(s *runtimev1.SessionStatus) bool { return s.GetUid() == uid })
+			if i < 0 { // EndSession made the shim forget it
+				return runtimev1.SessionEndReason_SESSION_END_REASON_DELETED, false
+			}
+			if s := st.GetSessions()[i]; s.GetPhase() == runtimev1.SessionPhase_SESSION_PHASE_ENDED {
+				return s.GetEndReason(), false
+			}
+		}
+		select {
+		case <-container.Done():
+			return runtimev1.SessionEndReason_SESSION_END_REASON_UNSPECIFIED, ctx.Err() == nil
+		case <-ctx.Done():
+			return runtimev1.SessionEndReason_SESSION_END_REASON_UNSPECIFIED, false
+		case <-limit.C:
+			return runtimev1.SessionEndReason_SESSION_END_REASON_UNSPECIFIED, false
+		case <-tick.C:
+		}
+	}
+}
+
+// sessionEnded logs the end of the live session uid, once: whoever learns of it
+// first takes it off the list. reason is the shim's, which knows neither of the
+// pod's delete nor of its OOM kill; gone is sessionEndReason's.
+func (r *Runtime) sessionEnded(p *pod, uid string, reason runtimev1.SessionEndReason, gone bool) {
+	p.mu.Lock()
+	s := p.sessionsLocked()
+	k, ok := s.live[uid]
+	if !ok {
+		p.mu.Unlock()
+		return
+	}
+	delete(s.live, uid)
+	delete(p.execSessions, k.leader)
+	if gone {
+		reason = runtimev1.SessionEndReason_SESSION_END_REASON_CONTAINER_EXITED
+	}
+	switch reason {
+	case runtimev1.SessionEndReason_SESSION_END_REASON_UNSPECIFIED, runtimev1.SessionEndReason_SESSION_END_REASON_CONTAINER_EXITED:
+		if p.stopping {
+			reason = runtimev1.SessionEndReason_SESSION_END_REASON_DELETED
+		} else if p.oomKilled && reason == runtimev1.SessionEndReason_SESSION_END_REASON_CONTAINER_EXITED {
+			reason = runtimev1.SessionEndReason_SESSION_END_REASON_OOM_KILLED
+		}
+	}
+	p.mu.Unlock()
+	r.log.Info("session ended", "pod", p.box.GetPodId(), "container", k.container,
+		"session", k.name, "uid", k.uid, "kind", k.kind, "reason", reason.String())
+}
+
+// adoptKeptSessions is adoptShimSessions: it tracks the sessions that a daemon
+// before this one opened. One that has ended already is not logged here, since that
+// daemon may have done so.
+func adoptKeptSessions(r *Runtime, p *pod, cp *containerProc, st *shimv1.StatusResponse) {
+	conn := cp.proc.Shim()
+	if conn == nil {
+		return
+	}
+	for _, s := range st.GetSessions() {
+		if s.GetPhase() != runtimev1.SessionPhase_SESSION_PHASE_RUNNING {
+			continue
+		}
+		if k := r.trackSession(p, conn, s); p.keepSession(k) {
+			go r.awaitSessionEnd(p, cp.proc, conn, k)
+		}
+	}
+}
+
+// noteKeptSessions is noteShimSessions. It asks the shims, because a session may
+// have ended, or its process may not have been identified, since it was listed.
 func noteKeptSessions(ctx context.Context, r *Runtime, p *pod) {
 	ctx = context.WithoutCancel(ctx) // a pod's stop outlives its caller
 	var wg sync.WaitGroup
@@ -322,11 +622,38 @@ func noteKeptSessions(ctx context.Context, r *Runtime, p *pod) {
 					"pod", p.box.GetPodId(), "container", c.name, "err", err)
 				return
 			}
-			p.mu.Lock()
-			defer p.mu.Unlock()
 			for _, s := range st.GetSessions() {
-				p.noteSessionLocked(s)
+				if s.GetPhase() == runtimev1.SessionPhase_SESSION_PHASE_ENDED {
+					r.sessionEnded(p, s.GetUid(), s.GetEndReason(), false)
+					continue
+				}
+				if start, ok := r.sessionStart(c.conn, s); ok {
+					p.mu.Lock()
+					p.noteSessionLocked(execSession{pid: int(s.GetPid()), start: start})
+					p.mu.Unlock()
+				}
 			}
+		})
+	}
+	wg.Wait()
+}
+
+// endKeptSessions is endShimSessions: it kills what the pod's sessions left
+// running and logs the end of each.
+func endKeptSessions(r *Runtime, p *pod) {
+	p.mu.Lock()
+	var live []*keptSession
+	for _, k := range p.sessionsLocked().live {
+		live = append(live, k)
+	}
+	p.mu.Unlock()
+	var wg sync.WaitGroup
+	for _, k := range live {
+		wg.Go(func() {
+			if k.proc != nil {
+				k.proc.KillTree()
+			}
+			r.sessionEnded(p, k.uid, runtimev1.SessionEndReason_SESSION_END_REASON_DELETED, false)
 		})
 	}
 	wg.Wait()

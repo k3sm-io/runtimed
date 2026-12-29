@@ -299,6 +299,10 @@ type pod struct {
 	// containers, by exact instance (endSessionWithStream registers and
 	// retires each); guarded by mu. DeletePod ends every one still listed.
 	execSessions map[execSession]struct{}
+
+	// extension is what a part that a build may leave out keeps of the pod, nil
+	// until that part sets it; guarded by mu.
+	extension any
 }
 
 // execSession names one live exec session by its exact instance.
