@@ -20,12 +20,15 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -38,6 +41,7 @@ import (
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 
 	"k3sm.io/runtimed/pkg/image"
+	"k3sm.io/runtimed/pkg/pathsafe"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
@@ -286,6 +290,108 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// swapSigner is the production signer over a fake codesign (markerSigner) whose
+// first Check runs swap: the point between the materialize and the signing where
+// a sibling container can replace the rootfs name.
+type swapSigner struct {
+	markerSigner
+	once *sync.Once
+	swap func()
+}
+
+func (s swapSigner) Check(ctx context.Context, policy runtimev1.SignaturePolicy, path string) error {
+	s.once.Do(s.swap)
+	return s.markerSigner.Check(ctx, policy, path)
+}
+
+// TestRestartNeverSignsThroughAReplacedRootfs pins that the signing step stays in
+// the directory the materialize filled. The rootfs name is replaced between the
+// two; the restart must be refused by the signature gate, spawn nothing, and
+// leave what the name now reaches untouched.
+func TestRestartNeverSignsThroughAReplacedRootfs(t *testing.T) {
+	host := testRegistryHost(t)
+	for name, replace := range map[string]func(victim, rootfs string) error{
+		"link":              os.Symlink,
+		"another_directory": os.Rename,
+	} {
+		t.Run(name, func(t *testing.T) {
+			lr := newNativeLinkRig(t)
+			rt := lr.rt
+			ref := pushOSImage(t, host, "esc/sign-"+name, "darwin", linkEscapeEntries())
+			podID := "pod-esc-sign-" + strings.ReplaceAll(name, "_", "-")
+			box := pullBox(rt, podID,
+				&runtimev1.Container{Name: "main", Image: ref, Command: []string{"/bin/app"}})
+			box.SignaturePolicy = adhocOK
+			mustCreatePod(t, rt, box)
+			rootfs := derivedRootfs(t, rt, podID)
+
+			// The victim holds a program at the same path, on the same volume, so a
+			// signing that followed the name would replace it.
+			victim := filepath.Join(rt.cfg.Root, "victim")
+			if err := os.MkdirAll(filepath.Join(victim, "bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(victim, "bin", "app"), []byte("victim"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			snap := snapshotDir(t, victim)
+			installFakeCodesign(t)
+			rt.signer = swapSigner{
+				markerSigner: markerSigner{defaultSigner{staging: rt.cache.SignStagingDir()}},
+				once:         &sync.Once{},
+				swap: func() {
+					if err := os.Rename(rootfs, rootfs+".orig"); err != nil {
+						t.Error(err)
+					}
+					if err := replace(victim, rootfs); err != nil {
+						t.Error(err)
+					}
+				},
+			}
+			spawnsBefore := lr.spawns()
+
+			resp, err := rt.RestartContainer(context.Background(),
+				&runtimev1.RestartContainerRequest{PodId: podID, Container: "main"})
+			if err != nil {
+				t.Fatalf("RestartContainer: %v", err)
+			}
+			if _, err := os.Lstat(rootfs + ".orig"); err != nil {
+				t.Fatalf("the rootfs was never replaced; the test is vacuous: %v", err)
+			}
+			if got, want := resp.GetFailureReason(), runtimev1.FailureReason_FAILURE_REASON_SIGNATURE_REJECTED; got != want {
+				t.Errorf("failure_reason = %v, want %v", got, want)
+			}
+			if want := image.ErrSignTarget.Error(); !strings.Contains(resp.GetError().GetMessage(), want) {
+				t.Errorf("error message = %q, want it to carry %q", resp.GetError().GetMessage(), want)
+			}
+			if got := lr.spawns(); got != spawnsBefore {
+				t.Errorf("spawns = %d after the refused restart, want %d", got, spawnsBefore)
+			}
+			// Through the name: the victim itself, or the link to it. The slash
+			// makes the walk start behind the link.
+			if after := snapshotDir(t, rootfs+string(filepath.Separator)); !maps.Equal(snap, after) {
+				t.Errorf("victim changed: before %v, after %v", snap, after)
+			}
+		})
+	}
+}
+
+// TestResolveImageExecPathRefusesALinkedRootfs pins that an exec session never
+// resolves a program through a link at the rootfs's own name.
+func TestResolveImageExecPathRefusesALinkedRootfs(t *testing.T) {
+	victim := t.TempDir()
+	if err := os.WriteFile(filepath.Join(victim, "tool"), []byte("host"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootfs := filepath.Join(t.TempDir(), "rootfs")
+	if err := os.Symlink(victim, rootfs); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := resolveImageExecPath(rootfs, "/tool"); !errors.Is(err, pathsafe.ErrSymlinkedPath) {
+		t.Fatalf("resolveImageExecPath = %q, %v; want ErrSymlinkedPath", got, err)
+	}
 }
 
 // TestRestartContainerRefusesRootfsSymlinkEscape pins that re-materializing the

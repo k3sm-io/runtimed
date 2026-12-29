@@ -256,6 +256,9 @@ type MaterializeResult struct {
 	// darwin means the tree and the pod rootfs are not on one APFS volume, which
 	// is a performance fact worth logging, not an error.
 	Cloned int
+	// Root identifies the pod rootfs directory the tree was cloned into, for the
+	// steps after it that reopen the rootfs by name (AdHocSignByReplace).
+	Root os.FileInfo
 }
 
 // treeRecord is the daemon-authored record written beside a committed tree.
@@ -678,11 +681,11 @@ func (u *Unpacker) MaterializeTreeUnderMounts(ctx context.Context, mfst *runtime
 			return nil, fmt.Errorf("materialize tree %s into %s: %w", quoteBounded(t.Key, maxDigestLen), dstRootfs, err)
 		}
 	}
-	cloned, err := MaterializeTree(u.cloner, t.Rootfs, dstRootfs, mounted...)
+	cloned, root, err := materializeTree(u.cloner, t.Rootfs, dstRootfs, mounted)
 	if err != nil {
 		return nil, fmt.Errorf("materialize tree %s into %s: %w", quoteBounded(t.Key, maxDigestLen), dstRootfs, err)
 	}
-	return &MaterializeResult{Tree: t, Cloned: cloned}, nil
+	return &MaterializeResult{Tree: t, Cloned: cloned, Root: root}, nil
 }
 
 // refuseCaseMerge returns ErrPathCollision when t holds a case-only pair and
