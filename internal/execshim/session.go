@@ -121,6 +121,7 @@ type session struct {
 	onExpire func()        // forgets the session; called without mu
 	work     chan struct{} // holds one token when queue has something new
 	ended    chan struct{} // closed when reason is set
+	released chan struct{} // closed by release, once
 
 	mu           sync.Mutex
 	kind         sessionKind
@@ -156,9 +157,10 @@ type attachment struct {
 	offset   uint64 // the next output byte to send
 	ack      bool   // the last input used is to be acknowledged
 	refused  []*runtimev1.SessionRefused
-	err      error // ends the stream when set
-	queued   int   // its frames in session.queue, the one being written included
-	kindData any   // the kind's own
+	err      error         // ends the stream when set (fail)
+	failed   chan struct{} // closed when err is set
+	queued   int           // its frames in session.queue, the one being written included
+	kindData any           // the kind's own
 	// These changed since they were last sent. Only the latest state is sent.
 	newSeats                   map[*seat]bool
 	newKindState, newNeighbors bool
@@ -168,6 +170,15 @@ func (a *attachment) notify() {
 	select {
 	case a.wake <- struct{}{}:
 	default:
+	}
+}
+
+// fail ends a's stream with err, also when it is blocked in a send to a client
+// that does not read. The first error stands. session.mu is held.
+func (a *attachment) fail(err error) {
+	if a.err == nil {
+		a.err = err
+		close(a.failed)
 	}
 }
 
@@ -242,7 +253,7 @@ func newSession(req *runtimev1.OpenSessionRequest, onExpire func(*session)) (*se
 	_, _ = rand.Read(uid) // never fails (crypto/rand)
 	s := &session{
 		opened: opened, row: row, uid: hex.EncodeToString(uid), created: time.Now(),
-		work: make(chan struct{}, 1), ended: make(chan struct{}),
+		work: make(chan struct{}, 1), ended: make(chan struct{}), released: make(chan struct{}),
 		out: replayRing{limit: limit}, used: map[attachmentKey]uint64{},
 	}
 	for _, st := range row.Seats {
@@ -342,6 +353,21 @@ func (s *session) exited(code, signal int) {
 	s.timer = time.AfterFunc(s.opened.GetExitTtl().AsDuration(), s.onExpire)
 	for _, a := range s.attachments {
 		a.notify()
+	}
+}
+
+// release records that nothing of the session is held any more: no terminal and
+// no goroutine that reads it. Until then the session counts against the
+// container's limit (sessionStore). It is called once, after exited.
+func (s *session) release() { close(s.released) }
+
+// isReleased reports whether release was called.
+func (s *session) isReleased() bool {
+	select {
+	case <-s.released:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -465,7 +491,8 @@ func (s *session) attach(start *runtimev1.AttachSessionStart) (*attachment, *run
 	a := &attachment{
 		key:        attachmentKey{who.GetUsername(), who.GetUid(), start.GetAttachmentId()},
 		who:        &runtimev1.SessionAttachment{AttachmentId: start.GetAttachmentId(), Subject: who, Label: start.GetLabel()},
-		allowInput: start.GetAllowInput(), wake: make(chan struct{}, 1), offset: from, newSeats: map[*seat]bool{},
+		allowInput: start.GetAllowInput(), wake: make(chan struct{}, 1), failed: make(chan struct{}),
+		offset: from, newSeats: map[*seat]bool{},
 	}
 	held := map[*seat]bool{}
 	if old := s.currentLocked(a.key); old != nil {
@@ -475,8 +502,7 @@ func (s *session) attach(start *runtimev1.AttachSessionStart) (*attachment, *run
 			held[t] = t.holder == old && a.allowInput
 		}
 		a.kindData = old.kindData
-		old.err = status.Error(codes.Aborted, "session: the attachment moved to another stream")
-		old.notify()
+		old.fail(status.Error(codes.Aborted, "session: the attachment moved to another stream"))
 		s.removeLocked(old)
 	}
 	if len(s.attachments) >= wire.MaxAttachmentsPerSession {
@@ -583,8 +609,7 @@ func (s *session) seatedLocked(key attachmentKey) bool {
 // refuseLocked queues a refusal. A client that does not read them is dropped.
 func (s *session) refuseLocked(a *attachment, r *runtimev1.SessionRefused) {
 	if len(a.refused) >= maxPendingRefusals {
-		a.err = status.Error(codes.ResourceExhausted, "session: the client does not read its refusals")
-		a.notify()
+		a.fail(status.Error(codes.ResourceExhausted, "session: the client does not read its refusals"))
 		return
 	}
 	if r.GetSequence() > 0 {
@@ -877,6 +902,11 @@ type sessionStream interface {
 
 // serve runs one client's stream until it ends, the session does, or another
 // stream takes the attachment over. A client that half-closes keeps receiving.
+//
+// The sends run beside it, because one to a client that does not read blocks
+// until the stream is over: serve returns all the same, which ends the stream and
+// with it the send. So however often a client re-attaches without reading, one
+// stream of its attachment is live.
 func (s *session) serve(stream sessionStream, start *runtimev1.AttachSessionStart) error {
 	a, first, err := s.attach(start)
 	if err != nil {
@@ -885,10 +915,9 @@ func (s *session) serve(stream sessionStream, start *runtimev1.AttachSessionStar
 	defer s.detach(a)
 	ctx, cancel := context.WithCancelCause(stream.Context())
 	defer cancel(nil)
-	if err := stream.Send(first); err != nil {
-		return err
-	}
-	go func() { // ends with the stream, whose end fails Recv
+	sent := make(chan error, 1)
+	go func() { sent <- s.send(ctx, stream, a, first) }() // ends with the stream, whose end fails Send
+	go func() {                                           // ends with the stream, whose end fails Recv
 		receiver := wire.NewReceiver(s.row.Name, wire.ToServer)
 		for {
 			req, err := stream.Recv()
@@ -904,6 +933,22 @@ func (s *session) serve(stream sessionStream, start *runtimev1.AttachSessionStar
 			}
 		}
 	}()
+	select {
+	case err := <-sent:
+		return err
+	case <-a.failed:
+		return a.err // set before failed is closed, and never again
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+// send sends first and then what a is due, until the session has ended, a send
+// fails or ctx is done.
+func (s *session) send(ctx context.Context, stream sessionStream, a *attachment, first *runtimev1.AttachSessionResponse) error {
+	if err := stream.Send(first); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-a.wake:

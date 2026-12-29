@@ -22,6 +22,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,57 +32,140 @@ import (
 	"k3sm.io/runtimed/pkg/supervisor"
 )
 
-// drainWait bounds how long a finished command's last output is waited for.
-const drainWait = time.Second
-
 // startTerminal runs cmd on slave, leading its own session with the pty as its
 // controlling terminal, and runs s on it. started is called with the command's
 // pid once it runs, and reaped once the pid may name another process. The caller
 // keeps slave; master is the session's once startTerminal returns nil.
 //
-// Two goroutines live as long as the command: one reads the master to its end,
-// the other reaps.
+// Two goroutines live as long as the command: one reads the master, the other
+// sees the session to its end (session.finish), which also ends the first.
 func startTerminal(s *session, cmd *exec.Cmd, master, slave *os.File, started, reaped func(pid int)) error {
 	t := &terminal{options: s.opened.GetTerminal(), size: s.opened.GetTerminal().GetSize()}
 	if err := execsession.SetWinsize(master, uint16(t.size.GetWidth()), uint16(t.size.GetHeight())); err != nil {
 		return err
 	}
+	stopped, stop, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	fd := int(master.Fd())
+	if max(fd, int(stopped.Fd())) >= unix.FD_SETSIZE {
+		_, _ = stopped.Close(), stop.Close()
+		return errors.New("too many open files to wait for a terminal")
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
 	if err := cmd.Start(); err != nil {
+		_, _ = stopped.Close(), stop.Close()
 		return err
 	}
-	// Until the reaper below runs, the pid cannot be reused.
+	// Until finish reaps it, the pid cannot be reused.
 	pid := cmd.Process.Pid
 	started(pid)
 	startNano, _ := supervisor.ProcStartTimeNano(pid)
-	gone := make(chan struct{})
-	t.terminalPTY = &ptySession{master: master, pid: pid, reaped: gone}
+	pty := &ptySession{master: master, fd: fd, pid: pid, exited: make(chan struct{}), reaped: make(chan struct{})}
+	t.terminalPTY = pty
 	s.run(t, pid, startNano)
 
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
-		execsession.PumpReader(master, func(b []byte) error { s.output(b); return nil })
+		defer func() { _ = stopped.Close() }()
+		readTerminal(master, stopped, s.output)
 	}()
-	go func() {
+	reap := sync.OnceValues(func() (int, int) {
+		close(pty.reaped)
 		code, sig := waitStatus(cmd.Wait())
-		close(gone)
 		reaped(pid)
-		// The last output is still in the master. The read ends when the
-		// terminal's last holder is gone; a descendant that holds it open keeps
-		// the exit back no longer than this.
-		wait := time.NewTimer(drainWait)
-		select {
-		case <-drained:
-		case <-wait.C:
-		}
-		wait.Stop()
-		s.exited(code, sig)
-		<-drained
-		_ = master.Close()
-	}()
+		return code, sig
+	})
+	go s.finish(startedTerminal{
+		started: time.Now(),
+		exited: func() (int, int, bool) {
+			defer close(pty.exited)
+			code, sig, known, err := awaitExit(pid)
+			if err != nil {
+				// No way to wait but to reap. killGroup then does nothing, and the
+				// rest of the group is left to the daemon.
+				code, sig = reap()
+			}
+			return code, sig, known
+		},
+		killGroup:   pty.kill,
+		reap:        reap,
+		drained:     drained,
+		stopRead:    func() { _ = stop.Close() },
+		closeMaster: func() { _ = master.Close() },
+	})
 	return nil
+}
+
+// readTerminal passes the master's output to emit until the terminal's last
+// holder is gone or the other end of stopped is closed. It waits in select(2),
+// never in a read: a close of the master does not end a read that is blocked,
+// which would keep the descriptor open behind it.
+func readTerminal(master, stopped *os.File, emit func([]byte)) {
+	fd, stop := int(master.Fd()), int(stopped.Fd())
+	buf := make([]byte, maxOutputFrame)
+	for {
+		var set unix.FdSet
+		set.Zero()
+		set.Set(fd)
+		set.Set(stop)
+		if _, err := unix.Select(max(fd, stop)+1, &set, nil, nil, nil); err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return
+		}
+		if set.IsSet(stop) {
+			return
+		}
+		n, err := master.Read(buf)
+		if n > 0 {
+			emit(buf[:n])
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// awaitExit blocks until pid, a child of this process, has exited, and leaves it
+// to be reaped. The kernel gives a parent the exit status with the event; known
+// is false when it did not, as for a child that was gone before the wait began.
+// An error says nothing about whether pid still runs.
+func awaitExit(pid int) (code, signal int, known bool, err error) {
+	kq, err := unix.Kqueue()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer func() { _ = unix.Close(kq) }()
+	want := []unix.Kevent_t{{Ident: uint64(pid), Filter: unix.EVFILT_PROC, Flags: unix.EV_ADD | unix.EV_ONESHOT,
+		Fflags: unix.NOTE_EXIT | unix.NOTE_EXITSTATUS}}
+	if _, err := unix.Kevent(kq, want, nil, nil); errors.Is(err, unix.ESRCH) {
+		return 0, 0, false, nil // it has exited already
+	} else if err != nil {
+		return 0, 0, false, err
+	}
+	got := make([]unix.Kevent_t, 1)
+	for {
+		n, err := unix.Kevent(kq, nil, got, nil)
+		if errors.Is(err, unix.EINTR) || err == nil && n == 0 {
+			continue
+		}
+		if err != nil {
+			return 0, 0, false, err
+		}
+		if got[0].Fflags&unix.NOTE_EXITSTATUS == 0 {
+			return 0, 0, false, nil
+		}
+		ws := unix.WaitStatus(got[0].Data & unix.NOTE_PDATAMASK)
+		if ws.Signaled() {
+			return 128 + int(ws.Signal()), int(ws.Signal()), true, nil
+		}
+		return ws.ExitStatus(), 0, true, nil
+	}
 }
 
 // waitStatus reads a finished command's exit in the reaper's convention: a
@@ -103,8 +187,10 @@ func waitStatus(err error) (code, signal int) {
 // ptySession is the terminalPTY of a started command.
 type ptySession struct {
 	master *os.File
+	fd     int // master's; it is only waited on, so a closed one does no harm
 	pid    int
-	reaped <-chan struct{} // closed once pid may name another process
+	exited chan struct{} // closed once the command has exited
+	reaped chan struct{} // closed before pid may name another process
 }
 
 // writePoll is how long one wait for room in the terminal's input lasts before
@@ -116,7 +202,6 @@ const writePoll = 100 * time.Millisecond
 // program reads again: the input would then arrive late. The master cannot be
 // made non-blocking instead, because its reader shares the open file.
 func (p *ptySession) write(b []byte, deadline time.Time, keep func() bool) (int, error) {
-	fd := int(p.master.Fd())
 	for n := range b {
 		for {
 			wait := writePoll
@@ -127,11 +212,11 @@ func (p *ptySession) write(b []byte, deadline time.Time, keep func() bool) (int,
 				return n, nil
 			}
 			select {
-			case <-p.reaped:
+			case <-p.exited:
 				return n, os.ErrClosed
 			default:
 			}
-			ready, err := writable(fd, wait)
+			ready, err := writable(p.fd, wait)
 			if err != nil {
 				return n, err
 			}

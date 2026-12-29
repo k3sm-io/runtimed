@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -288,9 +289,29 @@ func readLine(t *testing.T, cmd *exec.Cmd) []byte {
 	return line
 }
 
+// same reports whether pid is the process that began at start, and runs. One that
+// has exited and awaits its reap does not.
 func same(pid int, start int64) bool {
-	got, ok := supervisor.ProcStartTimeNano(pid)
-	return ok && got == start
+	table, _ := supervisor.ReadProcTable()
+	return slices.ContainsFunc(table, func(e supervisor.ProcEntry) bool {
+		return e.Pid == pid && e.StartUnixNano == start && !e.Zombie
+	})
+}
+
+// awaitGone fails t unless pid stops being the process that began at start.
+func awaitGone(t *testing.T, what string, pid int, start int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for same(pid, start) {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatalf("%s (pid %d) still runs", what, pid)
+		}
+	}
 }
 
 // TestSessionSurvivesTheDaemon is the assumption the design rests on, with four
@@ -512,6 +533,52 @@ func TestSessionOnARealPTY(t *testing.T) {
 			t.Errorf("EndSession = %v, %v", end, err)
 		}
 	})
+}
+
+// TestSessionEndKillsItsGroup ends a session, by its command's exit, that left a
+// background job which ignores a hangup and holds the terminal. The job is in the
+// session's group and dies with it.
+func TestSessionEndKillsItsGroup(t *testing.T) {
+	dir, shim := startShimRole(t)
+	conn, err := dialShim(dir, shim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	st, err := openScript(conn, "bg", `trap '' HUP; /bin/sleep 300 & echo "job $!."; read l`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := attachTo(conn, &runtimev1.AttachSessionStart{Name: "bg", AttachmentId: "a", AllowInput: true, SeatClaim: takeWriter()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.cancel()
+	text, err := a.until(".\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text), "job "), "."))
+	if err != nil {
+		t.Fatalf("%q: %v", text, err)
+	}
+	start, ok := supervisor.ProcStartTimeNano(job)
+	if !ok {
+		t.Fatalf("the background job %d never ran", job)
+	}
+	if err := a.typeIn(1, "x\r"); err != nil {
+		t.Fatal(err)
+	}
+	for a.exit == nil {
+		if err := a.read(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.exit.GetExit().GetExitCode() != 0 || a.exit.GetEndReason() != endedByCommand {
+		t.Errorf("exit = %v, want 0", a.exit)
+	}
+	awaitGone(t, "the background job", job, start)
+	awaitGone(t, "the command", int(st.GetPid()), st.GetStartUnixNano())
 }
 
 // TestOpenSessionRefusals covers what the shim refuses before a session starts.

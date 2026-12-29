@@ -182,7 +182,8 @@ func runFake(t *testing.T, s *session) *fakePTY {
 }
 
 // client is an attach stream driven by the test. While stalled its sends block,
-// as on a client that stopped reading.
+// as on a client that stopped reading, until the stream is over: its handler has
+// returned.
 type client struct {
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -192,6 +193,7 @@ type client struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
 	stall  bool
+	over   bool
 	frames []*runtimev1.AttachSessionResponse
 }
 
@@ -212,8 +214,11 @@ func (c *client) Recv() (*runtimev1.AttachSessionRequest, error) {
 func (c *client) Send(f *runtimev1.AttachSessionResponse) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for c.stall {
+	for c.stall && !c.over {
 		c.cond.Wait()
+	}
+	if c.over {
+		return context.Canceled
 	}
 	c.frames = append(c.frames, f)
 	return nil
@@ -299,7 +304,14 @@ func join(t *testing.T, s *session, user, id string, opts ...startOption) *clien
 	ctx, cancel := context.WithCancel(t.Context())
 	c := &client{ctx: ctx, cancel: cancel, in: make(chan *runtimev1.AttachSessionRequest, 200), done: make(chan error, 1)}
 	c.cond = sync.NewCond(&c.mu)
-	go func() { c.done <- s.serve(c, startOf(user, id, opts...)) }()
+	go func() {
+		err := s.serve(c, startOf(user, id, opts...))
+		c.mu.Lock()
+		c.over = true
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		c.done <- err
+	}()
 	return c
 }
 
@@ -893,8 +905,12 @@ func TestStoreLimits(t *testing.T) {
 			t.Errorf("no such session: %v", err)
 		}
 		st.remove(first)
+		if _, _, err := openFake(t, &st, openRequest(named("a"))); status.Code(err) != codes.ResourceExhausted {
+			t.Errorf("one was forgotten and still holds its terminal: %v", err)
+		}
+		first.release()
 		if _, _, err := openFake(t, &st, openRequest(named("a"))); err != nil {
-			t.Errorf("after one was forgotten: %v", err)
+			t.Errorf("after one was forgotten and released: %v", err)
 		}
 		if l := st.statuses(); len(l) != wire.MaxSessionsPerContainer || l[0].GetName() != "a" || l[1].GetName() != "s1" {
 			t.Errorf("listed %v, want them by name", l)
@@ -942,6 +958,171 @@ func TestEndReasons(t *testing.T) {
 				}
 				if !slices.Equal(pty.signals, tc.signals) {
 					t.Errorf("signals = %v, want %v", pty.signals, tc.signals)
+				}
+			})
+		})
+	}
+}
+
+// TestReattachWithoutReading re-attaches one client many times, none of whose
+// streams is read: each new stream ends the one before, whose send is blocked,
+// and one attachment is left.
+func TestReattachWithoutReading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := startFake(t, openRequest())
+		join(t, s, "bob", "other").take()
+		var last *client
+		for i := range 3 * wire.MaxAttachmentsPerSession {
+			c := join(t, s, "ann", "a")
+			c.take()
+			c.setStall(true)
+			s.output([]byte("x"))
+			synctest.Wait() // c's send is blocked
+			if last != nil {
+				select {
+				case err := <-last.done:
+					if status.Code(err) != codes.Aborted {
+						t.Fatalf("stream %d ended with %v, want it replaced", i-1, err)
+					}
+				default:
+					t.Fatalf("stream %d is still served after stream %d took its place", i-1, i)
+				}
+			}
+			if n := s.status().GetAttachments(); n != 2 {
+				t.Fatalf("%d attachments after stream %d, want 2", n, i)
+			}
+			last = c
+		}
+	})
+}
+
+// TestUnreadRefusalsEndTheStream drops a client that sends and does not read,
+// though its stream's send is blocked.
+func TestUnreadRefusalsEndTheStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := startFake(t, openRequest())
+		c := join(t, s, "ann", "a", readOnly)
+		c.take()
+		c.setStall(true)
+		for i := range uint64(2*maxPendingRefusals + 2) {
+			select {
+			case c.in <- inputFrame(i+1, 0, "x"):
+			case <-c.ctx.Done():
+			}
+			synctest.Wait()
+			if len(c.done) > 0 {
+				break
+			}
+		}
+		select {
+		case err := <-c.done:
+			if status.Code(err) != codes.ResourceExhausted {
+				t.Errorf("the stream ended with %v", err)
+			}
+		default:
+			t.Error("the stream lives on")
+		}
+	})
+}
+
+// fakeTerminal is a started terminal whose command, group and holders are the
+// test's.
+type fakeTerminal struct {
+	mu    sync.Mutex
+	calls []string
+	exit  chan struct{} // closed when the command exits
+	stop  chan struct{} // closed by stopRead
+}
+
+func (f *fakeTerminal) note(call string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+}
+
+func (f *fakeTerminal) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+// TestFinishReleasesTheTerminal ends a session whose command has exited: the rest
+// of its group is killed before the command is reaped, and a process outside the
+// group that holds the terminal open keeps neither the reader nor the master, nor
+// the session's place under the limit, past the wait for the last output.
+func TestFinishReleasesTheTerminal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		held  bool // a process outside the group keeps the terminal open
+		known bool // the exit status is known without a reap
+		ran   time.Duration
+		ends  time.Duration // from the command's exit to the session's
+		frees time.Duration // from the command's exit to the release
+		calls []string
+	}{
+		{"nothing left", false, true, time.Minute, 0, 0, []string{"exited", "kill group", "stop read", "close master", "reap"}},
+		{"the terminal held open", true, true, time.Minute, drainWait, drainWait, []string{"exited", "kill group", "stop read", "close master", "reap"}},
+		{"a short command stays named", false, true, 0, 0, identifyWait, []string{"exited", "kill group", "stop read", "close master", "reap"}},
+		{"a status only a reap tells", false, false, 0, 0, 0, []string{"exited", "kill group", "reap", "stop read", "close master"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var st sessionStore
+				s, err := newSession(openRequest(), st.remove)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f := &fakeTerminal{exit: make(chan struct{}), stop: make(chan struct{})}
+				drained := make(chan struct{})
+				if err := st.open(s, func() error {
+					s.run(&terminal{terminalPTY: &fakePTY{s: s}, options: s.opened.GetTerminal(), size: s.opened.GetTerminal().GetSize()}, 42, 7)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				go func() { // the reader
+					defer close(drained)
+					<-f.exit
+					if tc.held {
+						<-f.stop
+					}
+				}()
+				go s.finish(startedTerminal{
+					started:   time.Now(),
+					exited:    func() (int, int, bool) { <-f.exit; f.note("exited"); return 3, 0, tc.known },
+					killGroup: func() { f.note("kill group") },
+					reap:      func() (int, int) { f.note("reap"); return 3, 0 },
+					drained:   drained,
+					stopRead:  func() { f.note("stop read"); close(f.stop) },
+					closeMaster: func() {
+						select {
+						case <-drained:
+						default:
+							t.Error("the master was closed under its reader")
+						}
+						f.note("close master")
+					},
+				})
+				wait(tc.ran)
+				if got := f.seen(); len(got) != 0 {
+					t.Errorf("while the command runs: %q", got)
+				}
+				exited := time.Now()
+				close(f.exit)
+				<-s.ended
+				if d := time.Since(exited); d != tc.ends {
+					t.Errorf("the exit was recorded after %v, want %v", d, tc.ends)
+				}
+				st.remove(s) // forgotten, as by EndSession
+				<-s.released
+				if d := time.Since(exited); d != tc.frees {
+					t.Errorf("released after %v, want %v", d, tc.frees)
+				}
+				if got := f.seen(); !slices.Equal(got, tc.calls) {
+					t.Errorf("calls = %q, want %q", got, tc.calls)
+				}
+				if got := s.status(); got.GetEndReason() != endedByCommand || got.GetExit().GetExitCode() != 3 {
+					t.Errorf("status = %v", got)
 				}
 			})
 		})

@@ -32,9 +32,12 @@ import (
 
 // sessionStore is the shim's kept sessions by name. The zero value is empty.
 type sessionStore struct {
-	mu     sync.Mutex
-	m      map[string]*session
-	closed bool
+	mu sync.Mutex
+	m  map[string]*session
+	// leaving are the forgotten sessions whose terminal is not released yet. They
+	// count against the limit, so what they hold is bounded too.
+	leaving []*session
+	closed  bool
 }
 
 // open starts s and registers it, or refuses a taken name or a full container. It
@@ -50,8 +53,9 @@ func (st *sessionStore) open(s *session, start func() error) error {
 	if _, ok := st.m[name]; ok {
 		return status.Errorf(codes.AlreadyExists, "session: %q exists", name)
 	}
-	if len(st.m) >= wire.MaxSessionsPerContainer {
-		return status.Errorf(codes.ResourceExhausted, "session: the container holds %d sessions, the most it may", len(st.m))
+	st.leaving = slices.DeleteFunc(st.leaving, (*session).isReleased)
+	if n := len(st.m) + len(st.leaving); n >= wire.MaxSessionsPerContainer {
+		return status.Errorf(codes.ResourceExhausted, "session: the container holds %d sessions, the most it may", n)
 	}
 	if err := start(); err != nil {
 		return err
@@ -70,6 +74,9 @@ func (st *sessionStore) remove(s *session) {
 	st.mu.Lock()
 	if name := s.opened.GetName(); st.m[name] == s {
 		delete(st.m, name)
+		if !s.isReleased() {
+			st.leaving = append(st.leaving, s)
+		}
 	}
 	st.mu.Unlock()
 	s.forget()
