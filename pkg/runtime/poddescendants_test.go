@@ -365,6 +365,26 @@ func TestSweepPodDescendantsKillsOnlyThePods(t *testing.T) {
 			}
 		})
 	})
+	t.Run("a pod id registered again after the last signal records no survivor", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newMixHost()
+			h.immortal = map[int]bool{101: true}
+			rt, _ := sweepRig(t, "pod-swl", h, podMix)
+			// Every SIGKILL round may proceed; the id is registered again
+			// before the final read, which can then name the new instance.
+			rounds := 0
+			res := rt.sweepPodDescendants(context.Background(), "pod-swl", podSweep{mayProceed: func() bool {
+				rounds++
+				return rounds <= podSweepRounds
+			}})
+			if rounds != podSweepRounds+1 {
+				t.Errorf("mayProceed was asked %d times, want %d: once per round and once for the final read", rounds, podSweepRounds+1)
+			}
+			if len(res.survivors) != 0 {
+				t.Errorf("survivors %v reported although the pod id was registered again", res.survivors)
+			}
+		})
+	})
 	t.Run("a reused pid is not signalled", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newMixHost()
@@ -492,6 +512,27 @@ func TestSweepRechecksTheNodesWhereTheyAreProbed(t *testing.T) {
 			}
 			if !strings.Contains(logs.String(), "went away while its processes were being identified") {
 				t.Errorf("the stopped sweep left no warning:\n%s", logs.String())
+			}
+			if n := strings.Count(logs.String(), "pod descendant sweep stopped"); n != 1 {
+				t.Errorf("the stopped sweep warned %d times, want once:\n%s", n, logs.String())
+			}
+		})
+	})
+	t.Run("a sweep with no grace stops once too", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newMixHost()
+			rt, id, logs := sweepRigLogged(t, "pod-mid0", h, podMix)
+			var once sync.Once
+			rt.policyProbe = missingPathProbe(fakeProbe(id, podMix(id)), func() {
+				once.Do(func() {
+					if err := os.RemoveAll(id.statCanary); err != nil {
+						t.Error(err)
+					}
+				})
+			})
+			rt.sweepPodDescendants(context.Background(), "pod-mid0", podSweep{})
+			if n := strings.Count(logs.String(), "pod descendant sweep stopped"); n != 1 || len(h.signals()) != 0 {
+				t.Errorf("%d stop warnings and signals %v, want one warning and no signal:\n%s", n, h.signals(), logs.String())
 			}
 		})
 	})

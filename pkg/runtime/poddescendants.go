@@ -62,11 +62,11 @@ import (
 //
 // The uid is never part of the identity: every pod runs as the same account.
 //
-// What the identity rests on, and what pins each part (B1872):
+// What the identity rests on, and what pins each part:
 //
 //   - No profile grants a stat of ANOTHER pod's dir. If one did, that other
 //     pod's delete would kill this pod's processes. pkg/sandbox's
-//     TestNoProfileReachesAnotherPodsDir evaluates the rendered profile for
+//     TestNoProfileNamesAnotherPodsDir evaluates the rendered profile for
 //     every mount kind aimed at another pod's tree, and
 //     TestCrossPodKindsCoverEveryInput fails when a new kind is not added to it.
 //   - A pod process cannot narrow its own policy. macOS refuses a second
@@ -360,11 +360,15 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 			"pod", podID)
 		return res
 	}
-	reported := false
+	reported, stopped := false, false
 	// list reads the table, and reports once per sweep what the probe said.
 	list := func() ([]podMember, bool) {
+		if stopped {
+			return nil, false
+		}
 		members, st, ok := r.podMembers(id, s)
 		if st.nodesGone {
+			stopped = true
 			r.log.Warn("pod descendant sweep stopped: the pod dir or a reap store went away while its processes were being identified",
 				"pod", podID)
 			return nil, false
@@ -417,7 +421,10 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		}
 		r.awaitMembersGone(ctx, members, survivorPoll)
 	}
-	if left, ok := list(); ok && len(left) > 0 {
+	// proceed is asked after the read: a new instance of the pod id holds the
+	// same policy, and naming its processes in a reap record would have the
+	// next startup reap kill them.
+	if left, ok := list(); ok && len(left) > 0 && proceed() {
 		r.log.Warn("pod processes outside its process group survived the sweep", "pod", podID, "count", len(left))
 		res.survivors = left
 	}
