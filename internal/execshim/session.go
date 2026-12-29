@@ -801,8 +801,8 @@ func (s *session) take(a *attachment, name string) {
 	}
 }
 
-// release frees the seat called name if a holds it.
-func (s *session) release(a *attachment, name string) {
+// releaseSeat frees the seat called name if a holds it.
+func (s *session) releaseSeat(a *attachment, name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.seat(name)
@@ -992,7 +992,7 @@ func (s *session) handle(a *attachment, receiver *wire.Receiver, req *runtimev1.
 	case *runtimev1.AttachSessionRequest_TakeSeat:
 		s.take(a, f.TakeSeat.GetName())
 	case *runtimev1.AttachSessionRequest_ReleaseSeat:
-		s.release(a, f.ReleaseSeat.GetName())
+		s.releaseSeat(a, f.ReleaseSeat.GetName())
 	case *runtimev1.AttachSessionRequest_CloseInput:
 		s.closeInput(a)
 	default:
