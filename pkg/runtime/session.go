@@ -347,8 +347,20 @@ const (
 	sessionReasonPoll = 100 * time.Millisecond
 )
 
-// podSessions is what this daemon knows of a pod's kept sessions (pod.extension).
-// pod.mu guards it.
+// podSessionState is the pod's session state in a build that keeps sessions;
+// nosession.go declares it for one that does not. pod.mu guards every field.
+type podSessionState struct {
+	// execSessions are the live session processes of the pod's containers, by
+	// exact instance: the shim-hosted exec sessions (endSessionWithStream
+	// registers and retires each) and the leaders of the kept ones
+	// (noteSessionLocked). DeletePod ends every one still listed.
+	execSessions map[execSession]struct{}
+	// keptSessions is nil until sessionsLocked first makes it.
+	keptSessions *podSessions
+}
+
+// podSessions is what this daemon knows of a pod's kept sessions
+// (podSessionState.keptSessions). pod.mu guards it.
 type podSessions struct {
 	live    map[string]*keptSession // by uid, until the end is logged
 	bridges map[bridgeKey]*bridgeSlot
@@ -356,12 +368,10 @@ type podSessions struct {
 
 // sessionsLocked returns p's podSessions. Caller holds p.mu.
 func (p *pod) sessionsLocked() *podSessions {
-	s, ok := p.extension.(*podSessions)
-	if !ok {
-		s = &podSessions{live: map[string]*keptSession{}, bridges: map[bridgeKey]*bridgeSlot{}}
-		p.extension = s
+	if p.keptSessions == nil {
+		p.keptSessions = &podSessions{live: map[string]*keptSession{}, bridges: map[bridgeKey]*bridgeSlot{}}
 	}
-	return s
+	return p.keptSessions
 }
 
 // bridgeKey names an attachment of a pod's session, as the shim does.
