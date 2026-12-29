@@ -153,9 +153,10 @@ type destDir struct {
 // mounted names the paths, relative to the root of the tree, where the caller
 // mounts volumes (a leading slash is ignored). The daemon places some volumes
 // as links out of dstDir. Where a destination entry at one of these paths is a
-// link, the volume shadows the image: that entry and everything under it is
-// skipped, and nothing is written through the link. An entry there that is not
-// a link is materialized as usual. Paths match without regard to case, as the
+// link, that entry and everything under it is skipped, and nothing is written
+// through the link. Any link there is skipped, whatever its target: the walk
+// does not tell the daemon's volume link from one a pod put in its place. An
+// entry there that is not a link is materialized as usual. Paths match without regard to case, as the
 // default APFS volume resolves them.
 //
 // Every file is copied relative to its parent's descriptor. A Cloner that

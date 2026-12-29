@@ -110,8 +110,8 @@ type Unpacker interface {
 }
 
 // mountAwareUnpacker is the optional half of Unpacker the host-process spine
-// uses when the pod has volume mounts: mounted names the container paths whose
-// links in dstRootfs are volumes, so the image is not laid over them.
+// uses when the pod has volume mounts: mounted names the container paths where
+// volumes are mounted, and the image is not laid over any link at one of them.
 // image.Unpacker has it. An Unpacker without it materializes with no path
 // named, and a volume link in the image's way is then refused, never followed.
 type mountAwareUnpacker interface {

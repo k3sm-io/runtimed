@@ -660,8 +660,8 @@ func (u *Unpacker) MaterializeTree(ctx context.Context, mfst *runtimev1.ImageMan
 
 // MaterializeTreeUnderMounts is MaterializeTree for a rootfs that may already
 // hold volume links. mounted names the container paths where volumes are
-// mounted; where the rootfs holds a link at one of them, that part of the image
-// is skipped (see the package-level MaterializeTree).
+// mounted; where the rootfs holds any link at one of them, that part of the
+// image is skipped (see the package-level MaterializeTree).
 func (u *Unpacker) MaterializeTreeUnderMounts(ctx context.Context, mfst *runtimev1.ImageManifest, policy UnpackPolicy, dstRootfs string, mounted []string) (*MaterializeResult, error) {
 	if dstRootfs == "" {
 		return nil, errors.New("materialize tree: destination rootfs is required")

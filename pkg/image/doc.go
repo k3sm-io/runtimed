@@ -158,9 +158,9 @@ limitations under the License.
 // compose. A directory link that would leave the root fails with
 // ErrDestinationLink, as does a destination that is itself a link. Where the tree
 // lands a file, an existing entry is kept and never opened through, except that a
-// link leaving the root, or dangling, is refused the same way. A link at
-// a path the caller names as a volume mount shadows the image: that part of the
-// tree is skipped and nothing is written through the link.
+// link leaving the root, or dangling, is refused the same way. Any link at
+// a path the caller names as a volume mount, a pod-made one included, is left
+// alone: that part of the tree is skipped and nothing is written through it.
 // The destination directory itself is the caller's anchor and is opened by
 // path. TestMaterializeTreeNeverWritesThroughADestinationLink gates this.
 //

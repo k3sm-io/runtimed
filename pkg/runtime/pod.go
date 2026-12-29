@@ -3154,7 +3154,8 @@ type resolvedBinary struct {
 // volumeMountPaths lists where the pod's containers mount volumes, inside the
 // one rootfs they share. Persistent volumes, image volumes and the aliases of a
 // volume mounted twice are links there, placed before any image is materialized,
-// so the materialize skips them instead of writing through them. A persistent
+// so the materialize skips a link at any of these paths instead of writing
+// through it. That is any link, one the pod put there included. A persistent
 // volume's link sits at mount path plus sub path, so both forms are listed.
 func volumeMountPaths(box *runtimev1.PodBox) []string {
 	var out []string
