@@ -8,8 +8,15 @@
 # It is a measurement, so it exits 0 whenever it could measure, whether or not
 # recognition worked; the last line says which. Exit 2 means it could not build.
 # Nothing is written into the repo tree except the optional report file, and the
-# temp dir and the probe's own cache dir are removed on exit.
+# temp dir and the probe's own cache dir are removed on exit. It installs and
+# downloads nothing: with no developer directory selected it stops before the
+# compiler stubs in /usr/bin could offer to install one.
 set -u
+
+if ! xcode-select -p >/dev/null 2>&1; then
+	echo "vision-ocr: no developer directory is selected; nothing was built or installed" >&2
+	exit 2
+fi
 
 here="$(cd "$(dirname "$0")" && pwd)"
 report="${1:-}"
@@ -29,8 +36,8 @@ say() { printf '%s\n' "$*" | tee -a "$out"; }
 sdk="${SDKROOT:-$(xcrun --show-sdk-path 2>/dev/null)}"
 export SDKROOT="$sdk"
 
-say "== host: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n machdep.cpu.brand_string), node $(hostname)"
-say "== sdk: $sdk"
+say "== host: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(sysctl -n machdep.cpu.brand_string)"
+say "== sdk: $(xcrun --sdk "$sdk" --show-sdk-version 2>/dev/null || echo unknown) ($sdk)"
 say "== home as CoreFoundation sees it: $home"
 
 build() {

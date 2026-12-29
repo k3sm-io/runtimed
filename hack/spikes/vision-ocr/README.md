@@ -26,15 +26,23 @@ hack/spikes/vision-ocr/run.sh [report-file]
 
 The last line is `SUMMARY vision-ocr=available` or `SUMMARY vision-ocr=unavailable`. The exit status
 is 0 whenever the measurement ran, and 2 when the probes did not build. The temp dir and the probe's
-own cache dir are removed on exit.
+own cache dir are removed on exit. The script installs and downloads nothing. Its report prints local
+paths (the SDK and the home directory), so read it before sharing it.
 
 A nested sandbox is refused inside a pod, so the spike cannot try a wider profile from there. To
 measure a candidate grant, run it under that profile from an unconfined shell on a lab node.
 
 ## What it measured
 
-macOS 27.2.1 (26B131), Apple M1 Ultra, 2026-12-06, in two pods without `allow_gpu`: a session pod
-whose `HOME` is a volume mount, and a build pod. No case read the string back.
+**Result: a capability limit.** Vision text recognition is not available in a native pod without
+`allow_gpu`, at either recognition level. No case read the string back.
+
+- OS: macOS 27.2.1 (26B131), on an M1-family Apple Silicon Mac, 2026-12-06.
+- SDK: the version was not recorded with this measurement. `run.sh` now prints it.
+- Execution mode: native processes under the generated pod profile, in two pods without `allow_gpu`:
+  a session pod whose `HOME` is a volume mount, and a build pod.
+
+The tables are a summary; the raw reports are not kept in this repo.
 
 | case | result | first refusal |
 |---|---|---|
