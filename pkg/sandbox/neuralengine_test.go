@@ -28,12 +28,15 @@ import (
 // compile service or lets a pod issue a sandbox extension, and the IOSurface
 // user client arrives only with allow_gpu.
 //
-// It is a tripwire, not a proof. The three strings are what the vision-ocr
-// spike (hack/spikes/vision-ocr) measured a confined process being refused, and
-// (deny default) is what refuses them, so the test goes red only when a rule
-// naming one is added. Such a rule needs its own measurement under the
-// generated profile first, the way metalUserClientClasses got one; until then
-// the doc's "does not work in a pod" must stay true.
+// It is a tripwire, not a proof: it reads the rules Generate writes, not the ones
+// system.sb brings in. The vision-ocr spike (hack/spikes/vision-ocr) measured a
+// confined process being refused the service lookup, the extension and the
+// IOSurface client; the Neural Engine's own user clients were not probed and are
+// listed because a grant could name them instead. (deny default) is what refuses
+// all of them, so the test goes red when a rule names one or is broad enough to
+// cover one. Such a rule needs its own measurement under the generated profile
+// first, the way metalUserClientClasses got one; until then the doc's
+// statement of the limit must stay true.
 func TestPodProfileCarriesNoNeuralEngineGrant(t *testing.T) {
 	const dataVol = "/var/lib/k3sm/pods/pod-ocr123/rootfs"
 	cases := []struct {
@@ -47,6 +50,7 @@ func TestPodProfileCarriesNoNeuralEngineGrant(t *testing.T) {
 		{name: "network", sp: &runtimev1.SandboxProfile{DataVolumePath: dataVol, AllowNetwork: true}},
 		{name: "internet-egress", sp: &runtimev1.SandboxProfile{DataVolumePath: dataVol, AllowInternetEgress: true}},
 		{name: "gpu", sp: &runtimev1.SandboxProfile{DataVolumePath: dataVol, AllowGpu: true}, wantIOSurface: true},
+		{name: "toolchain", sp: &runtimev1.SandboxProfile{DataVolumePath: dataVol, XcodeToolchainDir: xcodeDevDir}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,16 +58,25 @@ func TestPodProfileCarriesNoNeuralEngineGrant(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Generate: %v", err)
 			}
+			rules := ruleLines(profile)
 			for _, never := range []string{
 				"com.apple.appleneuralengine", // the service E5RT asks to compile a model's Neural Engine segment
 				"file-issue-extension",        // the operation that hands that service read access to the model
 				"H11ANE",                      // the Neural Engine's own IOKit user clients
+				// Rules that would cover those without naming them.
+				"(allow default)",
+				"(allow mach*",
+				"(allow mach-lookup)",
+				"(allow iokit*",
+				"(allow iokit-open)",
+				"global-name-prefix",
+				"(system-graphics)", // the system.sb macro that opens the IOSurface client
 			} {
-				if strings.Contains(profile, never) {
-					t.Errorf("profile names %q; a Neural Engine grant needs a measurement under the generated profile first (see the package doc)", never)
+				if strings.Contains(rules, never) {
+					t.Errorf("profile carries %q; a Neural Engine grant needs a measurement under the generated profile first (see the package doc)", never)
 				}
 			}
-			if got := strings.Contains(profile, "IOSurfaceRootUserClient"); got != tc.wantIOSurface {
+			if got := strings.Contains(rules, "IOSurfaceRootUserClient"); got != tc.wantIOSurface {
 				t.Errorf("profile opens IOSurfaceRootUserClient = %v, want %v", got, tc.wantIOSurface)
 			}
 		})
