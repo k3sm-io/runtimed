@@ -69,13 +69,14 @@ func TestReplayRingKeepsTheTail(t *testing.T) {
 	}
 }
 
-// fakePTY records what is typed. blocked makes it take nothing. As with a real
-// pty, a blocked write fails once the command is gone.
+// fakePTY records what is typed. While blocked it takes nothing: a write waits
+// until the test unblocks it, and only then looks at its deadline and keep. As
+// with a real pty, a blocked write fails once the command is gone.
 type fakePTY struct {
 	s       *session
 	mu      sync.Mutex
 	typed   strings.Builder
-	blocked bool
+	room    chan struct{} // non-nil while blocked, closed on unblock
 	signals []string
 	stays   bool // ignores the hangup
 }
@@ -83,19 +84,20 @@ type fakePTY struct {
 func (p *fakePTY) write(b []byte, deadline time.Time, keep func() bool) (int, error) {
 	for {
 		p.mu.Lock()
-		if !p.blocked {
+		room := p.room
+		if room == nil {
 			p.typed.Write(b)
 			p.mu.Unlock()
 			return len(b), nil
 		}
 		p.mu.Unlock()
-		if !time.Now().Before(deadline) || !keep() {
-			return 0, nil
-		}
 		select {
+		case <-room:
 		case <-p.s.ended:
 			return 0, os.ErrClosed
-		case <-time.After(10 * time.Millisecond):
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) || !keep() {
+			return 0, nil
 		}
 	}
 }
@@ -123,7 +125,13 @@ func (p *fakePTY) signal(name string) {
 func (p *fakePTY) block(on bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.blocked = on
+	switch {
+	case on && p.room == nil:
+		p.room = make(chan struct{})
+	case !on && p.room != nil:
+		close(p.room)
+		p.room = nil
+	}
 }
 
 func (p *fakePTY) text() string {
