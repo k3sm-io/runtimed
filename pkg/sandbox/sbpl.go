@@ -1833,7 +1833,7 @@ func validateExtraPaths(dataVol string, protectedPrefixes []string, groups ...[]
 // pod's dir, the reap stores and the control-plane trees. The runtime only ever
 // passes mounts inside the pod's own data volume here (mount.ScopeFor); this is
 // the sink that holds if a caller ever does not. Found by
-// TestNoProfileReachesAnotherPodsDir (B1872).
+// TestNoProfileNamesAnotherPodsDir.
 func validateReadOnlyScope(dataVol string, protectedPrefixes, paths []string) error {
 	cleanData := filepath.Clean(dataVol)
 	for _, raw := range paths {

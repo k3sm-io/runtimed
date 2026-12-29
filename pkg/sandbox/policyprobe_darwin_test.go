@@ -61,10 +61,9 @@ func realTempDir(t *testing.T) string {
 	return dir
 }
 
-// TestSandboxedProcessCannotStackASandbox measures the nested-sandbox case
-// (B1872): a process that already runs under a Seatbelt policy asks for a
-// second one that denies a stat of a directory, the shape that would hide a pod
-// process from the descendant sweep's probe. macOS refuses the second policy
+// TestSandboxedProcessCannotStackASandbox measures the nested-sandbox case:
+// a process that already runs under a Seatbelt policy asks for a second one
+// that denies a stat of a directory, the shape that would hide a pod process from the descendant sweep's probe. macOS refuses the second policy
 // outright (sandbox_apply: Operation not permitted), so no such process exists
 // and there is no stack whose evaluation by sandbox_check could be measured.
 //
@@ -92,7 +91,7 @@ func TestSandboxedProcessCannotStackASandbox(t *testing.T) {
 	}
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		t.Fatalf("macOS let a sandboxed process add a second sandbox. The pod descendant sweep assumes it cannot: measure what sandbox_check says about the stack (B1872) before trusting the sweep's identity.\n%s", out)
+		t.Fatalf("macOS let a sandboxed process add a second sandbox. The pod descendant sweep assumes it cannot: measure what sandbox_check says about the stack before trusting the sweep's identity.\n%s", out)
 	}
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
@@ -251,8 +250,9 @@ func TestProbePolicyAnswersForAKnownChild(t *testing.T) {
 // TestProbePolicyOfAGonePid records what the probe says about a pid that does
 // not exist, and pins the one thing the sweep needs of it: such a pid never
 // reads as "sandboxed, and allowed the stat", which is what the sweep's anchor
-// requires. Measured inside a pod on macOS 27.2.1 the answer is not an error
-// but "sandboxed, denied", so a caller must not read ok as "the process exists".
+// requires. Measured on macOS 27.2.1, inside a pod and outside one, the answer
+// is not an error but "sandboxed, denied", so a caller must not read ok as "the
+// process exists".
 func TestProbePolicyOfAGonePid(t *testing.T) {
 	sb, allowed, ok := ProbePolicy(0x7FFFFFFE, PolicyReadMetadata, "/")
 	t.Logf("a pid that does not exist: sandboxed=%v allowed=%v ok=%v", sb, allowed, ok)

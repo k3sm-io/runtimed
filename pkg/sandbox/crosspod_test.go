@@ -128,7 +128,10 @@ func evalPolicy(profile string, ops []string, path string) policyVerdict {
 
 var (
 	opsStat  = []string{"default", "file*", "file-read*", "file-read-metadata"}
+	opsRead  = []string{"default", "file*", "file-read*", "file-read-data"}
 	opsWrite = []string{"default", "file*", "file-write*", "file-write-data"}
+	opsMake  = []string{"default", "file*", "file-write*", "file-write-create"}
+	opsUnlnk = []string{"default", "file*", "file-write*", "file-write-unlink"}
 )
 
 func TestEvalPolicyLastMatchWins(t *testing.T) {
@@ -339,7 +342,7 @@ var crossPodNotAGrant = map[string]string{
 }
 
 // TestCrossPodKindsCoverEveryInput fails when Generate gains an input field
-// that TestNoProfileReachesAnotherPodsDir does not aim at another pod: a new
+// that TestNoProfileNamesAnotherPodsDir does not aim at another pod: a new
 // mount kind must be added there (or to crossPodNotAGrant, with the reason)
 // before it can ship.
 func TestCrossPodKindsCoverEveryInput(t *testing.T) {
@@ -373,13 +376,13 @@ func TestCrossPodKindsCoverEveryInput(t *testing.T) {
 	}
 }
 
-// TestNoProfileReachesAnotherPodsDir is the invariant the descendant sweep's
+// TestNoProfileNamesAnotherPodsDir is the invariant the descendant sweep's
 // identity rests on, over every mount kind: whatever a pod is given, its
-// profile allows a stat of its OWN pod dir, denies a stat of another pod's dir,
-// denies a stat of the reap store root and denies a write to the pods root, in
-// both firmlink spellings. A kind aimed at another pod's tree, the pods root or
+// profile allows a stat of its OWN pod dir, denies a stat, read, write, create
+// and unlink in another pod's dir, denies a stat of the reap store root and
+// denies a write to the pods root, in both firmlink spellings. A kind aimed at another pod's tree, the pods root or
 // an ancestor of it is either refused or rendered with those same answers.
-func TestNoProfileReachesAnotherPodsDir(t *testing.T) {
+func TestNoProfileNamesAnotherPodsDir(t *testing.T) {
 	reapRoot := filepath.Join(crossWork, PodReapSubdir)
 	check := func(t *testing.T, profile string) {
 		t.Helper()
@@ -392,6 +395,11 @@ func TestNoProfileReachesAnotherPodsDir(t *testing.T) {
 			{"a stat of the pod's own dir (the sweep's anchor)", opsStat, crossSelf, verdictAllow},
 			{"a stat of another pod's dir", opsStat, crossOther, verdictDeny},
 			{"a stat of another pod's rootfs", opsStat, crossOtherVol, verdictDeny},
+			{"a read of another pod's dir", opsRead, crossOther, verdictDeny},
+			{"a read in another pod's rootfs", opsRead, crossOtherVol + "/data", verdictDeny},
+			{"a write in another pod's rootfs", opsWrite, crossOtherVol + "/data", verdictDeny},
+			{"a create in another pod's dir", opsMake, crossOther + "/x", verdictDeny},
+			{"an unlink in another pod's rootfs", opsUnlnk, crossOtherVol + "/data", verdictDeny},
 			{"a stat of the reap store root (the stat canary)", opsStat, reapRoot, verdictDeny},
 			{"a write to the pods root (the write canary)", opsWrite, crossPods, verdictDeny},
 		} {
@@ -458,7 +466,7 @@ func TestNoProfileReachesAnotherPodsDir(t *testing.T) {
 // is rendered after the protected denies, so a path that CONTAINS a protected
 // tree would re-open it for read: every pod's dir (the sweep's anchors) and the
 // reap store (its stat canary) among them. The cross-pod test above found
-// Generate accepting the work-dir and /var/lib here (B1872).
+// Generate accepting the work-dir and /var/lib here.
 func TestGenerateRefusesAReadOnlyScopeOverAProtectedTree(t *testing.T) {
 	for _, path := range []string{
 		crossWork, "/private" + crossWork, "/var/lib", "/var", "/private", "/private/var",
