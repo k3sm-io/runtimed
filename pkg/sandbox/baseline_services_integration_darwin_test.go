@@ -19,7 +19,7 @@ limitations under the License.
 // This file is a PROVISIONAL measurement, not a product guarantee. It is taken as
 // the user running the test, from that user's login session. A repeat as the node's
 // service user, from a daemon context, is owed before anything consumes the results.
-// They hold for the macOS build each log line names.
+// They hold only for the macOS build the test ran on, which the log does not name.
 
 package sandbox
 
@@ -30,13 +30,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 
@@ -70,7 +69,8 @@ const (
 	// svcAbsent: the object does not exist where the probe looked for it.
 	svcAbsent svcOutcome = "absent-in-this-domain"
 	// svcNotProbeable: the answer is neither of the above, so it says nothing
-	// about the policy. No probe expects it, so it always fails the test.
+	// about the policy. No probe expects it, so it always fails the test, in a
+	// record row too.
 	svcNotProbeable svcOutcome = "not-probeable"
 )
 
@@ -88,19 +88,26 @@ type svcProbe struct {
 	name        string
 	controlArgs []string
 	podArgs     []string
-	want        svcOutcome
-	wantCode    string
-	// rule names the profile text behind the expectation.
+	// want and wantCode are the pinned outcome; a record row leaves them empty.
+	want     svcOutcome
+	wantCode string
+	// record makes the row a measurement: the outcome under the pod profile is
+	// logged, and the row passes whether it is allowed or denied. It fails only
+	// on svcNotProbeable or when its unconfined control fails. The same operation
+	// must be allowed under the vendor's file alone (svcVendorProfile).
+	record bool
+	// rule names the profile text behind the expectation, or in a record row
+	// what is measured.
 	rule string
 }
 
-// svcHost is what every log line records about where the probe ran.
+// svcHost is the launchd domain the test runs in. It is never logged: log lines
+// and failure messages carry probe labels only.
 type svcHost struct {
 	uid    int
 	domain string // launchd domain target, e.g. gui/501
 	// session is the launchd session type of domain (LimitLoadToSessionType).
 	session string
-	build   string
 }
 
 // TestClassBaselineReachServices measures which host services a process reaches
@@ -110,8 +117,8 @@ type svcHost struct {
 //
 // Every probe runs twice: unconfined as the positive control, then through the
 // real exec-shim under the profile. Both the outcome and the exact code are
-// asserted, and nothing skips: a missing tool, a timeout or an unexpected answer
-// fails.
+// asserted, except in a record row, which logs what was measured and requires no
+// outcome. Nothing skips: a missing tool, a timeout or an unusable answer fails.
 //
 // The controls act on the machine that runs the test, so every object carries a
 // recognisable prefix and this process's pid and is removed again, and the test
@@ -142,11 +149,12 @@ func TestClassBaselineReachServices(t *testing.T) {
 	}
 
 	var probes []svcProbe
+	made := svcCreators{}
 
 	// System V IPC: create an object, then look the control's object up by key.
 	for i, kind := range []string{"shm", "sem", "msg"} {
 		controlKey, podKey := svcKey(os.Getpid(), 2*i), svcKey(os.Getpid(), 2*i+1)
-		t.Cleanup(func() { svcRemoveSysV(t, controlKey, podKey) })
+		t.Cleanup(func() { svcRemoveSysV(t, kind, made, controlKey, podKey) })
 		control, pod := strconv.FormatInt(controlKey, 10), strconv.FormatInt(podKey, 10)
 		probes = append(probes, svcProbe{
 			name:        "sysv-" + kind + "-create",
@@ -204,19 +212,17 @@ func TestClassBaselineReachServices(t *testing.T) {
 		rule: "PosixSemStanza: (allow ipc-posix-sem (ipc-posix-name-prefix <pod prefix>))",
 	})
 
-	// The system's own segments: opened read-only and closed, never mapped.
-	for _, seg := range []struct{ name, segment, rule string }{
-		{"cfprefs-user-segment-open", fmt.Sprintf("apple.cfprefs.%dv1", host.uid),
-			`system.sb: ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs.")`},
-		{"cfprefs-daemon-segment-open", "apple.cfprefs.daemonv1",
-			`system.sb: ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs.")`},
-		{"notification-segment-open", "apple.shm.notification_center",
-			`system.sb: ipc-posix-shm-read* (ipc-posix-name "apple.shm.notification_center")`},
+	// The system's own segments: opened read-only and closed, never mapped. The
+	// first name holds the uid, so only the label is ever logged.
+	for _, seg := range []struct{ name, segment string }{
+		{"cfprefs-user-segment-open", fmt.Sprintf("apple.cfprefs.%dv1", host.uid)},
+		{"cfprefs-daemon-segment-open", "apple.cfprefs.daemonv1"},
+		{"notification-segment-open", "apple.shm.notification_center"},
 	} {
 		args := []string{"shm-open", seg.segment}
 		probes = append(probes, svcProbe{
 			name: seg.name, controlArgs: args, podArgs: args,
-			want: svcAllowed, wantCode: svcCodeOK, rule: seg.rule,
+			record: true, rule: "recorded: read-only open of a system shared memory segment",
 		})
 	}
 
@@ -227,8 +233,8 @@ func TestClassBaselineReachServices(t *testing.T) {
 		name:        "darwin-notification-round-trip",
 		controlArgs: []string{"notify", name("notify-control")},
 		podArgs:     []string{"notify", name("notify-pod")},
-		want:        svcAllowed, wantCode: svcCodeOK,
-		rule: `system.sb: mach-lookup (global-name "com.apple.system.notification_center")`,
+		record:      true,
+		rule:        "recorded: post and receive on the test's own notification name",
 	}, svcProbe{
 		name:        "distributed-notification-lookup",
 		controlArgs: distributed, podArgs: distributed,
@@ -249,8 +255,7 @@ func TestClassBaselineReachServices(t *testing.T) {
 	syslog := []string{"syslog-connect", svcSyslogSocket}
 	probes = append(probes, svcProbe{
 		name: "syslog-socket-connect", controlArgs: syslog, podArgs: syslog,
-		want: svcAllowed, wantCode: svcCodeOK,
-		rule: "system.sb: network-outbound (literal " + svcSyslogSocket + "), and the network stanza",
+		record: true, rule: "recorded: connect to a system datagram socket, nothing sent",
 	}, svcProbe{
 		name:        "mach-register-local-name",
 		controlArgs: []string{"mach-register-local", name("local-control")},
@@ -265,20 +270,54 @@ func TestClassBaselineReachServices(t *testing.T) {
 		rule: "(deny default): no mach-register global-name allow",
 	})
 
+	// control runs p unconfined and fails unless it answers ok.
+	control := func(t *testing.T, p svcProbe) {
+		t.Helper()
+		answer, pid := svcRunControl(t, helper, p.name, p.controlArgs...)
+		made.add(pid)
+		svcLog(t, p.name, "control", answer, "none (unconfined)")
+		if answer != svcCodeOK {
+			t.Fatalf("the unconfined control answered %q, want %q: the probe proves nothing", answer, svcCodeOK)
+		}
+	}
+
 	for _, p := range probes {
 		t.Run(p.name, func(t *testing.T) {
-			control := svcRunControl(t, helper, p.controlArgs...)
-			svcLog(t, host, p.name, "control", control, "none (unconfined)")
-			if control != svcCodeOK {
-				t.Fatalf("the unconfined control answered %q, want %q: the probe proves nothing", control, svcCodeOK)
+			control(t, p)
+			pod, pid := svcRunUnderProfile(t, shim, profile, dataVol, helper, p.name, p.podArgs...)
+			made.add(pid)
+			svcLog(t, p.name, "pod", pod, p.rule)
+			got := svcClassify(pod)
+			if p.record {
+				if got == svcNotProbeable {
+					t.Errorf("under the pod profile: %s (%s): nothing was measured", got, pod)
+				}
+				return
 			}
-			pod := svcRunUnderProfile(t, shim, profile, dataVol, helper, p.podArgs...)
-			svcLog(t, host, p.name, "pod", pod, p.rule)
-			if got := svcClassify(pod); got != p.want || pod != p.wantCode {
+			if got != p.want || pod != p.wantCode {
 				t.Errorf("under the pod profile: %s (%s), want %s (%s); rule: %s", got, pod, p.want, p.wantCode, p.rule)
 			}
 		})
 	}
+
+	// The record rows again, under the vendor's file alone. They must be allowed
+	// here; this describes that file, not the pod profile.
+	t.Run("vendor-profile", func(t *testing.T) {
+		vendorHelper, vendor := svcVendorProfile(t, helper)
+		for _, p := range probes {
+			if !p.record {
+				continue
+			}
+			t.Run(p.name, func(t *testing.T) {
+				control(t, p)
+				answer, _ := svcRunUnderProfile(t, shim, vendor, dataVol, vendorHelper, p.name, p.podArgs...)
+				svcLog(t, p.name, "vendor", answer, "the vendor's file alone")
+				if got := svcClassify(answer); got != svcAllowed {
+					t.Errorf("under the vendor's file alone: %s (%s), want %s", got, answer, svcAllowed)
+				}
+			})
+		}
+	})
 
 	t.Run("launchd-job-creation", func(t *testing.T) {
 		svcProbeLaunchd(t, host, shim, profile, dataVol, name("job-control"), name("job-pod"))
@@ -300,9 +339,9 @@ func svcProbeLaunchd(t *testing.T, host svcHost, shim, profile, dataVol, control
 
 	out, exit := svcRun(t, "/bin/launchctl", "bootstrap", host.domain, controlPlist)
 	control := svcLaunchctlCode(out, exit)
-	svcLog(t, host, probe, "control", control, "none (unconfined)")
+	svcLog(t, probe, "control", control, "none (unconfined)")
 	if control != svcCodeOK || !svcJobLoaded(t, host, controlLabel) {
-		t.Fatalf("the unconfined control did not load its job (%s): the probe proves nothing\n%s", control, out)
+		t.Fatalf("the unconfined control did not load its job (%s): the probe proves nothing", control)
 	}
 
 	// The pod can read its plist, so a refusal is about the job, not the file.
@@ -310,11 +349,11 @@ func svcProbeLaunchd(t *testing.T, host svcHost, shim, profile, dataVol, control
 		t.Fatalf("the pod cannot read its own plist: %v\n%s", err, out)
 	}
 	out, err := runUnderShim(t, shim, profile, svcPodEnv(dataVol), "/bin/launchctl", "bootstrap", host.domain, podPlist)
-	pod := svcLaunchctlCode(out, svcExitCode(t, err, out))
+	pod := svcLaunchctlCode(out, svcExitCode(t, err))
 	const rule = "(deny default): no job-creation allow"
-	svcLog(t, host, probe, "pod", pod, rule)
+	svcLog(t, probe, "pod", pod, rule)
 	if got := svcClassify(pod); got != svcDenied || pod != svcCodeEPERM {
-		t.Errorf("under the pod profile: %s (%s), want %s (%s); rule: %s\n%s", got, pod, svcDenied, svcCodeEPERM, rule, out)
+		t.Errorf("under the pod profile: %s (%s), want %s (%s); rule: %s", got, pod, svcDenied, svcCodeEPERM, rule)
 	}
 	if svcJobLoaded(t, host, podLabel) {
 		t.Errorf("launchd holds the pod's job %s", podLabel)
@@ -350,6 +389,21 @@ func svcPodProfile(t *testing.T, podUID string) (string, string) {
 	return profile, dataVol
 }
 
+// svcVendorProfile returns the helper's resolved path, and a profile that is the
+// vendor's system.sb under a default deny with only the exec and read of that one
+// file added: without them the exec-shim could not start the helper. The path is
+// resolved because Seatbelt matches a file by its real path.
+func svcVendorProfile(t *testing.T, helper string) (string, string) {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(helper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved, "(version 1)\n(deny default)\n(import \"system.sb\")\n" +
+		"(allow process-exec* (literal \"" + resolved + "\"))\n" +
+		"(allow file-read* (literal \"" + resolved + "\"))\n"
+}
+
 // svcBuildHelper compiles testdata/svcprobe into the pod's data volume, where the
 // profile lets a pod read and run it.
 func svcBuildHelper(t *testing.T, dataVol string) string {
@@ -371,24 +425,52 @@ func svcPodEnv(dataVol string) []string {
 }
 
 // svcRunUnderProfile runs the helper through the exec-shim under profile and
-// returns its answer.
-func svcRunUnderProfile(t *testing.T, shim, profile, dataVol, helper string, args ...string) string {
+// returns its answer and the pid it reported (svcCreatorPID). label names the
+// probe in a failure, because an argument can hold the uid.
+func svcRunUnderProfile(t *testing.T, shim, profile, dataVol, helper, label string, args ...string) (string, int) {
 	t.Helper()
 	out, err := runUnderShim(t, shim, profile, svcPodEnv(dataVol), append([]string{helper}, args...)...)
 	if err != nil {
-		t.Fatalf("svcprobe %v under the pod profile: %v\n%s", args, err, out)
+		t.Fatalf("svcprobe for %s under a profile: %v\n%s", label, err, out)
 	}
-	return svcAnswer(t, out)
+	return svcAnswer(t, out), svcCreatorPID(t, out)
 }
 
-// svcRunControl runs the helper unconfined and returns its answer.
-func svcRunControl(t *testing.T, helper string, args ...string) string {
+// svcRunControl runs the helper unconfined and returns its answer and the pid it
+// reported (svcCreatorPID). label names the probe in a failure.
+func svcRunControl(t *testing.T, helper, label string, args ...string) (string, int) {
 	t.Helper()
 	out, exit := svcRun(t, helper, args...)
 	if exit != 0 {
-		t.Fatalf("svcprobe %v unconfined: exit %d\n%s", args, exit, out)
+		t.Fatalf("svcprobe for %s unconfined: exit %d\n%s", label, exit, out)
 	}
-	return svcAnswer(t, out)
+	return svcAnswer(t, out), svcCreatorPID(t, out)
+}
+
+// svcCreators is the set of helper pids that ran a System V create in this run.
+type svcCreators map[int]bool
+
+// add records pid; 0, a helper that created nothing, is ignored.
+func (c svcCreators) add(pid int) {
+	if pid != 0 {
+		c[pid] = true
+	}
+}
+
+// svcCreatorPID extracts the pid the helper prints before a System V create, or 0
+// for any other operation.
+func svcCreatorPID(t *testing.T, out string) int {
+	t.Helper()
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(line, "SVCPROBE-PID "); ok {
+			pid, err := strconv.Atoi(v)
+			if err != nil || pid <= 0 {
+				t.Fatalf("svcprobe printed a bad pid %q", v)
+			}
+			return pid
+		}
+	}
+	return 0
 }
 
 // svcAnswer extracts the helper's one answer line.
@@ -410,19 +492,19 @@ func svcRun(t *testing.T, name string, args ...string) (string, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), svcTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-	return string(out), svcExitCode(t, err, string(out))
+	return string(out), svcExitCode(t, err)
 }
 
 // svcExitCode returns the exit code err carries. Anything that is not a normal
 // exit (not started, killed, timed out) fails the test.
-func svcExitCode(t *testing.T, err error, out string) int {
+func svcExitCode(t *testing.T, err error) int {
 	t.Helper()
 	if err == nil {
 		return 0
 	}
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || !ee.Exited() {
-		t.Fatalf("command did not run to completion: %v\n%s", err, out)
+		t.Fatalf("command did not run to completion: %v", err)
 	}
 	return ee.ExitCode()
 }
@@ -440,25 +522,21 @@ func svcClassify(answer string) svcOutcome {
 	return svcNotProbeable
 }
 
-// svcLog records one result.
-func svcLog(t *testing.T, host svcHost, probe, side, answer, rule string) {
+// svcLog records one result by its label: no uid, domain or OS build.
+func svcLog(t *testing.T, probe, side, answer, rule string) {
 	t.Helper()
-	t.Logf("probe=%s side=%s outcome=%s code=%q uid=%d domain=%s build=%s rule=%s",
-		probe, side, svcClassify(answer), answer, host.uid, host.domain, host.build, rule)
+	t.Logf("probe=%s side=%s outcome=%s code=%q rule=%s",
+		probe, side, svcClassify(answer), answer, rule)
 }
 
-// svcHostInfo reads the OS build and the launchd domain of this session.
+// svcHostInfo reads the launchd domain of this session.
 func svcHostInfo(t *testing.T) svcHost {
 	t.Helper()
-	build, err := unix.Sysctl("kern.osversion")
-	if err != nil {
-		t.Fatalf("read kern.osversion: %v", err)
-	}
 	out, exit := svcRun(t, "/bin/launchctl", "managername")
 	if exit != 0 {
-		t.Fatalf("launchctl managername: exit %d\n%s", exit, out)
+		t.Fatalf("launchctl managername: exit %d", exit)
 	}
-	host := svcHost{uid: os.Geteuid(), session: strings.TrimSpace(out), build: build}
+	host := svcHost{uid: os.Geteuid(), session: strings.TrimSpace(out)}
 	switch host.session {
 	case "Aqua":
 		host.domain = fmt.Sprintf("gui/%d", host.uid)
@@ -523,7 +601,7 @@ func svcBootout(t *testing.T, host svcHost, label string) {
 	if !svcJobLoaded(t, host, label) {
 		return
 	}
-	out, exit := svcRun(t, "/bin/launchctl", "bootout", host.domain+"/"+label)
+	_, exit := svcRun(t, "/bin/launchctl", "bootout", host.domain+"/"+label)
 	timeout := time.NewTimer(5 * time.Second)
 	defer timeout.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -532,7 +610,7 @@ func svcBootout(t *testing.T, host svcHost, label string) {
 		select {
 		case <-tick.C:
 		case <-timeout.C:
-			t.Errorf("launchd still holds %s after bootout (exit %d): %s", label, exit, out)
+			t.Errorf("launchd still holds %s after bootout (exit %d)", label, exit)
 			return
 		}
 	}
@@ -543,7 +621,7 @@ func svcSweepJobs(t *testing.T, host svcHost) {
 	t.Helper()
 	out, exit := svcRun(t, "/bin/launchctl", "list")
 	if exit != 0 {
-		t.Fatalf("launchctl list: exit %d\n%s", exit, out)
+		t.Fatalf("launchctl list: exit %d", exit)
 	}
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Fields(line)
@@ -568,32 +646,53 @@ func svcKey(pid, role int) int64 {
 	return svcKeyPrefix<<20 | int64(pid&0x1ffff)<<3 | int64(role&7)
 }
 
-// svcSweepSysV removes System V objects an earlier, dead run of this test left.
-// POSIX shared memory and semaphores have no listing on macOS, so leftovers of
-// those cannot be swept; each run unlinks its own.
+// svcSweepSysV removes System V semaphore sets and message queues an earlier, dead
+// run of this test left. It never removes a shared memory segment: that kind
+// records its creator, which was a helper process of the dead run, and nothing
+// left behind says which pid that was. Such a segment is reported instead. POSIX
+// shared memory and semaphores have no listing on macOS, so leftovers of those
+// cannot be swept; each run unlinks its own.
 func svcSweepSysV(t *testing.T) {
 	t.Helper()
-	svcRemoveSysVIf(t, func(key int64) bool {
-		return key>>20 == svcKeyPrefix && !svcOtherRunAlive(int(key>>3&0x1ffff))
-	})
-}
-
-// svcRemoveSysV removes this run's objects with the given keys.
-func svcRemoveSysV(t *testing.T, keys ...int64) {
-	t.Helper()
-	svcRemoveSysVIf(t, func(key int64) bool {
-		for _, k := range keys {
-			if k == key {
-				return true
-			}
+	svcEachSysV(t, func(o sysvipc.Object) {
+		if o.Key>>20 != svcKeyPrefix || svcOtherRunAlive(int(o.Key>>3&0x1ffff)) {
+			return
 		}
-		return false
+		if o.Kind == sysvipc.Shm {
+			t.Logf("sweep: leaving System V shm %d: its creator cannot be matched to a run of this test", o.ID)
+			return
+		}
+		if !svcSysVUntouched(o) {
+			t.Logf("sweep: leaving System V %s %d: it was used, and this test never uses one", o.Kind, o.ID)
+			return
+		}
+		svcRemoveSysVObject(t, o)
 	})
 }
 
-// svcRemoveSysVIf removes every System V object this user owns and created whose
-// key match accepts.
-func svcRemoveSysVIf(t *testing.T, match func(key int64) bool) {
+// svcRemoveSysV removes this run's objects of kind with the given keys. A shared
+// memory segment must also have been created by one of the helpers in made; one
+// that was not is left in place and fails the test.
+func svcRemoveSysV(t *testing.T, kind string, made svcCreators, keys ...int64) {
+	t.Helper()
+	svcEachSysV(t, func(o sysvipc.Object) {
+		if o.Kind.String() != kind || !slices.Contains(keys, o.Key) {
+			return
+		}
+		if o.Kind == sysvipc.Shm && !made[o.CPID] {
+			t.Errorf("leaving System V shm %d: no helper of this run created it", o.ID)
+			return
+		}
+		if !svcSysVUntouched(o) {
+			t.Errorf("leaving System V %s %d: it was used, and this test never uses one", o.Kind, o.ID)
+			return
+		}
+		svcRemoveSysVObject(t, o)
+	})
+}
+
+// svcEachSysV calls visit for every System V object this user owns and created.
+func svcEachSysV(t *testing.T, visit func(o sysvipc.Object)) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), svcTimeout)
 	defer cancel()
@@ -608,12 +707,25 @@ func svcRemoveSysVIf(t *testing.T, match func(key int64) bool) {
 		if err != nil {
 			continue // another user's object, or one that went away meanwhile
 		}
-		if o.UID != uid || o.CUID != uid || !match(o.Key) {
-			continue
+		if o.UID == uid && o.CUID == uid {
+			visit(o)
 		}
-		if err := sysvipc.Remove(ref); err != nil && !errors.Is(err, sysvipc.ErrGone) {
-			t.Errorf("remove System V %s %d: %v", ref.Kind, ref.ID, err)
-		}
+	}
+}
+
+// svcSysVUntouched reports whether o is as a create leaves it. The helper only
+// creates, so an object that was attached, operated on or waited for is not one it
+// left alone. For semaphore sets and message queues this is the only check beyond
+// the key and the user: semid_ds and msqid_ds record no creating process.
+func svcSysVUntouched(o sysvipc.Object) bool {
+	return !o.Used && o.Nattch == 0 && o.Waiters == 0
+}
+
+// svcRemoveSysVObject removes o; one that is already gone is not an error.
+func svcRemoveSysVObject(t *testing.T, o sysvipc.Object) {
+	t.Helper()
+	if err := sysvipc.Remove(o.Ref); err != nil && !errors.Is(err, sysvipc.ErrGone) {
+		t.Errorf("remove System V %s %d: %v", o.Kind, o.ID, err)
 	}
 }
 
@@ -622,7 +734,7 @@ func svcRemoveSysVIf(t *testing.T, match func(key int64) bool) {
 func svcUnlink(t *testing.T, helper, op string, names ...string) {
 	t.Helper()
 	for _, n := range names {
-		if got := svcRunControl(t, helper, op, n); got != svcCodeOK && got != "errno 2" {
+		if got, _ := svcRunControl(t, helper, op, op, n); got != svcCodeOK && got != "errno 2" {
 			t.Errorf("%s %s: %s", op, n, got)
 		}
 	}

@@ -23,6 +23,9 @@ limitations under the License.
  *   SVCPROBE <errno|kern|ioreturn|notify> <decimal code>
  *   SVCPROBE none <what was not found>
  *
+ * Before a System V create it also prints "SVCPROBE-PID <its own pid>", which is
+ * the creator the kernel records for a shared memory segment.
+ *
  * It exits 0 whenever it printed a line, and 2 on a usage or setup error.
  *
  * What it does to the host is limited on purpose: a shared memory segment is
@@ -208,6 +211,7 @@ static int mach_register(const char *arg, int per_pid) {
 
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "sysv-create") == 0) {
+        printf("SVCPROBE-PID %d\n", (int)getpid());
         return sysv(argv[2], argv[3], IPC_CREAT | IPC_EXCL | 0600);
     }
     if (argc == 4 && strcmp(argv[1], "sysv-open") == 0) {
