@@ -123,7 +123,8 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "baselineprobe: bad arguments %q\n", os.Args[1:])
+	// Not the arguments themselves: they can be host addresses.
+	fmt.Fprintf(os.Stderr, "baselineprobe: bad arguments (%d given)\n", len(os.Args)-1)
 	os.Exit(2)
 }
 

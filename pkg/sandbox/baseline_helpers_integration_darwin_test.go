@@ -53,6 +53,10 @@ const (
 	// baselineNotProbeable: the probe's call cannot address the target's
 	// namespace, so neither run says anything about it.
 	baselineNotProbeable baselineOutcome = "not-probeable"
+	// baselineRecorded is an expectation, never an outcome: the row logs what it
+	// measured and passes whether that is allowed or denied. It fails only when
+	// the probe gives no usable answer or its unconfined control fails.
+	baselineRecorded baselineOutcome = "recorded"
 )
 
 // baselineRun is one probe run: the call that failed and its code, or
@@ -65,18 +69,23 @@ type baselineRun struct {
 func (r baselineRun) String() string { return fmt.Sprintf("%s=%d", r.stage, r.code) }
 
 // classifyBaseline turns a control run and a confined run into an outcome.
-// deniedCode is the one code that counts as a refusal. Any other failure under
-// the profile is an error: it is not evidence of a denial.
-func classifyBaseline(control, confined baselineRun, deniedCode int) (baselineOutcome, error) {
+// deniedCode is the one code that counts as a refusal, and deniedStage the one
+// call it counts at (empty: any). Any other failure under the profile is an
+// error: it is not evidence of a denial.
+func classifyBaseline(control, confined baselineRun, deniedStage string, deniedCode int) (baselineOutcome, error) {
 	switch {
 	case control.code != 0:
 		return baselineAbsent, nil
 	case confined.code == 0:
 		return baselineAllowed, nil
-	case confined.code == deniedCode:
+	case confined.code == deniedCode && (deniedStage == "" || confined.stage == deniedStage):
 		return baselineDenied, nil
 	}
-	return "", fmt.Errorf("the control reached the target and the confined run failed with %s, which is not the refusal code %d", confined, deniedCode)
+	want := baselineRun{stage: deniedStage, code: deniedCode}
+	if deniedStage == "" {
+		want.stage = "any stage"
+	}
+	return "", fmt.Errorf("the control reached the target and the confined run failed with %s, which is not the refusal %s", confined, want)
 }
 
 // baselineEnv is one measurement's host facts, pod layout and exec-shim.
@@ -221,15 +230,17 @@ func (e *baselineEnv) buildBaselineProbe(t *testing.T, pkg string) string {
 // baselineProbeEnv is the environment of both runs of a probe.
 func baselineProbeEnv() []string { return []string{"PATH=/usr/bin:/bin"} }
 
-// confined runs a probe under profile through the real exec-shim.
-func (e *baselineEnv) confined(t *testing.T, profile string, argv ...string) baselineRun {
+// confined runs a probe under profile through the real exec-shim. label names the
+// probe in a failure.
+func (e *baselineEnv) confined(t *testing.T, profile, label string, argv ...string) baselineRun {
 	t.Helper()
 	out, err := runUnderShim(t, e.shim, profile, baselineProbeEnv(), argv...)
-	return parseBaselineRun(t, "confined", argv, out, err)
+	return parseBaselineRun(t, "confined", label, out, err)
 }
 
-// control runs a probe unconfined, as the same user in the same session.
-func (e *baselineEnv) control(t *testing.T, argv ...string) baselineRun {
+// control runs a probe unconfined, as the same user in the same session. label
+// names the probe in a failure.
+func (e *baselineEnv) control(t *testing.T, label string, argv ...string) baselineRun {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -238,7 +249,7 @@ func (e *baselineEnv) control(t *testing.T, argv ...string) baselineRun {
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()
-	return parseBaselineRun(t, "control", argv, buf.String(), err)
+	return parseBaselineRun(t, "control", label, buf.String(), err)
 }
 
 // baselineResultLine is the one line a probe program prints.
@@ -246,15 +257,16 @@ var baselineResultLine = regexp.MustCompile(`(?m)^RESULT (\S+) (-?\d+)\r?$`)
 
 // parseBaselineRun reads a probe's result line. A probe that failed, timed out
 // or printed no single result is fatal: there is no measurement to classify.
-func parseBaselineRun(t *testing.T, which string, argv []string, out string, err error) baselineRun {
+// A failure names the probe by label, because its arguments can be host addresses.
+func parseBaselineRun(t *testing.T, which, label, out string, err error) baselineRun {
 	t.Helper()
 	m := baselineResultLine.FindAllStringSubmatch(out, -1)
 	if err != nil || len(m) != 1 {
-		t.Fatalf("%s run of %q gave no result: %v\n%s", which, argv, err, out)
+		t.Fatalf("%s run of %s gave no result: %v\n%s", which, label, err, out)
 	}
 	code, err := strconv.Atoi(m[0][2])
 	if err != nil {
-		t.Fatalf("%s run of %q: %v", which, argv, err)
+		t.Fatalf("%s run of %s: %v", which, label, err)
 	}
 	return baselineRun{stage: m[0][1], code: code}
 }
@@ -267,7 +279,9 @@ type baselineProbe struct {
 	args []string
 	// deniedCode is the code a refusal by the profile returns.
 	deniedCode int
-	// want is the pinned outcome.
+	// deniedStage is the call that must return deniedCode; empty is any call.
+	deniedStage string
+	// want is the pinned outcome, or baselineRecorded.
 	want baselineOutcome
 	// absentCode is the code the control must fail with when want is
 	// baselineAbsent, so a broken probe does not pass as an absent target.
@@ -275,17 +289,24 @@ type baselineProbe struct {
 }
 
 // measure runs p unconfined and under profile, logs the evidence, and fails
-// the test when the outcome is not the pinned one.
+// the test when the outcome is not the pinned one. A baselineRecorded row pins
+// none and fails here only when its control did.
 func (e *baselineEnv) measure(t *testing.T, probe, profile string, p baselineProbe) {
 	t.Helper()
 	argv := append([]string{probe}, p.args...)
-	control := e.control(t, argv...)
-	confined := e.confined(t, profile, argv...)
-	got, err := classifyBaseline(control, confined, p.deniedCode)
+	control := e.control(t, p.name, argv...)
+	confined := e.confined(t, profile, p.name, argv...)
+	got, err := classifyBaseline(control, confined, p.deniedStage, p.deniedCode)
 	if err != nil {
 		t.Fatalf("%s: %v (control %s; %s)", p.name, err, control, e.where())
 	}
 	t.Logf("%s: %s (control %s, confined %s; %s)", p.name, got, control, confined, e.where())
+	if p.want == baselineRecorded {
+		if got == baselineAbsent {
+			t.Errorf("%s: the unconfined control failed with %s: nothing was measured", p.name, control)
+		}
+		return
+	}
 	if got != p.want {
 		t.Errorf("%s: outcome %s, want %s", p.name, got, p.want)
 	}

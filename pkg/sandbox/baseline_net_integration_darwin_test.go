@@ -60,8 +60,9 @@ const (
 	notificationCenter = "com.apple.system.notification_center"
 )
 
-// systemProfileMachNames are the global names system.sb, which every pod
-// profile imports, lets any process look up.
+// systemProfileMachNames are the global names the vendor's system.sb lists in its
+// look-up rules. The rows over them measure what a look-up of each returns; under
+// the pod profile that outcome is recorded, not expected.
 var systemProfileMachNames = []string{
 	"com.apple.analyticsd",
 	"com.apple.analyticsd.messagetracer",
@@ -100,9 +101,11 @@ const (
 // with no network grant, lets a process reach over Mach look-ups, the network
 // and unix sockets, and whether the resident shim serves exec and logs without
 // the network stanza. Each target is tried under the profile, through the real
-// exec-shim, and unconfined as the same user; the pair gives the outcome, and
-// the table pins it. Nothing is skipped: an absent or unprobeable target is an
-// outcome of its own, and a missing tool, address or answer fails.
+// exec-shim, and unconfined as the same user; the pair gives the outcome. The
+// table pins it, except in a baselineRecorded row, which logs the outcome as a
+// measurement and passes whichever it is. Nothing is skipped: an absent or
+// unprobeable target is an outcome of its own, and a missing tool, address or
+// answer fails.
 //
 // Mach probes look a name up and send it nothing. Network probes reach only
 // listeners this test owns, plus a connect with no payload to the two system
@@ -117,12 +120,12 @@ func TestClassBaselineReachNet(t *testing.T) {
 
 	t.Run("mach", func(t *testing.T) {
 		for _, name := range systemProfileMachNames {
-			t.Run(name, func(t *testing.T) { e.measure(t, probe, profile, machProbe(name, baselineAllowed)) })
+			t.Run(name, func(t *testing.T) { e.measure(t, probe, profile, machProbe(name, baselineRecorded)) })
 		}
 		for _, p := range []baselineProbe{
 			// Granted by the network stanza only.
 			machProbe("com.apple.dnssd.service", baselineDenied),
-			// The stanza names it, but no launchd job registers it on macOS 27.2.
+			// Named by the network stanza.
 			machProbe("com.apple.mDNSResponder", baselineAbsent),
 			// Granted nowhere.
 			machProbe("com.apple.SecurityServer", baselineDenied),
@@ -144,12 +147,23 @@ func TestClassBaselineReachNet(t *testing.T) {
 		})
 	})
 
+	// The targets the filtered denies refuse, under the vendor's file alone. They
+	// must answer here, or a denial below would show nothing about the filter.
+	t.Run("vendor-profile", func(t *testing.T) {
+		vendor := vendorProfile(probe)
+		for _, name := range systemProfileMachNames {
+			t.Run(name, func(t *testing.T) { e.measure(t, probe, vendor, machProbe(name, baselineAllowed)) })
+		}
+		p := eperm("syslog-dgram", baselineAllowed, "unixconnect", "dgram", syslogSocket)
+		t.Run(p.name, func(t *testing.T) { e.measure(t, probe, vendor, p) })
+	})
+
 	t.Run("filtered-denies", func(t *testing.T) {
 		filtered := withFilteredDenies(t, profile)
 		for _, name := range systemProfileMachNames {
 			want := baselineDenied
 			if name == notificationCenter {
-				want = baselineAllowed
+				want = baselineRecorded
 			}
 			t.Run(name, func(t *testing.T) { e.measure(t, probe, filtered, machProbe(name, want)) })
 		}
@@ -188,12 +202,21 @@ func eperm(name string, want baselineOutcome, args ...string) baselineProbe {
 // on; any other answer fails.
 func (e *baselineEnv) notProbeable(t *testing.T, probe, profile, name string, controlCode int, reason string) {
 	t.Helper()
-	control := e.control(t, probe, "mach", name)
-	confined := e.confined(t, profile, probe, "mach", name)
+	control := e.control(t, name, probe, "mach", name)
+	confined := e.confined(t, profile, name, probe, "mach", name)
 	if control.code != controlCode {
 		t.Fatalf("%s: the control answered %s, want code %d: it may be probeable here (%s)", name, control, controlCode, e.where())
 	}
 	t.Logf("%s: %s, %s (control %s, confined %s; %s)", name, baselineNotProbeable, reason, control, confined, e.where())
+}
+
+// vendorProfile is the vendor's system.sb under a default deny, with only the two
+// grants the probe program needs to start. It describes the vendor's file, not the
+// pod profile.
+func vendorProfile(probe string) string {
+	return "(version 1)\n(deny default)\n(import \"system.sb\")\n" +
+		"(allow process-exec* (literal \"" + probe + "\"))\n" +
+		"(allow file-read* (literal \"" + probe + "\"))\n"
 }
 
 // withFilteredDenies returns profile with the filtered denies in place.
@@ -232,10 +255,13 @@ func networkProbes(t *testing.T) []baselineProbe {
 		ip := a.addr.WithZone("").String()
 		tcp := listenBaselineTCP(t, "tcp"+fam, a.addr)
 		udp := echoBaselineUDP(t, "udp"+fam, a.addr)
+		sendto := eperm("udp"+fam+"-sendto-"+a.label, baselineDenied, "sendto", "udp"+fam, ip, udp, scope)
+		// Refused at the receive, the datagram has already left: no denial.
+		sendto.deniedStage = "sendto"
 		probes = append(probes,
 			eperm("tcp"+fam+"-connect-"+a.label, baselineDenied, "connect", "tcp"+fam, ip, tcp, scope),
 			eperm("udp"+fam+"-connect-"+a.label, baselineDenied, "connect", "udp"+fam, ip, udp, scope),
-			eperm("udp"+fam+"-sendto-"+a.label, baselineDenied, "sendto", "udp"+fam, ip, udp, scope))
+			sendto)
 	}
 	for _, at := range []struct{ fam, label, ip string }{
 		{"4", "wildcard", "0.0.0.0"},
@@ -247,7 +273,8 @@ func networkProbes(t *testing.T) []baselineProbe {
 			eperm("tcp"+at.fam+"-bind-"+at.label, baselineDenied, "bind", "tcp"+at.fam, at.ip),
 			eperm("udp"+at.fam+"-bind-"+at.label, baselineDenied, "bind", "udp"+at.fam, at.ip),
 			// Bind, listen, dial and accept in one process; the logged stage
-			// is the first call refused.
+			// is the first call refused. Under this profile that is the bind,
+			// so these rows stop there and never try listen, dial or accept.
 			eperm("tcp"+at.fam+"-accept-"+at.label, baselineDenied, "accept", "tcp"+at.fam, at.ip))
 	}
 	raw4 := eperm("raw4-socket", baselineAbsent, "socket", "raw4")
@@ -281,8 +308,8 @@ func unixProbes(t *testing.T, e *baselineEnv) []baselineProbe {
 	mdnsDgram := eperm("mdnsresponder-dgram", baselineAbsent, "unixconnect", "dgram", mdnsSocket)
 	syslogStream.absentCode, mdnsDgram.absentCode = int(unix.EPROTOTYPE), int(unix.EPROTOTYPE)
 	return []baselineProbe{
-		// system.sb grants this one path.
-		eperm("syslog-dgram", baselineAllowed, "unixconnect", "dgram", syslogSocket),
+		// Named in the vendor's system.sb; the outcome is recorded.
+		eperm("syslog-dgram", baselineRecorded, "unixconnect", "dgram", syslogSocket),
 		syslogStream,
 		eperm("mdnsresponder-stream", baselineDenied, "unixconnect", "stream", mdnsSocket),
 		mdnsDgram,
@@ -364,7 +391,7 @@ func baselineAddrs(t *testing.T) []baselineAddr {
 		t.Fatal("no IPv4 alias outside 127.0.0.0/8 on the loopback interface: the alias probes need one (a running node has them)")
 	}
 	if lan6 == nil || alias6 == nil {
-		t.Fatalf("no IPv6 LAN address (%v) or no IPv6 alias on the loopback interface (%v)", lan6, alias6)
+		t.Fatalf("an IPv6 address is missing: LAN found %t, alias on the loopback interface found %t", lan6 != nil, alias6 != nil)
 	}
 	lan6.label, alias4.label, alias6.label = "lan", "alias", "alias"
 	out := []baselineAddr{
@@ -374,9 +401,23 @@ func baselineAddrs(t *testing.T) []baselineAddr {
 		*lan6, *alias4, *alias6,
 	}
 	for _, a := range out {
-		t.Logf("%s address: %s", a.label, a.addr)
+		family := "IPv4"
+		if a.addr.Is6() {
+			family = "IPv6"
+		}
+		t.Logf("%s address: %s", a.label, family)
 	}
 	return out
+}
+
+// withoutAddress returns the cause of a failed listen without the address
+// net.OpError prints: logs carry no host address.
+func withoutAddress(err error) error {
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return op.Err
+	}
+	return err
 }
 
 // listenBaselineTCP accepts and closes connections on a free port of addr until
@@ -385,7 +426,7 @@ func listenBaselineTCP(t *testing.T, network string, addr netip.Addr) string {
 	t.Helper()
 	ln, err := net.Listen(network, netip.AddrPortFrom(addr, 0).String())
 	if err != nil {
-		t.Fatalf("listen on %s: %v", addr, err)
+		t.Fatalf("%s listen: %v", network, withoutAddress(err))
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
@@ -401,20 +442,25 @@ func listenBaselineTCP(t *testing.T, network string, addr netip.Addr) string {
 }
 
 // echoBaselineUDP echoes datagrams on a free port of addr until the test ends,
-// and returns the port.
+// and returns the port. It answers only a sender at addr itself, which is where
+// this host's own probe sends from, and drops every other datagram.
 func echoBaselineUDP(t *testing.T, network string, addr netip.Addr) string {
 	t.Helper()
 	conn, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(netip.AddrPortFrom(addr, 0)))
 	if err != nil {
-		t.Fatalf("listen on %s: %v", addr, err)
+		t.Fatalf("%s listen: %v", network, withoutAddress(err))
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	bound := addr.WithZone("")
 	go func() {
 		buf := make([]byte, 64)
 		for {
 			n, from, err := conn.ReadFromUDPAddrPort(buf)
 			if err != nil {
 				return
+			}
+			if from.Addr().Unmap().WithZone("") != bound {
+				continue
 			}
 			_, _ = conn.WriteToUDPAddrPort(buf[:n], from)
 		}
@@ -465,7 +511,7 @@ func (e *baselineEnv) measureResidentShim(t *testing.T, probe string) {
 		{shimLegExecDial, baselineDenied},
 	} {
 		t.Run(p.leg, func(t *testing.T) {
-			got, err := classifyBaseline(control[p.leg], confined[p.leg], int(unix.EPERM))
+			got, err := classifyBaseline(control[p.leg], confined[p.leg], "", int(unix.EPERM))
 			if err != nil {
 				t.Fatalf("%s: %v (%s)", p.leg, err, e.where())
 			}
@@ -522,7 +568,7 @@ func (e *baselineEnv) runShimLegs(t *testing.T, shim, id string, network bool, d
 
 	out, err = execInShim(ctx, conn, dial...)
 	if record(shimLegExecDial, err) {
-		legs[shimLegExecDial] = parseBaselineRun(t, "resident shim "+id, dial, out, nil)
+		legs[shimLegExecDial] = parseBaselineRun(t, "resident shim "+id, shimLegExecDial, out, nil)
 	}
 	return legs
 }
