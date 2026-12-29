@@ -43,11 +43,12 @@ var ErrQuarantined = errors.New("image: materialized file has com.apple.quaranti
 // and falls back to a byte copy on EXDEV/ENOTSUP; CloneOnly never falls back; a portable byte-copy implementation
 // (ByteCopier) is used off darwin and in unit tests that don't need real CoW.
 //
-// MaterializeTree copies descriptor-relative (into the open parent
+// MaterializeTree copies only descriptor-relative (into the open parent
 // directory, resolving no destination path), through the unexported cloneAt
 // method every Cloner this package ships (ByteCopier, APFSCloner, CloneOnly)
-// has. A Cloner without that method is called with a joined path after its
-// parent was checked, which leaves a race between that check and the copy.
+// has. It refuses a Cloner without that method with ErrPathOnlyCloner: copying
+// by a joined path after the parent was checked would leave a race between that
+// check and the copy.
 type Cloner interface {
 	// Clone copies the regular file src to dst (which must not yet exist). It
 	// reports whether the copy was a real APFS clone (cow) via the bool, so
@@ -89,9 +90,15 @@ func (ByteCopier) cloneAt(src string, dir *os.File, name string) (bool, error) {
 // written through it.
 var ErrDestinationLink = errors.New("image: materialize destination holds a link or non-directory the tree cannot use")
 
+// ErrPathOnlyCloner reports that MaterializeTree was given a Cloner without
+// the descriptor-relative clone method (one defined outside this package).
+// Nothing is created or copied.
+var ErrPathOnlyCloner = errors.New("image: cloner cannot copy relative to a directory descriptor")
+
 // cloneAter is the descriptor-relative half of a Cloner: it copies the regular
 // file src to name inside the open directory dir, resolving no destination
-// path component. Every Cloner this package ships implements it.
+// path component. Every Cloner this package ships implements it, and
+// MaterializeTree refuses a Cloner that does not (ErrPathOnlyCloner).
 type cloneAter interface {
 	cloneAt(src string, dir *os.File, name string) (cow bool, err error)
 }
@@ -149,9 +156,13 @@ type destDir struct {
 // a link is materialized as usual. Paths match without regard to case, as the
 // default APFS volume resolves them.
 //
-// Every file is copied relative to its parent's descriptor, by a Cloner that has
-// the descriptor-relative method.
+// Every file is copied relative to its parent's descriptor. A Cloner that
+// cannot do that fails with ErrPathOnlyCloner before anything is created.
 func MaterializeTree(c Cloner, srcDir, dstDir string, mounted ...string) (cloned int, err error) {
+	at, ok := c.(cloneAter)
+	if !ok {
+		return 0, fmt.Errorf("materialize %s: %T: %w", dstDir, c, ErrPathOnlyCloner)
+	}
 	shadowable := make(map[string]bool, len(mounted))
 	for _, m := range mounted {
 		shadowable[strings.ToLower(strings.TrimPrefix(filepath.Clean("/"+m), "/"))] = true
@@ -278,13 +289,7 @@ func MaterializeTree(c Cloner, srcDir, dstDir string, mounted ...string) (cloned
 					return nil // idempotent, as before: something is there
 				}
 			}
-			var cow bool
-			var cerr error
-			if at, ok := c.(cloneAter); ok {
-				cow, cerr = at.cloneAt(path, parent, name)
-			} else {
-				cow, cerr = c.Clone(path, dst)
-			}
+			cow, cerr := at.cloneAt(path, parent, name)
 			if cerr != nil {
 				return fmt.Errorf("clone %s -> %s: %w", path, dst, cerr)
 			}
