@@ -3171,6 +3171,8 @@ func volumeMountPaths(box *runtimev1.PodBox) []string {
 	return out
 }
 
+var _ mountAwareUnpacker = (*image.Unpacker)(nil)
+
 // materializeImage lands mfst's tree in the pod's rootfs, telling the unpacker
 // where the pod's volumes are mounted when it can take that.
 func (r *Runtime) materializeImage(ctx context.Context, box *runtimev1.PodBox, mfst *runtimev1.ImageManifest, policy image.UnpackPolicy, rootfs string) (*image.MaterializeResult, error) {
