@@ -61,9 +61,9 @@ limitations under the License.
 // class of binary: xcrun ignores DIRHELPER_USER_DIR_SUFFIX and would
 // otherwise try the shared, denied /var/folders tree.
 //
-// Vision text recognition (VNRecognizeTextRequest) does not work in a pod, at
-// either recognition level. Measured with hack/spikes/vision-ocr on macOS 27.2
-// and an M1 Ultra, in pods without allow_gpu:
+// Vision text recognition (VNRecognizeTextRequest) does not work in a pod
+// without allow_gpu, at either recognition level. Measured with
+// hack/spikes/vision-ocr on macOS 27.2.1 and an M1-family Mac:
 //
 //   - The fast level fails at once with "Failed to create CVPixelBuffer". Vision
 //     asks for an IOSurface-backed buffer, and IOSurfaceRootUserClient is opened
