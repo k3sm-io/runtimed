@@ -128,19 +128,34 @@ func (lr linkRig) spawns() int {
 type trackingWaiter struct {
 	*blockingWaiter
 	inFlight atomic.Int64
+	// ended is set by releaseAll, under mu: a wait that starts later returns at
+	// once, because nothing is left to release it.
+	ended bool
 }
 
 func (w *trackingWaiter) WaitExit(ctx context.Context, pid int) (int, int, error) {
 	w.inFlight.Add(1)
 	defer w.inFlight.Add(-1)
+	w.mu.Lock()
+	if w.ended {
+		defer w.mu.Unlock()
+		return w.code, w.sig, nil
+	}
+	// Registered in the same critical section as the check, so releaseAll sees it.
+	if _, ok := w.released[pid]; !ok {
+		w.released[pid] = make(chan struct{})
+	}
+	w.mu.Unlock()
 	return w.blockingWaiter.WaitExit(ctx, pid)
 }
 
-// releaseAll ends every wait not yet released, as the processes' exits would.
+// releaseAll ends every wait not yet released, as the processes' exits would, and
+// every later one: a reaper can reach WaitExit only after the cleanup began.
 // It runs only at cleanup, when no verb can race it into a double release.
 func (w *trackingWaiter) releaseAll() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.ended = true
 	for _, ch := range w.released {
 		select {
 		case <-ch:
