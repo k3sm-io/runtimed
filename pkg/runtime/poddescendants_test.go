@@ -31,6 +31,8 @@ import (
 
 	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
+
+	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
 // policyAnswer is a fake process's Seatbelt policy: whether it is sandboxed,
@@ -785,6 +787,77 @@ func TestSweepSurvivorsAreRecordedForTheNextStart(t *testing.T) {
 		rt.procSession = func(int) (int, bool) { return 0, false }
 		if got := rt.keepDescendantSurvivors(podID, &pod{}, nil, []podMember{{pid: 101, start: 11}}); len(got) != 0 {
 			t.Errorf("keep = %+v, want nothing: the startup reap could never match it", got)
+		}
+	})
+}
+
+// TestPodStopRecordsWhatTheSweepLeavesAlive drives the pod stop itself: a
+// process the descendant sweep cannot kill is in the pod's reap record when
+// the stop has retired every other one.
+func TestPodStopRecordsWhatTheSweepLeavesAlive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const podID = "pod-stop"
+		h := newMixHost()
+		h.immortal = map[int]bool{101: true}
+		rt, _ := sweepRig(t, podID, h, podMix)
+		if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1}); err != nil {
+			t.Fatal(err)
+		}
+		rt.stopHostPod(context.Background(), &pod{box: &runtimev1.PodBox{PodId: podID}}, hostStop{})
+		recs, _, err := rt.listPodProcRecords()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []ReapSurvivor{{Pid: 101, StartUnixNano: 11, Sid: 101}}
+		if len(recs) != 1 || !slices.Equal(recs[0].Survivors, want) {
+			t.Errorf("records after the stop = %+v, want one naming %+v", recs, want)
+		}
+		if got := alive(h, 100, 200, 300, 400, 500); !slices.Equal(got, []int{200, 300, 400, 500}) {
+			t.Errorf("alive after the stop = %v, want every process but the pod's 100", got)
+		}
+	})
+}
+
+// TestStartupReapSweepsByTheMonotonicCutoff drives the startup reap itself: of
+// three processes under a recorded pod's policy, all older than the daemon by
+// the wall clock, the one that started after it by the monotonic clock is
+// spared, and the one that cannot be killed is recorded for the next start.
+func TestStartupReapSweepsByTheMonotonicCutoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const podID = "pod-start"
+		h := &fakeHost{procs: map[int]int64{100: 10, 101: 11, 102: 12}, immortal: map[int]bool{101: true}}
+		rt, _ := sweepRig(t, podID, h, func(podIdentity) map[int]policyAnswer {
+			return map[int]policyAnswer{100: podPolicy, 101: podPolicy, 102: podPolicy}
+		})
+		mono := map[int]uint64{100: 4000, 101: 4001, 102: 6000}
+		rt.startedAtMono = 5000
+		rt.procStartMono = func(pid int) (uint64, bool) {
+			st, ok := mono[pid]
+			return st, ok
+		}
+		// The recorded group itself is gone.
+		rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
+		if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rt.ReapOrphanedPods(); err != nil {
+			t.Fatal(err)
+		}
+		if got := alive(h, 100, 101, 102); !slices.Equal(got, []int{101, 102}) {
+			t.Errorf("alive after the startup reap = %v, want the unkillable 101 and the newer 102", got)
+		}
+		for _, s := range h.signals() {
+			if s.pid == 102 {
+				t.Errorf("signal %v sent to a process that started after the daemon", s)
+			}
+		}
+		recs, _, err := rt.listPodProcRecords()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []ReapSurvivor{{Pid: 101, StartUnixNano: 11, Sid: 101}}
+		if len(recs) != 1 || !slices.Equal(recs[0].Survivors, want) {
+			t.Errorf("records after the startup reap = %+v, want one naming %+v", recs, want)
 		}
 	})
 }
