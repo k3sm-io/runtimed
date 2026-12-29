@@ -27,6 +27,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"k3sm.io/runtimed/pkg/pathsafe"
 )
 
 // QuarantineXattr is the macOS attribute Gatekeeper sets on downloaded files.
@@ -159,9 +161,16 @@ type destDir struct {
 // Every file is copied relative to its parent's descriptor. A Cloner that
 // cannot do that fails with ErrPathOnlyCloner before anything is created.
 func MaterializeTree(c Cloner, srcDir, dstDir string, mounted ...string) (cloned int, err error) {
+	cloned, _, err = materializeTree(c, srcDir, dstDir, mounted)
+	return cloned, err
+}
+
+// materializeTree is MaterializeTree, also reporting the destination directory
+// it held open, so a later step can require that same directory.
+func materializeTree(c Cloner, srcDir, dstDir string, mounted []string) (cloned int, dir os.FileInfo, err error) {
 	at, ok := c.(cloneAter)
 	if !ok {
-		return 0, fmt.Errorf("materialize %s: %T: %w", dstDir, c, ErrPathOnlyCloner)
+		return 0, nil, fmt.Errorf("materialize %s: %T: %w", dstDir, c, ErrPathOnlyCloner)
 	}
 	shadowable := make(map[string]bool, len(mounted))
 	for _, m := range mounted {
@@ -169,34 +178,32 @@ func MaterializeTree(c Cloner, srcDir, dstDir string, mounted ...string) (cloned
 	}
 	srcInfo, err := os.Stat(srcDir)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if err := os.MkdirAll(dstDir, srcInfo.Mode().Perm()|0o100); err != nil {
-		return 0, fmt.Errorf("mkdir %s: %w", dstDir, err)
+		return 0, nil, fmt.Errorf("mkdir %s: %w", dstDir, err)
 	}
-	root, err := os.OpenFile(dstDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		if fi, lerr := os.Lstat(dstDir); lerr == nil && fi.Mode()&fs.ModeSymlink != 0 {
-			err = fmt.Errorf("%w: %w", ErrDestinationLink, err)
-		}
-		return 0, fmt.Errorf("open destination %s: %w", dstDir, err)
-	}
-	stack := []destDir{{rel: ".", f: root}}
 	// inRoot resolves a destination directory link beneath dstDir. It follows
 	// links whose targets stay inside dstDir (a merged-usr lib -> usr/lib one
 	// image shipped and the next image writes through) and refuses any that
 	// leave it (an absolute target, a .. climb, a chain stepping out).
-	inRoot, err := os.OpenRoot(dstDir)
+	inRoot, err := pathsafe.OpenRootNoFollow(dstDir)
 	if err != nil {
-		root.Close()
-		return 0, fmt.Errorf("open destination root %s: %w", dstDir, err)
-	}
-	if err := sameDir(root, inRoot); err != nil {
-		inRoot.Close()
-		root.Close()
-		return 0, fmt.Errorf("open destination root %s: %w", dstDir, err)
+		if errors.Is(err, pathsafe.ErrSymlinkedPath) {
+			err = fmt.Errorf("%w: %w", ErrDestinationLink, err)
+		}
+		return 0, nil, fmt.Errorf("open destination root %s: %w", dstDir, err)
 	}
 	defer inRoot.Close()
+	dir, err = inRoot.Stat(".")
+	if err != nil {
+		return 0, nil, fmt.Errorf("stat destination root %s: %w", dstDir, err)
+	}
+	root, err := inRoot.Open(".")
+	if err != nil {
+		return 0, nil, fmt.Errorf("open destination %s: %w", dstDir, err)
+	}
+	stack := []destDir{{rel: ".", f: root}}
 	defer func() {
 		for _, d := range stack {
 			d.f.Close()
@@ -303,26 +310,9 @@ func MaterializeTree(c Cloner, srcDir, dstDir string, mounted ...string) (cloned
 		}
 	})
 	if walkErr != nil {
-		return cloned, walkErr
+		return cloned, dir, walkErr
 	}
-	return cloned, nil
-}
-
-// sameDir fails with ErrDestinationLink unless root anchors the directory dir
-// holds, so a destination swapped between the two opens is refused.
-func sameDir(dir *os.File, root *os.Root) error {
-	a, err := dir.Stat()
-	if err != nil {
-		return err
-	}
-	b, err := root.Stat(".")
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(a, b) {
-		return fmt.Errorf("%w: destination replaced while opening", ErrDestinationLink)
-	}
-	return nil
+	return cloned, dir, nil
 }
 
 // withFD runs fn with dir's descriptor.
