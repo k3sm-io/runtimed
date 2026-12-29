@@ -524,13 +524,18 @@ func svcBootout(t *testing.T, host svcHost, label string) {
 		return
 	}
 	out, exit := svcRun(t, "/bin/launchctl", "bootout", host.domain+"/"+label)
-	for range 50 {
-		if !svcJobLoaded(t, host, label) {
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for svcJobLoaded(t, host, label) {
+		select {
+		case <-tick.C:
+		case <-timeout.C:
+			t.Errorf("launchd still holds %s after bootout (exit %d): %s", label, exit, out)
 			return
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
-	t.Errorf("launchd still holds %s after bootout (exit %d): %s", label, exit, out)
 }
 
 // svcSweepJobs boots out jobs an earlier, dead run of this test left loaded.
