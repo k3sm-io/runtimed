@@ -130,6 +130,25 @@ limitations under the License.
 // CoW and codesign touch Darwin specifics; the cgo-free Clonefile binding lives
 // behind cowCopy (clonefile_darwin.go) so callers stay platform-agnostic.
 //
+// # Absolute links in a linux-dialect tree
+//
+// A linux-dialect tree may hold symlinks whose targets are absolute or resolve
+// through one ("a -> /", "b -> a/etc"), and those targets name paths in the
+// guest's chroot, never on the host. What holds, and what each part rests on:
+//
+//   - Unpack resolves every entry of every layer inside the tree (os.Root), so a
+//     later layer's file, directory, hard link, whiteout or opaque marker named
+//     through an earlier layer's link is refused rather than applied outside.
+//   - Every READER of the tree (MaterializeTree's source walk, AdHocSignTree and
+//     the tree prune) treats a link as an opaque name (WalkDir, lstat, readlink)
+//     and never opens, stats or deletes through it.
+//   - The dialect is bound into the tree key and checked against the tree's
+//     record on open, so a linux tree is never served to the native spine, whose
+//     pod rootfs has no chroot around it.
+//
+// The destination side is the section below.
+// TestLinuxDialectAbsoluteLinkIsNeverFollowedHostSide gates these points.
+//
 // # The materialize destination
 //
 // MaterializeTree never leaves the destination root: every directory beneath
