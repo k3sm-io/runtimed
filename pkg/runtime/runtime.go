@@ -109,6 +109,15 @@ type Unpacker interface {
 	ImageRunConfig(mfst *runtimev1.ImageManifest) (image.ImageRunConfig, error)
 }
 
+// mountAwareUnpacker is the optional half of Unpacker the host-process spine
+// uses when the pod has volume mounts: mounted names the container paths whose
+// links in dstRootfs are volumes, so the image is not laid over them.
+// image.Unpacker has it. An Unpacker without it materializes with no path
+// named, and a volume link in the image's way is then refused, never followed.
+type mountAwareUnpacker interface {
+	MaterializeTreeUnderMounts(ctx context.Context, mfst *runtimev1.ImageManifest, policy image.UnpackPolicy, dstRootfs string, mounted []string) (*image.MaterializeResult, error)
+}
+
 // Signer ad-hoc signs a pulled binary and gates it against a SignaturePolicy
 // before exec. The image package provides both halves; the Runtime consumes them
 // as one seam (fakeable in tests). gateSignature orders the two correctly per

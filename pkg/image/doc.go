@@ -130,6 +130,21 @@ limitations under the License.
 // CoW and codesign touch Darwin specifics; the cgo-free Clonefile binding lives
 // behind cowCopy (clonefile_darwin.go) so callers stay platform-agnostic.
 //
+// # The materialize destination
+//
+// MaterializeTree never leaves the destination root: every directory beneath
+// it is opened and every entry created relative to its parent's descriptor. A
+// link where the tree needs a directory is followed only while it resolves
+// inside the root (os.Root), so images composed into one pod rootfs still
+// compose. A directory link that would leave the root fails with
+// ErrDestinationLink, as does a destination that is itself a link. Where the tree
+// lands a file, an existing entry is kept and never opened through, except that a
+// link leaving the root, or dangling, is refused the same way. A link at
+// a path the caller names as a volume mount shadows the image: that part of the
+// tree is skipped and nothing is written through the link.
+// The destination directory itself is the caller's anchor and is opened by
+// path. TestMaterializeTreeNeverWritesThroughADestinationLink gates this.
+//
 // # The CAS verification ceiling
 //
 // Cache.CommitBlob is the one place the content-addressed store checks that the

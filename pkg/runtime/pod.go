@@ -3135,6 +3135,35 @@ type resolvedBinary struct {
 	pulled bool
 }
 
+// volumeMountPaths lists where the pod's containers mount volumes, inside the
+// one rootfs they share. Persistent volumes, image volumes and the aliases of a
+// volume mounted twice are links there, placed before any image is materialized,
+// so the materialize skips them instead of writing through them. A persistent
+// volume's link sits at mount path plus sub path, so both forms are listed.
+func volumeMountPaths(box *runtimev1.PodBox) []string {
+	var out []string
+	for _, cs := range [][]*runtimev1.Container{box.GetInitContainers(), box.GetContainers()} {
+		for _, c := range cs {
+			for _, vm := range c.GetVolumeMounts() {
+				out = append(out, vm.GetMountPath())
+				if sub := vm.GetSubPath(); sub != "" {
+					out = append(out, filepath.Join(vm.GetMountPath(), sub))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// materializeImage lands mfst's tree in the pod's rootfs, telling the unpacker
+// where the pod's volumes are mounted when it can take that.
+func (r *Runtime) materializeImage(ctx context.Context, box *runtimev1.PodBox, mfst *runtimev1.ImageManifest, policy image.UnpackPolicy, rootfs string) (*image.MaterializeResult, error) {
+	if u, ok := r.unpacker.(mountAwareUnpacker); ok {
+		return u.MaterializeTreeUnderMounts(ctx, mfst, policy, rootfs, volumeMountPaths(box))
+	}
+	return r.unpacker.MaterializeTree(ctx, mfst, policy, rootfs)
+}
+
 // resolveBinary determines the pod binary path + argv for a container.
 //
 // # The discriminator
@@ -3260,7 +3289,7 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
 			fmt.Errorf("container %s: %w", c.GetName(), err))
 	}
-	mat, err := r.unpacker.MaterializeTree(ctx, res.Manifest, policy, rootfs)
+	mat, err := r.materializeImage(ctx, p.box, res.Manifest, policy, rootfs)
 	if err != nil {
 		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
 			fmt.Errorf("materialize image %q: %w", c.GetImage(), err))
