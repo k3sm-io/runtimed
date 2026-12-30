@@ -17,9 +17,11 @@ limitations under the License.
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -143,6 +145,28 @@ func TestExecFailureMessageHidesHostPaths(t *testing.T) {
 			t.Errorf("Warn line is %d bytes, want under 16 KiB", len(warns[0]))
 		}
 	})
+}
+
+// TestFailureLogTextKeepsTheRootCause pins that the daemon's log line for a
+// failure keeps the end of an error chain too long for it, where the root cause
+// is, beside the start that names the step, and stays bounded.
+func TestFailureLogTextKeepsTheRootCause(t *testing.T) {
+	chain := func(middle int) error {
+		return fmt.Errorf("start container main: resolve %s: %w", strings.Repeat("a", middle), errors.New("ROOT-CAUSE"))
+	}
+	if got, want := failureLogText(chain(10)), strconv.QuoteToASCII(chain(10).Error()); got != want {
+		t.Errorf("a short error is logged as %s, want it whole: %s", got, want)
+	}
+	got := failureLogText(chain(1 << 20))
+	if !strings.HasPrefix(got, `"start container main: resolve aaa`) || !strings.HasSuffix(got, `aaa: ROOT-CAUSE"`) {
+		t.Errorf("a long error is logged as %.60s ... %s, want its start and its root cause", got, got[max(0, len(got)-60):])
+	}
+	if !strings.Contains(got, `a"..."a`) {
+		t.Error("the cut is not marked")
+	}
+	if limit := failureLogCap + len(`""...""`); len(got) > limit {
+		t.Errorf("the log text is %d bytes, want at most %d", len(got), limit)
+	}
 }
 
 // plantedStaging is a sandbox staging path under p's cache root, the shape of

@@ -394,19 +394,13 @@ func (f *execGateFlights) run(ctx context.Context, path string, call *execGateCa
 // cache root, a sandbox staging file), once at Warn with the pod and container,
 // and returns a status carrying only sentence, which names what the client
 // sent and nothing of the host. err embeds the tenant's argv[0] and the path it
-// resolved to, so its text is cut to execFailureLogCap bytes and quoted by
-// image.QuoteBounded (which marks a cut with "..."): one megabyte-long argv[0]
-// is one bounded Warn line, not megabytes of daemon log.
+// resolved to, so failureLogText bounds and quotes it: one megabyte-long
+// argv[0] is one bounded Warn line, not megabytes of daemon log.
 func (r *Runtime) execFailure(p *pod, container string, code codes.Code, sentence string, err error) error {
 	r.log.Warn("exec failed", "pod", p.box.GetPodId(), "container", container,
-		"err", image.QuoteBounded(err.Error(), execFailureLogCap))
+		"err", failureLogText(err))
 	return status.Error(code, sentence)
 }
-
-// execFailureLogCap bounds the error text execFailure logs. It is a few KB, not
-// the reply's cap: the log line is the operator's only copy of the host paths,
-// so it keeps room for the rootfs and the resolved path of a sane argv[0].
-const execFailureLogCap = 4096
 
 // quoteArgv0 quotes the tenant's argv[0] for an exec failure reply, cut to
 // maxWaitingMessageBytes (the cap the start path's boundedFailureMessage puts on

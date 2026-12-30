@@ -2811,10 +2811,23 @@ func (s failureStage) sentence() string {
 	return "the container could not be started; the daemon log has the cause"
 }
 
-// failureLogText bounds err's text for the one daemon log line that carries a
-// start or create failure's cause, as execFailure bounds an exec failure's.
+// failureLogCap bounds the error text failureLogText keeps. It is a few KB, not
+// the reply's cap: the log line is the operator's only copy of the host paths,
+// so it keeps room for the rootfs and the resolved path of a sane argv[0].
+const failureLogCap = 4096
+
+// failureLogText bounds and quotes err's text for the one daemon log line that
+// carries the cause of a start, create or exec failure. A text over
+// failureLogCap keeps its first and last halves of the cap, with "..." between
+// them: the start says which step failed and the end is the root cause, which a
+// Go error chain puts last.
 func failureLogText(err error) string {
-	return image.QuoteBounded(err.Error(), execFailureLogCap)
+	const half = failureLogCap / 2
+	s := err.Error()
+	if len(s) <= failureLogCap {
+		return image.QuoteBounded(s, failureLogCap)
+	}
+	return image.QuoteBounded(s[:half], half) + "..." + image.QuoteBounded(s[len(s)-half:], half)
 }
 
 // initStepError is the failure of init container name, which exited with code,
