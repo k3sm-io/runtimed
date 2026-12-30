@@ -1978,7 +1978,8 @@ func (r *Runtime) blockRemainingLocked(p *pod, fromInit int) {
 // wrote — see restartCountFromLogDir.
 //
 // ctx is the pod-lifetime supervision context (createPod's podCtx; restart
-// passes a context.WithoutCancel), not the CreatePod request ctx. It scopes the
+// passes one that context's cancel reaches only once the spawn is installed),
+// not the CreatePod request ctx. It scopes the
 // spawn, the kqueue reaper, and the watchContainerExit drain-wait to the pod's
 // lifetime so they survive the unary RPC's return under the daemon split.
 func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *runtimev1.Container, isInit bool, wantRestart int32) (*containerProc, runtimev1.FailureReason, error) {
