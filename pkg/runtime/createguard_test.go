@@ -522,8 +522,8 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 
 	t.Run("a live record no registered pod owns refuses until it is retired", func(t *testing.T) {
 		f := newGuardFixture(t, podID)
-		// The state of a create that has spawned but is not registered yet:
-		// record present, group alive, no registered pod.
+		// Record present, group alive, no registered pod and no create in
+		// flight, which would be refused with ErrPodCreateInFlight instead.
 		seed(t, f, podProcRecord{Pgid: pgid, StartUnixNano: start})
 		f.procs.set(pgid, supervisor.ProcMember{Pid: pgid, StartUnixNano: start})
 		if _, ok := f.rt.lookupPod(podID); ok {

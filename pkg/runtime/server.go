@@ -59,6 +59,22 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		r.mu.Unlock()
 		return nil, fmt.Errorf("create pod %s: %w", box.GetPodId(), errPodDirRemoving)
 	}
+	// One create per pod id at a time (see ErrPodCreateInFlight). It is an RPC
+	// error rather than a create failure, so nothing the first create built is
+	// torn down.
+	if r.createClaims[box.GetPodId()] {
+		r.mu.Unlock()
+		r.log.Warn("not creating a pod while another create of it is in flight", "pod", box.GetPodId())
+		return nil, &podCreateInFlightError{podID: box.GetPodId()}
+	}
+	r.createClaims[box.GetPodId()] = true
+	// Deferred first so it runs last, after a failed create has removed its pod
+	// dir: the next create of the id never starts while that removal runs.
+	defer func() {
+		r.mu.Lock()
+		delete(r.createClaims, box.GetPodId())
+		r.mu.Unlock()
+	}()
 	// Mark the create in flight until the pod is registered or has failed, so
 	// the image GC never reads its half-built dir as an untracked one
 	// (podUntracked).

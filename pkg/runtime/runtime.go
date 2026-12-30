@@ -591,6 +591,12 @@ type Runtime struct {
 	// the registry check until the pod is registered or the create has failed.
 	// A pod in it has a dir that may not carry its reachability record yet.
 	creating map[string]int
+	// createClaims names, under mu, the pods a CreatePod owns, from the registry
+	// check until it returns: the pod is registered, or its failure is unwound.
+	// A second CreatePod of a pod in it is refused (ErrPodCreateInFlight). It is
+	// separate from creating, whose readers (the image GC, the artifact holds)
+	// account for any number of creates.
+	createClaims map[string]bool
 	// removingDir names, under mu, the pods whose dir a DeletePod is removing
 	// from the start of tracked teardown or the untracked check until
 	// the removal ends. CreatePod refuses a pod in it, so no create can build
@@ -1362,6 +1368,7 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		broker:         newBroker(),
 		pods:           make(map[string]*pod),
 		creating:       make(map[string]int),
+		createClaims:   make(map[string]bool),
 		removingDir:    make(map[string]bool),
 		codeSignStatus: codeSignStatus,
 		fingerprint:    fingerprint,

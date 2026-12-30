@@ -26,7 +26,38 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+// ErrPodCreateInFlight is returned (wrapped, gRPC code Aborted) by CreatePod
+// for a pod id that another CreatePod has not finished with: from that create's
+// registry check until it has registered the pod or unwound its failure.
+//
+// Two creates of one id would write into one rootfs, and the one that failed
+// would remove the pod dir under the other. The second is refused before it
+// touches anything, so the first is left as it was. It does not wait for the
+// first, which may take as long as an image pull. Nothing here retries: a later
+// CreatePod answers with the registered pod, or creates it if the first failed.
+//
+// The returned error carries the pod id and this sentinel only, for the reason
+// ErrPodGroupStillAlive gives.
+var ErrPodCreateInFlight = errors.New("runtime: another create of the pod is in flight")
+
+// podCreateInFlightError is ErrPodCreateInFlight for one pod id. It is a type
+// so that the wire code is Aborted, a conflict the caller may retry.
+type podCreateInFlightError struct{ podID string }
+
+func (e *podCreateInFlightError) Error() string {
+	return fmt.Sprintf("create pod %s: %v", e.podID, ErrPodCreateInFlight)
+}
+
+func (e *podCreateInFlightError) Unwrap() error { return ErrPodCreateInFlight }
+
+// GRPCStatus is the status the gRPC server sends for this error.
+func (e *podCreateInFlightError) GRPCStatus() *status.Status {
+	return status.New(codes.Aborted, e.Error())
+}
 
 // ErrPodGroupStillAlive is returned (wrapped) by CreatePod for a pod id whose
 // recorded process group may still be alive and is not owned by a pod this
@@ -37,14 +68,13 @@ import (
 // but a descendant lives (keep-and-warn), the pre-signal re-probe no longer
 // matched, the kill failed, or the reap store could not be read. Within one
 // run, a delete or a refused create keeps the record of a container whose tree
-// left survivors, and a create that has spawned but is not registered yet has
-// recorded groups no registered pod owns.
+// left survivors.
 //
-// It does not serialize creates. Two creates of one id in flight together are
-// told apart only once the first has recorded a group and not yet registered;
-// before that record both pass. (A create racing a DeletePod never gets this
-// far: errPodDirRemoving refuses it until the delete has retired the pod's
-// records.)
+// The group is never that of another create still in flight, which has recorded
+// groups no registered pod owns: CreatePod refuses a second create of an id with
+// ErrPodCreateInFlight before this check, whether or not the first has recorded
+// a group yet. A create racing a DeletePod does not get this far either:
+// errPodDirRemoving refuses it until the delete has retired the pod's records.
 //
 // A create for the same id writes into the pod's rootfs, which those processes
 // may still use, and a create that fails removes the pod dir under them, so it
