@@ -684,10 +684,11 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	var roScope mount.ReadOnlyScope
 	var projState mount.RefreshState
 	if len(box.GetVolumes()) > 0 {
-		layout, merr := mount.Materialize(ctx, box, rootfs, ip, r.resolver)
+		resolver, sources := recordSources(r.resolver)
+		layout, merr := mount.Materialize(ctx, box, rootfs, ip, resolver)
 		if merr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-				fmt.Errorf("materialize volumes for pod %s: %w", box.GetPodId(), merr)
+				fmt.Errorf("materialize volumes for pod %s: %w", box.GetPodId(), sources.mark(box, merr, false))
 		}
 		roScope = layout.Scope()
 		projState = layout.State
@@ -718,7 +719,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 		bindings, berr := r.binder.Bind(ctx, box, rootfs)
 		if berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), berr)
+				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimBind(box, rootfs, berr))
 		}
 		for _, bd := range bindings {
 			if bd.ReadOnly {
@@ -740,7 +741,11 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	}()
 	exposeLeaves, err := r.bindExposures(ctx, box, rootfs, exposures)
 	if err != nil {
-		if errors.Is(err, volume.ErrInvalid) || errors.Is(err, hostshare.ErrNotExposed) {
+		// errInvalidPodBox publishes the whole chain, so a host fault, whose
+		// text names the exposures root, must not carry it.
+		err = markExposureBind(box, rootfs, exposures, err)
+		var fault *hostFaultError
+		if !errors.As(err, &fault) && (errors.Is(err, volume.ErrInvalid) || errors.Is(err, hostshare.ErrNotExposed)) {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
 				fmt.Errorf("%w: bind exposures for pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
 		}
@@ -1297,10 +1302,12 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	if err != nil {
 		// The plan's errors name the pod dir, the pods, views and run roots
 		// and the share roots, so the reply is a fixed sentence; the cause
-		// stays in the chain for the daemon log.
+		// stays in the chain for the daemon log. A refusal of the spec adds
+		// its own text to the sentence (volumePlanRefusal).
 		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
 			vmPodStartError(box.GetPodId(), "its volume share plan could not be computed",
-				fmt.Errorf("%w: vm volume share plan for pod %s: %w", errInvalidPodBox, box.GetPodId(), err))
+				fmt.Errorf("%w: vm volume share plan for pod %s: %w", errInvalidPodBox, box.GetPodId(),
+					withRefusal(volumePlanRefusal(box, true), err)))
 	}
 	// The agent socket is derived here, by the same function the daemon's own
 	// GuestDialer uses, and stamped onto the spec — so the socket the helper
@@ -1366,7 +1373,8 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	// the vols share. The guest binds these host directories, so they must exist
 	// and be populated BEFORE CreateVM boots it. PVC shares are skipped (the
 	// binder owns their dirs), and a bind's subPath is applied guest-side.
-	if err := mount.MaterializeShares(ctx, box, podDir, plan, podIP, r.resolver); err != nil {
+	resolver, sources := recordSources(r.resolver)
+	if err := mount.MaterializeShares(ctx, box, podDir, plan, podIP, resolver); err != nil {
 		what := "its volume shares could not be prepared"
 		// A volume name that cannot be a share directory is the pod
 		// author's to fix, so the sentence names it.
@@ -1377,7 +1385,7 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 		}
 		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
 			vmPodStartError(box.GetPodId(), what,
-				fmt.Errorf("materialize vm volume shares for pod %s: %w", box.GetPodId(), err))
+				fmt.Errorf("materialize vm volume shares for pod %s: %w", box.GetPodId(), sources.mark(box, err, true)))
 	}
 	// Provision each PVC's stable dir on the storage root. MaterializeShares
 	// deliberately skips these — pkg/volume owns a claim's lifecycle — and until
@@ -2846,10 +2854,12 @@ func (s failureStage) sentence() string {
 // clientSafeCauses is the closed list of sentinels whose own text a client
 // reads after the fixed sentence of a failure they caused. Each is a refusal
 // the pod's owner acts on and the sentence alone would misplace: a link in the
-// pod's rootfs reads as a registry or a signature failure without it. Only the
+// pod's rootfs reads as a registry or a signature failure without it, and a
+// missing key or an undefined volume reads as a fault of the node. Only the
 // sentinel's Error() is published, never the chain's, which names host paths.
 // So an entry's text must be a constant naming no host path, id or file error.
-// The first match in list order is the one published.
+// The first match in list order is the one published, so a sentinel that is
+// always joined to a broader one stands before it (volume.ErrInvalid).
 var clientSafeCauses = []error{
 	image.ErrDestinationLink,
 	image.ErrSignTarget,
@@ -2857,7 +2867,36 @@ var clientSafeCauses = []error{
 	image.ErrPodReferencesTooLarge,
 	image.ErrTooManyLayers,
 	image.ErrManifestTooLarge,
+	image.ErrConfigSizeRejected,
 	sandbox.ErrBackendUnavailable,
+	sandbox.ErrProtectedPath,
+	sandbox.ErrInvalidDeniedPort,
+	sandbox.ErrXcodeToolchainDir,
+	errConfigMapNotFound,
+	errSecretNotFound,
+	errSourceKeyNotFound,
+	errVolumeUndefined,
+	errMountPathConflict,
+	errSubPathInvalid,
+	errSubPathNotFound,
+	volume.ErrMountPathNotPlain,
+	volume.ErrClaimDirNotPlain,
+	volume.ErrInvalid,
+}
+
+// listedCause returns the entry of clientSafeCauses err is, or nil. An error
+// marked as a host fault (hostFaultError) has none, whatever its chain holds.
+func listedCause(err error) error {
+	var fault *hostFaultError
+	if errors.As(err, &fault) {
+		return nil
+	}
+	for _, cause := range clientSafeCauses {
+		if errors.Is(err, cause) {
+			return cause
+		}
+	}
+	return nil
 }
 
 // quoteSentence renders the fixed client sentence for err, quoted and bounded
@@ -2867,17 +2906,15 @@ var clientSafeCauses = []error{
 // the two outgrow limit: the cause always survives whole.
 func quoteSentence(sentence string, err error, limit int) string {
 	const cut = "..."
-	for _, cause := range clientSafeCauses {
-		if !errors.Is(err, cause) {
-			continue
-		}
-		suffix := ": " + cause.Error()
-		if len(sentence)+len(suffix) > limit {
-			sentence = sentence[:max(0, limit-len(suffix)-len(cut))] + cut
-		}
-		return image.QuoteBounded(sentence+suffix, limit)
+	cause := listedCause(err)
+	if cause == nil {
+		return image.QuoteBounded(sentence, limit)
 	}
-	return image.QuoteBounded(sentence, limit)
+	suffix := ": " + cause.Error()
+	if len(sentence)+len(suffix) > limit {
+		sentence = sentence[:max(0, limit-len(suffix)-len(cut))] + cut
+	}
+	return image.QuoteBounded(sentence+suffix, limit)
 }
 
 // failureLogCap bounds the error text failureLogText keeps. It is a few KB, not
