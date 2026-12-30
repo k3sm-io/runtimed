@@ -57,7 +57,7 @@ func TestSignTargetResolvesInImageSymlinkEntrypoint(t *testing.T) {
 			// daemon's ingest dir does.
 			staging := filepath.Join(filepath.Dir(root), "ingest", "sign")
 			bin := filepath.Join(root, filepath.FromSlash(s.argv0))
-			err := AdHocSignByReplace(ctx, staging, root, bin)
+			err := AdHocSignByReplace(ctx, staging, root, nil, bin)
 			if s.wantErr != nil {
 				if !errors.Is(err, s.wantErr) {
 					t.Fatalf("AdHocSignByReplace(%s) = %v; want %v", s.argv0, err, s.wantErr)

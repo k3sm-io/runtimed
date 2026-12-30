@@ -114,7 +114,7 @@ func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 		var elapsed time.Duration
 		synctest.Test(t, func(*testing.T) {
 			start := time.Now()
-			err = rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, rootfs, target, false)
+			err = rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, rootfs, nil, target, false)
 			elapsed = time.Since(start)
 		})
 		if !errors.Is(err, image.ErrSignatureCheckTimeout) {
@@ -186,7 +186,7 @@ func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 					t.Errorf("Sign called %d times under %v", n, policy)
 				}
 				// The gate itself returns an error, never nil, under this policy.
-				if gerr := rt.gateSignature(context.Background(), policy, "/fake", "/fake/bin", false); !errors.Is(gerr, image.ErrSignatureCheckTimeout) {
+				if gerr := rt.gateSignature(context.Background(), policy, "/fake", nil, "/fake/bin", false); !errors.Is(gerr, image.ErrSignatureCheckTimeout) {
 					t.Errorf("gateSignature under %v = %v, want ErrSignatureCheckTimeout", policy, gerr)
 				}
 			})
@@ -205,7 +205,7 @@ func TestGateSignatureHungSignerFailsClosedWithinTimeout(t *testing.T) {
 			defer cancel()
 			time.AfterFunc(cancelAfter, cancel)
 			start := time.Now()
-			err = rt.gateSignature(ctx, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", "/fake/bin", false)
+			err = rt.gateSignature(ctx, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", nil, "/fake/bin", false)
 			elapsed = time.Since(start)
 		})
 		if !errors.Is(err, context.Canceled) {
@@ -240,7 +240,7 @@ func TestGateSignatureSignTimeout(t *testing.T) {
 	var elapsed time.Duration
 	synctest.Test(t, func(*testing.T) {
 		start := time.Now()
-		err = rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", "/fake/bin", false)
+		err = rt.gateSignature(context.Background(), runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, "/fake", nil, "/fake/bin", false)
 		elapsed = time.Since(start)
 	})
 	if !errors.Is(err, image.ErrSignatureCheckTimeout) {
@@ -386,7 +386,7 @@ func TestGateSignatureHungSignLeavesNoStagedFile(t *testing.T) {
 				}
 			}()
 			start := time.Now()
-			err := rt.gateSignature(ctx, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, rootfs, target, false)
+			err := rt.gateSignature(ctx, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, rootfs, nil, target, false)
 			end := time.Now()
 			close(stop)
 			<-watched

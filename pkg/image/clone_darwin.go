@@ -54,6 +54,36 @@ func (APFSCloner) Clone(src, dst string) (bool, error) {
 	return false, err
 }
 
+// cloneAt CoW-clones src to name inside dir with clonefileat(2), so no
+// destination path component is resolved. clonefileat fails with EEXIST on any
+// existing entry at name, a dangling link included, so nothing is written
+// through a link there (CLONE_NOFOLLOW governs the source: a link at src is
+// cloned as itself). It falls back to a byte copy into the same descriptor on EXDEV or
+// ENOTSUP, as Clone does.
+func (APFSCloner) cloneAt(src string, dir *os.File, name string) (bool, error) {
+	err := clonefileAt(src, dir, name)
+	if err == nil {
+		return true, nil
+	}
+	if IsCloneUnsupported(err) {
+		if cErr := byteCopyAt(src, dir, name); cErr != nil {
+			return false, cErr
+		}
+		return false, nil
+	}
+	return false, err
+}
+
+// clonefileAt runs clonefileat(2) from the path src to name inside dir.
+func clonefileAt(src string, dir *os.File, name string) error {
+	return withFD(dir, func(dfd int) error {
+		if err := unix.Clonefileat(unix.AT_FDCWD, src, dfd, name, unix.CLONE_NOFOLLOW); err != nil {
+			return &os.LinkError{Op: "clonefileat", Old: src, New: name, Err: err}
+		}
+		return nil
+	})
+}
+
 // CloneOnly is the Cloner for a copy that must share extents with its source
 // (an artifact view): it calls clonefile(2) and nothing else. Where the clone
 // cannot be made (IsCloneUnsupported: another volume, or not APFS) it fails
@@ -70,11 +100,21 @@ func (CloneOnly) Clone(src, dst string) (bool, error) {
 	return true, nil
 }
 
+// cloneAt CoW-clones src to name inside dir with clonefileat(2). It never
+// copies.
+func (CloneOnly) cloneAt(src string, dir *os.File, name string) (bool, error) {
+	if err := clonefileAt(src, dir, name); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // cloneFileAt CoW-clones the open file src to name inside the open directory
 // dir with fclonefileat(2) (the x/sys binding, not hand cgo). Cloning from the
 // descriptor means the inode cloned is the inode the caller already checked;
-// no path is resolved on the source side. CLONE_NOFOLLOW refuses a symlink at
-// the destination name, and CLONE_NOOWNERCOPY makes the clone owned by this
+// no path is resolved on the source side. fclonefileat fails with EEXIST on
+// any existing entry at the destination name (CLONE_NOFOLLOW governs the
+// source, not the destination), and CLONE_NOOWNERCOPY makes the clone owned by this
 // process rather than by the source file's owner. name must not exist.
 //
 // The clone still carries the source's mode, file flags and extended
@@ -222,6 +262,50 @@ func renameFromStage(stage *os.File, name, dst string) error {
 	}
 	if renErr != nil {
 		return &os.LinkError{Op: "renameat", Old: name, New: dst, Err: renErr}
+	}
+	return nil
+}
+
+// assertNoQuarantineAt is assertNoQuarantine on name inside dir, opened
+// without following a link so the check reads the entry that is there.
+//
+// The O_RDONLY open needs read permission: a mode 0o000 or 0o200 file fails it
+// with EACCES for an unprivileged caller (darwin's O_EVTONLY does not avoid
+// that check, and there is no fgetxattrat). On EACCES/EPERM it falls back to
+// quarantineNoReadAt so such a file does not fail the materialize.
+func assertNoQuarantineAt(dir *os.File, name string) error {
+	f, err := openNoFollowAt(dir, name)
+	if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+		return quarantineNoReadAt(dir, name)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return withFD(f, func(fd int) error {
+		if _, err := unix.Fgetxattr(fd, QuarantineXattr, nil); err == nil {
+			return ErrQuarantined
+		}
+		return nil // ENOATTR, no xattr support, or an unexpected error: as assertNoQuarantine
+	})
+}
+
+// quarantineNoReadAt handles an entry its caller cannot open for reading. It
+// confirms with fstatat(AT_SYMLINK_NOFOLLOW), relative to dir's descriptor,
+// that name is a regular file (anything else is ErrDestinationLink) and then
+// returns nil. An unreadable file's quarantine attribute cannot be read without
+// read permission (darwin's getxattr checks readextattr, which plain mode bits
+// tie to read, and there is no fgetxattrat), and the old path-based
+// assertNoQuarantine returned nil there too. No path is re-resolved: a
+// path-based read inside a pod-writable tree could be redirected through a
+// swapped ancestor.
+func quarantineNoReadAt(dir *os.File, name string) error {
+	mode, present, err := lstatAt(dir, name)
+	if err != nil {
+		return err
+	}
+	if !present || mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("quarantine check %s: %w", name, ErrDestinationLink)
 	}
 	return nil
 }
