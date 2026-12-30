@@ -110,7 +110,7 @@ func pushOSImage(t *testing.T, host, repo, osName string, entries []caseEntry) s
 
 // linkRig is the native-spine runtime plus what the assertions read: the
 // spawner (how many spawns happened), the waiter (how many WaitExit calls are
-// still blocked) and the daemon log (the cause a reply leaves out).
+// still blocked) and the daemon log (the full cause, host paths included).
 type linkRig struct {
 	rt     *Runtime
 	spawn  *fakeSpawner
@@ -220,9 +220,9 @@ func newNativeLinkRig(t *testing.T) linkRig {
 
 // assertRefusedByLink fails unless the verb was refused by a destination link:
 // the response has the typed reason the image-resolve path returns for a
-// materialize failure and that failure's fixed sentence, with no host path, and
-// the sentinel's own text is in the daemon log. Any other failure (a spawn
-// error, a pull error) carries a different reason or sentence.
+// materialize failure, that failure's fixed sentence and the sentinel's own
+// text, with no host path, and the sentinel is in the daemon log too. Any other
+// failure (a spawn error, a pull error) carries a different reason or message.
 func (lr linkRig) assertRefusedByLink(t *testing.T, verb string, st *rpcstatus.Status, reason runtimev1.FailureReason) {
 	t.Helper()
 	if st == nil {
@@ -233,6 +233,9 @@ func (lr linkRig) assertRefusedByLink(t *testing.T, verb string, st *rpcstatus.S
 			verb, reason, runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL)
 	}
 	if want := "could not be prepared; the daemon log has the cause"; !strings.Contains(st.GetMessage(), want) {
+		t.Errorf("%s error message = %q, want it to carry %q", verb, st.GetMessage(), want)
+	}
+	if want := image.ErrDestinationLink.Error(); !strings.Contains(st.GetMessage(), want) {
 		t.Errorf("%s error message = %q, want it to carry %q", verb, st.GetMessage(), want)
 	}
 	if strings.Contains(st.GetMessage(), lr.rt.cfg.Root) {
@@ -389,6 +392,9 @@ func TestRestartNeverSignsThroughAReplacedRootfs(t *testing.T) {
 			if got, want := resp.GetFailureReason(), runtimev1.FailureReason_FAILURE_REASON_SIGNATURE_REJECTED; got != want {
 				t.Errorf("failure_reason = %v, want %v", got, want)
 			}
+			if want := image.ErrSignTarget.Error(); !strings.Contains(resp.GetError().GetMessage(), want) {
+				t.Errorf("error message = %q, want it to carry %q", resp.GetError().GetMessage(), want)
+			}
 			if msg := resp.GetError().GetMessage(); strings.Contains(msg, rt.cfg.Root) {
 				t.Errorf("error message = %q names a host path", msg)
 			}
@@ -427,8 +433,8 @@ func TestResolveImageExecPathRefusesALinkedRootfs(t *testing.T) {
 // image tree into a pod's rootfs never follows a link the pod put at one of the
 // rootfs's directory components, and never keeps one the pod put in place of a
 // file when it leads out of the rootfs: the daemon writes as itself, so following
-// the first writes the tree's files wherever the pod pointed. The verb must fail with the
-// destination-link refusal as its logged cause, spawn nothing, and leave the link's
+// the first writes the tree's files wherever the pod pointed. The verb must report the
+// destination-link refusal as its cause, spawn nothing, and leave the link's
 // target byte-identical. A link that stays inside the rootfs is not refused,
 // so the refusal is not a blanket failure of any rootfs holding a link.
 func TestRestartContainerRefusesRootfsSymlinkEscape(t *testing.T) {

@@ -2767,7 +2767,8 @@ func withClientMessage(message string, err error) error {
 // error whose chain holds one is published as its full text, wrappers
 // included, by boundedFailureMessage and startErrorReply; every other error
 // without a clientMessageError is published as its stage's fixed sentence
-// (failureStage), so a new unwrapped error fails closed. Mark a sentinel
+// (failureStage), plus the text of a listed cause (clientSafeCauses), so a new
+// unwrapped error fails closed. Mark a sentinel
 // (errInvalidPodBox, ErrArtifactMountRefused), or, where the producer's
 // sentinel lives outside this package, the one site that raises a sentence
 // worded for the tenant (image.MergeRunSpec's refusals, pullCredential's). A
@@ -2832,6 +2833,43 @@ func (s failureStage) sentence() string {
 		return "the pod could not be created; the daemon log has the cause"
 	}
 	return "the container could not be started; the daemon log has the cause"
+}
+
+// clientSafeCauses is the closed list of sentinels whose own text a client
+// reads after the fixed sentence of a failure they caused. Each is a refusal
+// the pod's owner acts on and the sentence alone would misplace: a link in the
+// pod's rootfs reads as a registry or a signature failure without it. Only the
+// sentinel's Error() is published, never the chain's, which names host paths.
+// So an entry's text must be a constant naming no host path, id or file error.
+// The first match in list order is the one published.
+var clientSafeCauses = []error{
+	image.ErrDestinationLink,
+	image.ErrSignTarget,
+	image.ErrPodReferencesInvalid,
+	image.ErrPodReferencesTooLarge,
+	image.ErrTooManyLayers,
+	image.ErrManifestTooLarge,
+	sandbox.ErrBackendUnavailable,
+}
+
+// quoteSentence renders the fixed client sentence for err, quoted and bounded
+// to limit bytes by image.QuoteBounded. When err is one of clientSafeCauses,
+// the sentinel's text follows the sentence after a colon. The sentence can hold
+// an image reference of any length, so it is the part cut, marked "...", when
+// the two outgrow limit: the cause always survives whole.
+func quoteSentence(sentence string, err error, limit int) string {
+	const cut = "..."
+	for _, cause := range clientSafeCauses {
+		if !errors.Is(err, cause) {
+			continue
+		}
+		suffix := ": " + cause.Error()
+		if len(sentence)+len(suffix) > limit {
+			sentence = sentence[:max(0, limit-len(suffix)-len(cut))] + cut
+		}
+		return image.QuoteBounded(sentence+suffix, limit)
+	}
+	return image.QuoteBounded(sentence, limit)
 }
 
 // failureLogCap bounds the error text failureLogText keeps. It is a few KB, not
@@ -3158,17 +3196,22 @@ const maxWaitingMessageBytes = 256
 // failed wrap, shim preparation, log open or spawn)
 // publishes that sentence instead of its error, which names daemon paths. An
 // error marked tenantText publishes its own text; any other error publishes
-// stage's fixed sentence, and its cause is in the caller's log line.
+// stage's fixed sentence, and its cause is in the caller's log line. Either
+// sentence is followed by the text of a listed cause (clientSafeCauses), except
+// a message its constructor finished (clientMessageError.unquoted).
 func boundedFailureMessage(stage failureStage, err error) string {
 	var ge *clientMessageError
 	if errors.As(err, &ge) {
-		return image.QuoteBounded(ge.message, maxWaitingMessageBytes)
+		if ge.unquoted {
+			return image.QuoteBounded(ge.message, maxWaitingMessageBytes)
+		}
+		return quoteSentence(ge.message, err, maxWaitingMessageBytes)
 	}
 	var tt *tenantTextError
 	if errors.As(err, &tt) {
 		return image.QuoteBounded(err.Error(), maxWaitingMessageBytes)
 	}
-	return image.QuoteBounded(stage.sentence(), maxWaitingMessageBytes)
+	return quoteSentence(stage.sentence(), err, maxWaitingMessageBytes)
 }
 
 // waitingContainerProc builds the tracked entry for a container that could not

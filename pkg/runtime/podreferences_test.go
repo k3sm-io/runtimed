@@ -46,8 +46,8 @@ const staleRecord = `{"images":[{"reference":"example.test/app:v1",` +
 // of the pod id can leave it in: an absent record is written empty; an existing
 // valid one is kept byte for byte. An existing entry the GC would refuse (a
 // directory, a symlink, malformed JSON) fails the create with
-// image.ErrPodReferencesInvalid in the daemon log and the create stage's fixed,
-// path-free sentence in the reply; the failed create's
+// image.ErrPodReferencesInvalid and a path-free message (the create stage's
+// fixed sentence, then the sentinel's text); the failed create's
 // cleanup removes the pod dir, the GC's enumeration then succeeds, and a retry
 // of the same pod id succeeds with a fresh empty record.
 func TestCreatePodReachabilityRecord(t *testing.T) {
@@ -153,6 +153,9 @@ func TestCreatePodReachabilityRecord(t *testing.T) {
 					t.Fatalf("CreatePod = (%v, %v), want a create failure", resp, err)
 				}
 				msg := resp.GetError().GetMessage()
+				if !strings.Contains(msg, image.ErrPodReferencesInvalid.Error()) {
+					t.Errorf("create failure %q, want it to carry %q", msg, image.ErrPodReferencesInvalid)
+				}
 				assertFixedSentence(t, "create failure", msg, stageCreate.sentence())
 				assertLoggedOnceAt(t, logs.String(), "level=ERROR", image.ErrPodReferencesInvalid.Error(), []string{podID})
 				if strings.Contains(msg, rt.cache.Root()) || strings.Contains(msg, os.TempDir()) {

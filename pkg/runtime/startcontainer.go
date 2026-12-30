@@ -326,7 +326,9 @@ func initContainerIndex(box *runtimev1.PodBox, name string) int {
 // cache root, the rootfs, the sign staging directory or a tool's output; the
 // daemon's log line carries that error once. An error marked tenantText keeps
 // its full text, quoted and bounded the same way; any other error is stage's
-// fixed sentence, quoted, and its cause is in the caller's log line.
+// fixed sentence, quoted, and its cause is in the caller's log line. Either
+// sentence is followed by the text of a listed cause (clientSafeCauses), as in
+// the Waiting message.
 //
 // The reply is quoted the same way but bounded at maxReplyMessageBytes, not at
 // the Waiting message's limit: a vm image's path collision sentence carries the
@@ -339,13 +341,13 @@ func startErrorReply(stage failureStage, err error) string {
 			// Its constructor bounded it and kept it to one line.
 			return ge.message
 		}
-		return image.QuoteBounded(ge.message, maxReplyMessageBytes)
+		return quoteSentence(ge.message, err, maxReplyMessageBytes)
 	}
 	var tt *tenantTextError
 	if errors.As(err, &tt) {
 		return image.QuoteBounded(err.Error(), maxReplyMessageBytes)
 	}
-	return image.QuoteBounded(stage.sentence(), maxReplyMessageBytes)
+	return quoteSentence(stage.sentence(), err, maxReplyMessageBytes)
 }
 
 // maxReplyMessageBytes bounds a fixed client sentence in an RPC reply.
