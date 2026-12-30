@@ -112,3 +112,60 @@ func TestRecordlessPodDirLoggedOnce(t *testing.T) {
 		t.Fatalf("a dir that came back after it was gone was not reported again:\n%s", out)
 	}
 }
+
+// TestPruneDryRunKeepsSkippedPodDirWarning pins that a dry-run prune does not
+// consume the once-per-dir warning: every dry pass names a record-less pod dir
+// no real pass has reported, the first real pass after them still names it, and
+// from then on neither kind of pass repeats it. A dry pass that runs while a
+// reported dir is briefly gone does not forget it either.
+func TestPruneDryRunKeepsSkippedPodDirWarning(t *testing.T) {
+	const pod = "pod-gone-dry"
+	f := newGCFixture(t)
+	pid := f.pod(pod)
+	if err := os.Remove(filepath.Join(f.cache.PodDir(pid), PodReferencesName)); err != nil {
+		t.Fatalf("remove record: %v", err)
+	}
+	var logs syncBuffer
+	prune := func(dry bool) string {
+		t.Helper()
+		rep, err := f.cache.ReclaimUnderPressure(context.Background(), ReclaimConfig{
+			Force: true, DryRun: dry,
+			FreeBytes:    (&fakeFree{free: []uint64{0}}).sample,
+			Log:          slog.New(slog.NewTextHandler(&logs, nil)),
+			UntrackedPod: func(PodID) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("prune (dry=%v): %v", dry, err)
+		}
+		if rep.DryRun != dry || !rep.Triggered {
+			t.Fatalf("prune (dry=%v) report: DryRun=%v Triggered=%v", dry, rep.DryRun, rep.Triggered)
+		}
+		return logs.take()
+	}
+
+	for i := range 2 {
+		if out := prune(true); !strings.Contains(out, pod) {
+			t.Fatalf("dry pass %d did not name the skipped dir:\n%s", i+1, out)
+		}
+	}
+	if out := prune(false); !strings.Contains(out, pod) {
+		t.Fatalf("the dry passes consumed the warning; the real pass logged:\n%s", out)
+	}
+	for _, dry := range []bool{true, false} {
+		if out := prune(dry); strings.Contains(out, pod) {
+			t.Fatalf("pass (dry=%v) repeated a reported dir:\n%s", dry, out)
+		}
+	}
+
+	dir, aside := f.cache.PodDir(pid), filepath.Join(t.TempDir(), "aside")
+	if err := os.Rename(dir, aside); err != nil {
+		t.Fatal(err)
+	}
+	prune(true)
+	if err := os.Rename(aside, dir); err != nil {
+		t.Fatal(err)
+	}
+	if out := prune(false); strings.Contains(out, pod) {
+		t.Fatalf("a dry pass made the real pass forget a reported dir:\n%s", out)
+	}
+}
