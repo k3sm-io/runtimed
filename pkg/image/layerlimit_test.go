@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -42,6 +43,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/static"
+	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"google.golang.org/protobuf/proto"
 
@@ -583,6 +585,138 @@ func layerLimitOCIArchive(t *testing.T, n int, poison bool) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+// countingOpener serves an archive and counts how often it is opened. Both
+// archive readers open the archive once per entry they read, so the count is
+// how many entries were read.
+type countingOpener struct {
+	archive []byte
+	opens   int
+}
+
+func (o *countingOpener) open() (io.ReadCloser, error) {
+	o.opens++
+	return io.NopCloser(bytes.NewReader(o.archive)), nil
+}
+
+// layerLimitDockerArchive is a `docker save` tar holding ONE uncompressed layer
+// entry, which manifest.json names n times and whose diffID the config lists
+// diffIDs times.
+func layerLimitDockerArchive(t *testing.T, n, diffIDs int) []byte {
+	t.Helper()
+	layer := []byte("k3sm-layer-limit")
+	cf := ggcrv1.ConfigFile{OS: "darwin", Architecture: "arm64", RootFS: ggcrv1.RootFS{Type: "layers"}}
+	diff := ggcrHash(t, layer)
+	for range diffIDs {
+		cf.RootFS.DiffIDs = append(cf.RootFS.DiffIDs, diff)
+	}
+	rawCfg, err := json.Marshal(cf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := tarball.Descriptor{Config: "config.json", RepoTags: []string{"example.com/many:v1"}}
+	for range n {
+		d.Layers = append(d.Layers, "layer.tar")
+	}
+	rawMfst, err := json.Marshal(tarball.Manifest{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range []struct {
+		name string
+		body []byte
+	}{
+		{"manifest.json", rawMfst},
+		{"config.json", rawCfg},
+		{"layer.tar", layer},
+	} {
+		if err := tw.WriteHeader(&tar.Header{
+			Typeflag: tar.TypeReg, Name: e.name, Mode: 0o644, Size: int64(len(e.body)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(e.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork: each archive parser
+// refuses an over-limit image itself, having opened the archive only for the
+// documents that carry the count. An exact open count is what fails when the
+// refusal is left to a later check: the OCI parser would also have read the
+// config, and the docker-save parser every layer.
+func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
+	const over = MaxManifestLayers + 1
+	cases := []struct {
+		name    string
+		archive func(t *testing.T) []byte
+		parse   func(tarball.Opener) (*archiveImage, error)
+		opens   int
+	}{
+		{
+			name:    "oci layout",
+			archive: func(t *testing.T) []byte { return layerLimitOCIArchive(t, over, false) },
+			parse:   parseOCILayout,
+			opens:   2, // index.json, the image manifest
+		},
+		{
+			name:    "docker save, manifest.json over the limit",
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, over, over) },
+			parse:   parseDockerSave,
+			opens:   1, // manifest.json
+		},
+		{
+			// An uncompressed archive's layer list is the config's diff_ids, so
+			// a short manifest.json must not hide a long one.
+			name:    "docker save, config diff_ids over the limit",
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 1, over) },
+			parse:   parseDockerSave,
+			// manifest.json twice, the config, and tarball.Image's one peek at
+			// the first layer to see whether it is compressed.
+			opens: 4,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &countingOpener{archive: tc.archive(t)}
+			_, err := tc.parse(o.open)
+			if !errors.Is(err, ErrTooManyLayers) {
+				t.Fatalf("parse error = %v, want ErrTooManyLayers", err)
+			}
+			if o.opens != tc.opens {
+				t.Errorf("archive opened %d times before the refusal, want %d", o.opens, tc.opens)
+			}
+		})
+	}
+
+	// Liveness of the open count: an accepted archive is opened past the
+	// documents above, so the exact counts are not vacuous.
+	t.Run("accepted archives open more", func(t *testing.T) {
+		oci := &countingOpener{archive: layerLimitOCIArchive(t, MaxManifestLayers, false)}
+		img, err := parseOCILayout(oci.open)
+		if err != nil {
+			t.Fatalf("oci layout: %v", err)
+		}
+		if len(img.layers) != MaxManifestLayers || oci.opens != 3 {
+			t.Errorf("oci layout: %d layers over %d opens, want %d over 3", len(img.layers), oci.opens, MaxManifestLayers)
+		}
+		docker := &countingOpener{archive: layerLimitDockerArchive(t, 2, 2)}
+		img, err = parseDockerSave(docker.open)
+		if err != nil {
+			t.Fatalf("docker save: %v", err)
+		}
+		if len(img.layers) != 2 || docker.opens <= 4 {
+			t.Errorf("docker save: %d layers over %d opens, want 2 over more than 4", len(img.layers), docker.opens)
+		}
+	})
 }
 
 func TestRefuseLayerCount(t *testing.T) {

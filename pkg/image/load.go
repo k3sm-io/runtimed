@@ -233,9 +233,10 @@ func (l *Loader) Load(ctx context.Context, req LoadRequest, src io.Reader) (*Loa
 		return nil, fmt.Errorf("load image %q: %w", ref, err)
 	}
 
-	// The layer limit before any blob is verified or leased: the archive's
-	// manifest is a claim like a registry's, and both phases below are linear
-	// in its layer count.
+	// The layer limit again, before any blob is verified or leased. parseArchive
+	// has already refused an over-limit count, before its own per-layer work; this
+	// also caps the bytes of the manifest synthesized for a docker save, which
+	// exist only now.
 	if err := refuseLayerCount(len(img.layers), img.manifestRaw); err != nil {
 		return nil, fmt.Errorf("load image %q: %w", ref, err)
 	}
@@ -561,10 +562,27 @@ func parseDockerSave(open tarball.Opener) (*archiveImage, error) {
 			ErrArchiveMultipleImages, len(mf[0].RepoTags))
 	}
 
+	// The layer limit before any per-layer work: synthesizing the manifest scans
+	// the archive and hashes a blob once per layer. ggcr takes the layer list from
+	// manifest.json when the layers are compressed and from the config's diff_ids
+	// when they are not, so both lists are counted. tarball.Image itself reads
+	// only the two documents and peeks at the first layer.
+	if err := refuseLayerCount(len(mf[0].Layers), nil); err != nil {
+		return nil, fmt.Errorf("manifest.json: %w", err)
+	}
+
 	img, err := tarball.Image(open, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrArchiveMalformed, boundErr(err))
 	}
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return nil, fmt.Errorf("%w: config: %v", ErrArchiveMalformed, boundErr(err))
+	}
+	if err := refuseLayerCount(len(cfg.RootFS.DiffIDs), nil); err != nil {
+		return nil, fmt.Errorf("image config diff_ids: %w", err)
+	}
+
 	mfst, err := img.Manifest()
 	if err != nil {
 		return nil, fmt.Errorf("%w: manifest: %v", ErrArchiveMalformed, boundErr(err))
@@ -666,6 +684,12 @@ func parseOCILayout(open tarball.Opener) (*archiveImage, error) {
 	var mfst ggcrv1.Manifest
 	if err := json.Unmarshal(rawMfst, &mfst); err != nil {
 		return nil, fmt.Errorf("%w: decode image manifest: %v", ErrArchiveMalformed, boundErr(err))
+	}
+	// The layer limit before the first loop over the layers and before the config
+	// is read. The bytes are already capped: readBlobEntry reads at most
+	// maxArchiveMetadataBytes.
+	if err := refuseLayerCount(len(mfst.Layers), rawMfst); err != nil {
+		return nil, err
 	}
 
 	out := &archiveImage{
