@@ -209,6 +209,15 @@ func TestContainerStartFailureIsTypedByCause(t *testing.T) {
 			wantIs:    image.ErrManifestTooLarge,
 		},
 		{
+			name: "declared_config_size_out_of_range",
+			deps: Deps{Puller: &fakePuller{errByRef: map[string]error{
+				pullRef: fmt.Errorf("pull %q: %w", pullRef, image.ErrConfigSizeRejected),
+			}}},
+			container: pulledContainer("c", pullRef),
+			want:      runtimev1.FailureReason_FAILURE_REASON_IMAGE_NO_PLATFORM_MATCH,
+			wantIs:    image.ErrConfigSizeRejected,
+		},
+		{
 			// A Never pull of a stored entry over the limit wraps both
 			// sentinels; the limit wins over the Never-pull typing.
 			name: "stored_entry_over_the_limit_under_pull_policy_never",

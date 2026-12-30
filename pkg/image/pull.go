@@ -1107,6 +1107,9 @@ func (p *Puller) ingestVia(ctx context.Context, ref string, img ggcrv1.Image, wa
 	if err := refuseLayerCount(len(mfst.Layers), rawMfst); err != nil {
 		return nil, fmt.Errorf("pull %q: %w", ref, err)
 	}
+	if err := refuseConfigSize(mfst.Config.Size); err != nil {
+		return nil, fmt.Errorf("pull %q: %w", ref, err)
+	}
 
 	cfg, err := img.ConfigFile()
 	if err != nil {
@@ -1321,10 +1324,11 @@ func (p *Puller) presentAs(ctx context.Context, policy PlatformPolicy, refs ...s
 	return presence{refused: refused}, nil
 }
 
-// refuseImageManifest is refuseLayerCount over a resolved image's manifest,
-// with the byte cap applied before the manifest is decoded. It cannot bound the
-// registry read: go-containerregistry's remote.Get has already read the body, up
-// to its own 100 MiB limit, and decoded it once before it returns.
+// refuseImageManifest is refuseLayerCount and refuseConfigSize over a resolved
+// image's manifest, with the byte cap applied before the manifest is decoded. It
+// cannot bound the registry read: go-containerregistry's remote.Get has already
+// read the body, up to its own 100 MiB limit, and decoded it once before it
+// returns.
 func refuseImageManifest(img ggcrv1.Image) error {
 	raw, err := img.RawManifest()
 	if err != nil {
@@ -1337,7 +1341,10 @@ func refuseImageManifest(img ggcrv1.Image) error {
 	if err != nil {
 		return fmt.Errorf("manifest: %w", boundErr(err))
 	}
-	return refuseLayerCount(len(mfst.Layers), raw)
+	if err := refuseLayerCount(len(mfst.Layers), raw); err != nil {
+		return err
+	}
+	return refuseConfigSize(mfst.Config.Size)
 }
 
 // presentLocally reports whether ref is on this node for policy's platform: the

@@ -66,6 +66,22 @@ var ErrTooManyLayers = errors.New("image: refusing the manifest, it names too ma
 // would be fetched and committed only to fail at the record.
 var ErrManifestTooLarge = errors.New("image: refusing the manifest, its bytes exceed the manifest size cap")
 
+// ErrConfigSizeRejected reports a manifest whose config descriptor declares a
+// negative size or one over maxArchiveMetadataBytes. The config is read whole
+// into memory at the size its manifest declares, before any space is reserved,
+// so that size is checked before the config is requested; the unpacker refuses a
+// larger config in any case.
+var ErrConfigSizeRejected = errors.New("image: refusing the manifest, its declared config size is out of range")
+
+// refuseConfigSize is the config half of the manifest limit: size is the config
+// descriptor's declared size.
+func refuseConfigSize(size int64) error {
+	if size < 0 || size > maxArchiveMetadataBytes {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrConfigSizeRejected, size, maxArchiveMetadataBytes)
+	}
+	return nil
+}
+
 // refuseManifestSize is the byte half of the manifest limit, on its own so a
 // path holding the raw bytes can refuse them before it decodes them.
 func refuseManifestSize(rawManifest []byte) error {

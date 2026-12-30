@@ -608,7 +608,8 @@ func (s *imagesService) resolveTarget(ctx context.Context, verb, ref, digest str
 // code, because a wrong code is acted on and an honest Internal is read.
 func pullStatusError(err error) error {
 	switch {
-	case errors.Is(err, image.ErrTooManyLayers), errors.Is(err, image.ErrManifestTooLarge):
+	case errors.Is(err, image.ErrTooManyLayers), errors.Is(err, image.ErrManifestTooLarge),
+		errors.Is(err, image.ErrConfigSizeRejected):
 		// The manifest is over a node limit. Permanent for this digest: no
 		// retry shrinks it, so it is a precondition, not a transient fault.
 		// Before not-present: a Never pull of a stored entry over the limit

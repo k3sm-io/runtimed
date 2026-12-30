@@ -779,6 +779,29 @@ func TestRefuseImageManifestCapsBytesBeforeDecoding(t *testing.T) {
 			img:     func(t *testing.T) ggcrv1.Image { return layerLimitImage(t, 2) },
 			decodes: 1,
 		},
+		{
+			name: "declared config size at the cap",
+			img: func(t *testing.T) ggcrv1.Image {
+				return declaredConfigImage{Image: layerLimitImage(t, 2), size: maxArchiveMetadataBytes}
+			},
+			decodes: 1,
+		},
+		{
+			name: "declared config size over the cap",
+			img: func(t *testing.T) ggcrv1.Image {
+				return declaredConfigImage{Image: layerLimitImage(t, 2), size: maxArchiveMetadataBytes + 1}
+			},
+			want:    ErrConfigSizeRejected,
+			decodes: 1,
+		},
+		{
+			name: "negative declared config size",
+			img: func(t *testing.T) ggcrv1.Image {
+				return declaredConfigImage{Image: layerLimitImage(t, 2), size: -1}
+			},
+			want:    ErrConfigSizeRejected,
+			decodes: 1,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -789,6 +812,9 @@ func TestRefuseImageManifestCapsBytesBeforeDecoding(t *testing.T) {
 			}
 			if n := img.manifestReads.Load(); n != tc.decodes {
 				t.Errorf("manifest decoded %d times, want %d", n, tc.decodes)
+			}
+			if n := img.configReads.Load(); n != 0 {
+				t.Errorf("image config read %d times by the manifest check, want 0", n)
 			}
 		})
 	}
@@ -810,6 +836,66 @@ func TestRemoteFetchRefusesAnOversizedIndex(t *testing.T) {
 	img, err := RemoteFetch(context.Background(), host+"/bigindex:v1", nil, nativePolicy())
 	if img != nil || !errors.Is(err, ErrManifestTooLarge) {
 		t.Fatalf("RemoteFetch = (%v, %v), want ErrManifestTooLarge", img, err)
+	}
+}
+
+// declaredConfigImage is an image whose manifest declares size for its config.
+type declaredConfigImage struct {
+	ggcrv1.Image
+	size int64
+}
+
+func (d declaredConfigImage) Manifest() (*ggcrv1.Manifest, error) {
+	m, err := d.Image.Manifest()
+	if err != nil {
+		return nil, err
+	}
+	m = m.DeepCopy()
+	m.Config.Size = d.size
+	return m, nil
+}
+
+// TestPullRefusesAConfigSizeOutOfRange: a manifest declaring a negative config
+// size, or one over the cap, is refused before the config is requested, on the
+// resolve route and on the ingest route each on its own.
+func TestPullRefusesAConfigSizeOutOfRange(t *testing.T) {
+	for _, size := range []int64{-1, maxArchiveMetadataBytes + 1} {
+		t.Run(fmt.Sprintf("in-process %d bytes", size), func(t *testing.T) {
+			// Served by a static fetcher, so ingestVia is the only guard.
+			img := &configCountingImage{Image: declaredConfigImage{Image: layerLimitImage(t, 2), size: size}}
+			cache, err := NewCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			obs := newAcquireObserver(cache)
+			p, err := NewPuller(cache, staticFetch(img), NoLocalIndex{},
+				WithFreeBytes(fixedFreeBytes(64<<30)), WithSpaceLedger(obs.ledger))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.Pull(context.Background(), "example.com/bigconfig:v1", nil, nativePolicy(), runtimev1.ImagePullPolicy_IMAGE_PULL_POLICY_ALWAYS)
+			if !errors.Is(err, ErrConfigSizeRejected) {
+				t.Fatalf("Pull error = %v, want ErrConfigSizeRejected", err)
+			}
+			if n := img.configReads.Load(); n != 0 {
+				t.Errorf("image config read %d times before the refusal, want 0", n)
+			}
+			obs.requireNoneAcquired(t)
+		})
+		t.Run(fmt.Sprintf("registry %d bytes", size), func(t *testing.T) {
+			// The registry serves no config blob, so a check made after the
+			// config request would report that request's failure instead.
+			body := []byte(fmt.Sprintf(
+				`{"schemaVersion":2,"mediaType":%q,"config":{"mediaType":%q,"size":%d,"digest":%q},"layers":[]}`,
+				types.OCIManifestSchema1, types.OCIConfigJSON, size, digestOf([]byte("{}"))))
+			host := rawRegistry(t, map[string]rawResponse{
+				"/v2/bigconfig/manifests/v1": {mediaType: string(types.OCIManifestSchema1), body: body},
+			})
+			img, err := RemoteFetch(context.Background(), host+"/bigconfig:v1", nil, nativePolicy())
+			if img != nil || !errors.Is(err, ErrConfigSizeRejected) {
+				t.Fatalf("RemoteFetch = (%v, %v), want ErrConfigSizeRejected", img, err)
+			}
+		})
 	}
 }
 
