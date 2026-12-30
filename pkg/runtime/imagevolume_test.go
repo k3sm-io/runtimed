@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -231,18 +232,25 @@ func (h holdlessPuller) PullForPod(ctx context.Context, ref string, cred *image.
 // success without writing the pod's hold fails the mount closed, so a
 // wrapper that drops WithHold cannot skip the re-check silently.
 func TestCreatePodImageVolumeRefusesPullWithoutHold(t *testing.T) {
-	rt := newTestRuntime(t, Deps{ArtifactPuller: holdlessPuller{&scriptedArtifactPuller{}}})
+	logs := &lockedBuffer{}
+	cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+	rt := newTestRuntimeCfg(t, cfg, Deps{ArtifactPuller: holdlessPuller{&scriptedArtifactPuller{}}})
 	resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: imageVolumeBox(rt, "pod-holdless", artifactTestHost+"/models/tiny:v1")})
 	if err != nil {
 		t.Fatalf("CreatePod: %v", err)
 	}
-	if !strings.HasPrefix(resp.GetError().GetMessage(), "ArtifactMountRefused") || !strings.Contains(resp.GetError().GetMessage(), errHoldNotWritten.Error()) {
-		t.Errorf("error = %q, want ArtifactMountRefused naming the missing hold", resp.GetError().GetMessage())
+	if msg := resp.GetError().GetMessage(); !strings.HasPrefix(msg, "ArtifactMountRefused") || !strings.Contains(msg, holdRefusedSentence) {
+		t.Errorf("error = %q, want ArtifactMountRefused saying %q", msg, holdRefusedSentence)
 	}
+	assertCauseLoggedOnce(t, logs.String(), errHoldNotWritten.Error(), "level=ERROR", `msg="create pod failed"`)
 	if resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP {
 		t.Errorf("reason = %v, want ROOTFS_SETUP", resp.GetFailureReason())
 	}
 }
+
+// holdRefusedSentence is what a pod is told when its artifact hold could not be
+// written; the cause is in the daemon log.
+const holdRefusedSentence = "could not be recorded in the pod's artifact hold; the daemon log has the cause"
 
 // holdPuller runs the WithHold callback runs times against res, then reports
 // success with res, as a puller that misuses the hold contract would.
@@ -264,7 +272,7 @@ func (h holdPuller) PullForPod(ctx context.Context, _ string, _ *image.RegistryC
 
 // TestCreatePodImageVolumeHoldFailures: a hold the index refuses, and a hold
 // a puller runs twice, each fail the mount closed with ArtifactMountRefused
-// and ROOTFS_SETUP, naming the cause, and the failed create leaves no hold.
+// and ROOTFS_SETUP, logging the cause, and the failed create leaves no hold.
 func TestCreatePodImageVolumeHoldFailures(t *testing.T) {
 	good := artifact.Result{ManifestDigest: sha([]byte("m")), ConfigDigest: sha([]byte("c")), LayerDigests: []string{sha([]byte("l"))}}
 	bad := good
@@ -279,14 +287,17 @@ func TestCreatePodImageVolumeHoldFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.p.scriptedArtifactPuller = &scriptedArtifactPuller{}
-			rt := newTestRuntime(t, Deps{ArtifactPuller: tc.p})
+			logs := &lockedBuffer{}
+			cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+			rt := newTestRuntimeCfg(t, cfg, Deps{ArtifactPuller: tc.p})
 			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: imageVolumeBox(rt, "pod-holdfail", artifactTestHost+"/models/tiny:v1")})
 			if err != nil {
 				t.Fatalf("CreatePod: %v", err)
 			}
-			if msg := resp.GetError().GetMessage(); !strings.HasPrefix(msg, "ArtifactMountRefused") || !strings.Contains(msg, tc.want) {
-				t.Errorf("error = %q, want ArtifactMountRefused naming %q", msg, tc.want)
+			if msg := resp.GetError().GetMessage(); !strings.HasPrefix(msg, "ArtifactMountRefused") || !strings.Contains(msg, holdRefusedSentence) {
+				t.Errorf("error = %q, want ArtifactMountRefused saying %q", msg, holdRefusedSentence)
 			}
+			assertCauseLoggedOnce(t, logs.String(), tc.want, "level=ERROR", `msg="create pod failed"`)
 			if resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP {
 				t.Errorf("reason = %v, want ROOTFS_SETUP", resp.GetFailureReason())
 			}

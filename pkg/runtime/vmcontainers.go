@@ -282,6 +282,18 @@ func vmExtraRootfsImage(ordered []vmContainer) (string, bool) {
 	return "", false
 }
 
+// materializeStartError is the start failure for vm container name whose image
+// ref could not be materialized into the pod's rootfs; err names the rootfs
+// and the store's paths. A path collision is the one cause a client can act on,
+// so its sentence carries the collision's own text (the image's case-only pair
+// and the remedy, never the probe error); any other cause is a fixed sentence.
+func materializeStartError(name, ref string, err error) error {
+	if msg, ok := image.PathCollisionMessage(err); ok {
+		return withClientMessage(fmt.Sprintf("container %s: image %q could not be unpacked: %s; the daemon log has the full error", name, ref, msg), err)
+	}
+	return withClientMessage(fmt.Sprintf("container %s: image %q could not be materialized; the daemon log has the cause", name, ref), err)
+}
+
 // resolveVMContainer resolves one container: pull, read the image config, merge
 // it with the pod spec, and map the result onto the guest carrier — plus the
 // host-side record of what the image step did (vmImagePull).
@@ -345,7 +357,7 @@ func (r *Runtime) resolveVMContainer(ctx context.Context, box *runtimev1.PodBox,
 	}
 	res, err := r.puller.Pull(ctx, ref, pullCred, pullPolicy(backend), c.GetImagePullPolicy())
 	if err != nil {
-		return failed(pullFailureReason(c, err), fmt.Errorf("pull image %q: %w", ref, err))
+		return failed(pullFailureReason(c, err), withClientMessage(fmt.Sprintf("container %s: image %q could not be pulled; the daemon log has the cause", name, ref), fmt.Errorf("pull image %q: %w", ref, err)))
 	}
 	// RECORD the ROOT, then release the LEASE — the ordering resolveBinary
 	// documents: the blobs are on disk and named by nothing until the record
@@ -353,7 +365,8 @@ func (r *Runtime) resolveVMContainer(ctx context.Context, box *runtimev1.PodBox,
 	// deletes into.
 	if err := r.recordPodImage(box.GetPodId(), res.Manifest); err != nil {
 		res.Lease.Release()
-		return failed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL, err)
+		return failed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
+			withClientMessage(fmt.Sprintf("container %s: image %q could not be recorded for the pod; the daemon log has the cause", name, ref), err))
 	}
 	res.Lease.Release()
 
@@ -392,7 +405,7 @@ func (r *Runtime) resolveVMContainer(ctx context.Context, box *runtimev1.PodBox,
 		}
 		mat, merr := r.unpacker.MaterializeTree(ctx, res.Manifest, policy, rootfsDest)
 		if merr != nil {
-			return rootfsFailed(fmt.Errorf("materialize image %q into %s: %w", ref, rootfsDest, merr))
+			return rootfsFailed(materializeStartError(name, ref, fmt.Errorf("materialize image %q into %s: %w", ref, rootfsDest, merr)))
 		}
 		r.log.Debug("materialized vm pod rootfs",
 			"pod", box.GetPodId(), "container", name, "image", ref, "rootfs", rootfsDest,
@@ -404,7 +417,7 @@ func (r *Runtime) resolveVMContainer(ctx context.Context, box *runtimev1.PodBox,
 	runCfg, err := r.unpacker.ImageRunConfig(res.Manifest)
 	if err != nil {
 		return failed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
-			fmt.Errorf("read image config for %q: %w", ref, err))
+			withClientMessage(fmt.Sprintf("container %s: image %q could not be read; the daemon log has the cause", name, ref), fmt.Errorf("read image config for %q: %w", ref, err)))
 	}
 	run, err := image.MergeRunSpec(runCfg, runSpecRequest(box, c, int64(cred.UID)))
 	switch {
@@ -414,8 +427,9 @@ func (r *Runtime) resolveVMContainer(ctx context.Context, box *runtimev1.PodBox,
 		// CONTAINER_CONFIG is container-class, which is what the provider
 		// parks as a waiting container on the vm spine (one guest per pod, so
 		// there is no partly started pod to hold the state). The message
-		// starts with "container <name>:" so the provider can attribute it.
-		return failed(runtimev1.FailureReason_FAILURE_REASON_CONTAINER_CONFIG, err)
+		// starts with "container <name>:" so the provider can attribute it,
+		// and the kubelet's refusal is its text (tenantText).
+		return failed(runtimev1.FailureReason_FAILURE_REASON_CONTAINER_CONFIG, tenantText(err))
 	case err != nil:
 		// Any other merge refusal (no command anywhere) is a POD-SPEC verdict
 		// with nothing to retry, as before.

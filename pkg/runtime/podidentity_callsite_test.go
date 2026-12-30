@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,38 +70,75 @@ func TestStartContainerRefusesAPodIdentity(t *testing.T) {
 
 // TestExecRefusesAPodIdentity drives Exec through its stream entry point with
 // fakes and pins that an exec whose resolved credential the pod identity rule
-// refuses is PermissionDenied before the command is wrapped. The pod is
-// created with an allowed identity and its box then carries a login-range
-// pod runAsUser, so only Exec's own check stands between the request and
-// WrapCommand; removing it fails this test.
+// refuses is PermissionDenied before the command is wrapped, and that the reply
+// names only the rule: the host group a gid belongs to is in the daemon's one
+// Warn line. The pod is created with an allowed identity and its box then
+// carries a refused one, so only Exec's own check stands between the request
+// and WrapCommand; removing it fails this test.
 func TestExecRefusesAPodIdentity(t *testing.T) {
-	be := &recordingExecBackend{}
-	w := newBlockingWaiter()
-	rt := newTestRuntime(t, Deps{Backend: be, Waiter: w})
-	mustCreatePod(t, rt, hostBinBox(rt, "pod-exec-refused"))
-	defer w.release(1001)
+	const hostGroup = "PLANTED-HOST-GROUP"
+	for _, tc := range []struct {
+		name string
+		psc  *runtimev1.PodSecurityContext
+		want string
+		logs string
+	}{
+		{
+			name: "login-range uid",
+			psc:  &runtimev1.PodSecurityContext{RunAsUser: 501, RunAsGroup: 300},
+			want: "exec: pod uid refused: a pod may not run as the uid its runAsUser gives it; the daemon log has the cause",
+			logs: supervisor.ErrPodUIDRefused.Error(),
+		},
+		{
+			name: "host-assigned group",
+			psc:  &runtimev1.PodSecurityContext{RunAsUser: 300, RunAsGroup: 310},
+			want: "exec: pod group refused: a pod may not hold a group its securityContext gives it; the daemon log has the cause",
+			logs: hostGroup,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &lockedBuffer{}
+			cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+			be := &recordingExecBackend{}
+			w := newBlockingWaiter()
+			rt := newTestRuntimeCfg(t, cfg, Deps{
+				Backend: be,
+				Waiter:  w,
+				lookupGroup: func(gid int) (string, bool, error) {
+					return hostGroup, gid == 310, nil
+				},
+			})
+			mustCreatePod(t, rt, hostBinBox(rt, "pod-exec-refused"))
+			defer w.release(1001)
 
-	rt.mu.Lock()
-	p := rt.pods["pod-exec-refused"]
-	p.box.PodSecurityContext = &runtimev1.PodSecurityContext{RunAsUser: 501, RunAsGroup: 300}
-	rt.mu.Unlock()
-	be.mu.Lock()
-	wrapped := len(be.argvs)
-	be.mu.Unlock()
+			rt.mu.Lock()
+			p := rt.pods["pod-exec-refused"]
+			p.box.PodSecurityContext = tc.psc
+			rt.mu.Unlock()
+			be.mu.Lock()
+			wrapped := len(be.argvs)
+			be.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	st := newFakeExecStream(ctx)
-	st.feed(&runtimev1.ExecRequest{PodId: "pod-exec-refused", Command: []string{"/bin/echo", "hi"}})
-	st.closeSend()
-	err := rt.Exec(st)
-	if status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), "pod uid refused") {
-		t.Fatalf("Exec = %v, want PermissionDenied naming the pod uid rule", err)
-	}
-	be.mu.Lock()
-	defer be.mu.Unlock()
-	if len(be.argvs) != wrapped {
-		t.Errorf("Exec wrapped a command after the refusal: %v", be.argvs[wrapped:])
+			before := logs.String()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			st := newFakeExecStream(ctx)
+			st.feed(&runtimev1.ExecRequest{PodId: "pod-exec-refused", Command: []string{"/bin/echo", "hi"}})
+			st.closeSend()
+			err := rt.Exec(st)
+			if status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("Exec = %v, want PermissionDenied", err)
+			}
+			if msg := status.Convert(err).Message(); msg != tc.want {
+				t.Errorf("reply = %q, want %q", msg, tc.want)
+			}
+			assertLoggedOnce(t, strings.TrimPrefix(logs.String(), before), "exec failed", []string{tc.logs, "pod-exec-refused"})
+			be.mu.Lock()
+			defer be.mu.Unlock()
+			if len(be.argvs) != wrapped {
+				t.Errorf("Exec wrapped a command after the refusal: %v", be.argvs[wrapped:])
+			}
+		})
 	}
 }
 
@@ -147,6 +185,9 @@ func TestStartContainerResolvesTheServiceOwnerEachStart(t *testing.T) {
 	resp := start("pod-after-install")
 	if resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX || !strings.Contains(resp.GetError().GetMessage(), "pod uid refused") {
 		t.Fatalf("start after the work dir is installed = %v (reason %v), want a pod uid refusal", resp.GetError(), resp.GetFailureReason())
+	}
+	if msg := resp.GetError().GetMessage(); strings.Contains(msg, stateDir) {
+		t.Errorf("refusal %q names the daemon's work dir", msg)
 	}
 	be.mu.Lock()
 	defer be.mu.Unlock()

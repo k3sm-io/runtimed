@@ -23,6 +23,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -107,13 +108,14 @@ func pushOSImage(t *testing.T, host, repo, osName string, entries []caseEntry) s
 	return ref.String()
 }
 
-// linkRig is the native-spine runtime plus the two fakes the assertions read:
-// the spawner (how many spawns happened) and the waiter (how many WaitExit
-// calls are still blocked).
+// linkRig is the native-spine runtime plus what the assertions read: the
+// spawner (how many spawns happened), the waiter (how many WaitExit calls are
+// still blocked) and the daemon log (the full cause, host paths included).
 type linkRig struct {
 	rt     *Runtime
 	spawn  *fakeSpawner
 	waiter *trackingWaiter
+	logs   *lockedBuffer
 }
 
 // spawns is how many processes the fake spawner has started so far.
@@ -197,7 +199,9 @@ func newNativeLinkRig(t *testing.T) linkRig {
 	}
 	w := &trackingWaiter{blockingWaiter: newBlockingWaiter()}
 	sp := &fakeSpawner{}
-	rt := newTestRuntimeCfg(t, Config{Root: root}, Deps{
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	rt := newTestRuntimeCfg(t, Config{Root: root, Logger: logger}, Deps{
 		Puller: puller, Unpacker: unpacker, Spawner: sp, Waiter: w, Cache: cache,
 	})
 	rec := &recordingSignalGroup{onKill: func(pid int) { w.release(pid) }}
@@ -211,14 +215,15 @@ func newNativeLinkRig(t *testing.T) linkRig {
 			t.Errorf("%d WaitExit call(s) still blocked after the runtime closed", n)
 		}
 	})
-	return linkRig{rt: rt, spawn: sp, waiter: w}
+	return linkRig{rt: rt, spawn: sp, waiter: w, logs: logs}
 }
 
-// assertRefusedByLink fails unless the verb's response names the
-// destination-link refusal: the typed reason the image-resolve path returns for
-// a materialize failure, and the sentinel's own text in the message. Any other
+// assertRefusedByLink fails unless the verb was refused by a destination link:
+// the response has the typed reason the image-resolve path returns for a
+// materialize failure, that failure's fixed sentence and the sentinel's own
+// text, with no host path, and the sentinel is in the daemon log too. Any other
 // failure (a spawn error, a pull error) carries a different reason or message.
-func assertRefusedByLink(t *testing.T, verb string, st *rpcstatus.Status, reason runtimev1.FailureReason) {
+func (lr linkRig) assertRefusedByLink(t *testing.T, verb string, st *rpcstatus.Status, reason runtimev1.FailureReason) {
 	t.Helper()
 	if st == nil {
 		t.Fatalf("%s reported success through a rootfs link", verb)
@@ -227,8 +232,17 @@ func assertRefusedByLink(t *testing.T, verb string, st *rpcstatus.Status, reason
 		t.Errorf("%s failure_reason = %v, want %v (a materialize refusal)",
 			verb, reason, runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL)
 	}
+	if want := "could not be prepared; the daemon log has the cause"; !strings.Contains(st.GetMessage(), want) {
+		t.Errorf("%s error message = %q, want it to carry %q", verb, st.GetMessage(), want)
+	}
 	if want := image.ErrDestinationLink.Error(); !strings.Contains(st.GetMessage(), want) {
 		t.Errorf("%s error message = %q, want it to carry %q", verb, st.GetMessage(), want)
+	}
+	if strings.Contains(st.GetMessage(), lr.rt.cfg.Root) {
+		t.Errorf("%s error message = %q names a host path", verb, st.GetMessage())
+	}
+	if want := image.ErrDestinationLink.Error(); !strings.Contains(lr.logs.String(), want) {
+		t.Errorf("the daemon log lacks the cause %q of the refused %s:\n%s", want, verb, lr.logs.String())
 	}
 }
 
@@ -381,6 +395,12 @@ func TestRestartNeverSignsThroughAReplacedRootfs(t *testing.T) {
 			if want := image.ErrSignTarget.Error(); !strings.Contains(resp.GetError().GetMessage(), want) {
 				t.Errorf("error message = %q, want it to carry %q", resp.GetError().GetMessage(), want)
 			}
+			if msg := resp.GetError().GetMessage(); strings.Contains(msg, rt.cfg.Root) {
+				t.Errorf("error message = %q names a host path", msg)
+			}
+			if want := image.ErrSignTarget.Error(); !strings.Contains(lr.logs.String(), want) {
+				t.Errorf("the daemon log lacks the cause %q:\n%s", want, lr.logs.String())
+			}
 			if got := lr.spawns(); got != spawnsBefore {
 				t.Errorf("spawns = %d after the refused restart, want %d", got, spawnsBefore)
 			}
@@ -440,7 +460,7 @@ func TestRestartContainerRefusesRootfsSymlinkEscape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RestartContainer: %v", err)
 		}
-		assertRefusedByLink(t, "RestartContainer", resp.GetError(), resp.GetFailureReason())
+		lr.assertRefusedByLink(t, "RestartContainer", resp.GetError(), resp.GetFailureReason())
 		if got := lr.spawns(); got != spawnsBefore {
 			t.Errorf("spawns = %d after the refused restart, want %d (no spawn through the link)", got, spawnsBefore)
 		}
@@ -477,7 +497,7 @@ func TestRestartContainerRefusesRootfsSymlinkEscape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StartContainer: %v", err)
 		}
-		assertRefusedByLink(t, "StartContainer", resp.GetError(), resp.GetFailureReason())
+		lr.assertRefusedByLink(t, "StartContainer", resp.GetError(), resp.GetFailureReason())
 		if got := lr.spawns(); got != spawnsBefore {
 			t.Errorf("spawns = %d after the refused start, want %d (no spawn through the link)", got, spawnsBefore)
 		}
@@ -513,7 +533,7 @@ func TestRestartContainerRefusesRootfsSymlinkEscape(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RestartContainer: %v", err)
 		}
-		assertRefusedByLink(t, "RestartContainer", resp.GetError(), resp.GetFailureReason())
+		lr.assertRefusedByLink(t, "RestartContainer", resp.GetError(), resp.GetFailureReason())
 		if got := lr.spawns(); got != spawnsBefore {
 			t.Errorf("spawns = %d after the refused restart, want %d (the link's target must not run)", got, spawnsBefore)
 		}

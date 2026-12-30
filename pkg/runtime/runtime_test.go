@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/netip"
 	"os"
@@ -33,6 +34,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
 
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/mount"
@@ -1984,6 +1986,49 @@ func TestCreatePodRefusesAnFSGroupOutsideTheAllowList(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(rt.cache.PodsRoot(), id)); !os.IsNotExist(err) {
 			t.Errorf("fsGroup %d: the refused pod left its dir (stat err %v)", gid, err)
 		}
+	}
+}
+
+// TestCreatePodFSGroupRefusalNamesOnlyTheRule: every refused fsGroup gets the
+// same reply, so a tenant that walks gids reads neither a host group's name nor
+// which part of the rule refused it. The cause is in the daemon's one line.
+func TestCreatePodFSGroupRefusalNamesOnlyTheRule(t *testing.T) {
+	const want = `"invalid pod box: fsGroup refused: a pod may not be given the group its fsGroup names; the daemon log has the cause"`
+	for _, tc := range []struct {
+		name string
+		gid  int64
+		logs string
+	}{
+		{"negative", -5, "-5"},
+		{"beyond_gid_t", int64(math.MaxInt32) + 1, "2147483648"},
+		{"system_group", 20, "(staff)"},
+		{"below_the_floor", 999, "is below"},
+		{"assigned_group", 1999999, "PLANTED-HOST-GROUP"},
+		{"lookup_fails", 1999998, "PLANTED-LOOKUP-ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &lockedBuffer{}
+			cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+			rt := newTestRuntimeCfg(t, cfg, Deps{Spawner: &fakeSpawner{}, lookupGroup: func(gid int) (string, bool, error) {
+				if gid == 1999998 {
+					return "", false, errors.New("PLANTED-LOOKUP-ERROR")
+				}
+				return "PLANTED-HOST-GROUP", gid == 1999999, nil
+			}})
+			box := hostBinBox(rt, "pod-fsg-reply")
+			box.PodSecurityContext = &runtimev1.PodSecurityContext{FsGroup: tc.gid}
+			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil {
+				t.Fatalf("CreatePod transport: %v", err)
+			}
+			if got := codes.Code(resp.GetError().GetCode()); got != codes.InvalidArgument || resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX {
+				t.Errorf("CreatePod code %v reason %v, want an invalid pod box", got, resp.GetFailureReason())
+			}
+			if msg := resp.GetError().GetMessage(); msg != want {
+				t.Errorf("reply = %s, want %s", msg, want)
+			}
+			assertLoggedOnceAt(t, logs.String(), "level=ERROR", "create pod failed", []string{tc.logs, "pod-fsg-reply"})
+		})
 	}
 }
 
