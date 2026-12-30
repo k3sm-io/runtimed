@@ -18,7 +18,9 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"os"
+	"syscall"
 	"time"
 )
 
@@ -46,6 +48,15 @@ const DefaultExitObservationGrace = 2 * time.Second
 //     returns WITHOUT sending killSig — the reaper already collected the status,
 //     so there is no double-kill and no leaked timer. On the deadline (or ctx
 //     cancellation) it escalates to killSig.
+//   - termSig cannot be sent: the group may still be alive, so it escalates to
+//     killSig at once instead of returning or spending the grace, and returns
+//     the termSig error next to the outcome (joined with killSig's error if that
+//     fails too). Nothing more is sent when the group is known to be gone: an
+//     ESRCH, which is not an error, or an exit the reaper has already reported.
+//     Its pgid may name an unrelated group by then.
+//
+// escalated means killSig was SENT. When the killSig send itself fails, on any
+// path, escalated and observed are false, there is no wait, and err says why.
 //
 // EVERY path that sends killSig then WAITS for the reaper's exit observation,
 // bounded by exitWait (<= 0 selects DefaultExitObservationGrace), and reports
@@ -75,12 +86,25 @@ const DefaultExitObservationGrace = 2 * time.Second
 func GracefulStop(ctx context.Context, pgid int, grace time.Duration, exited <-chan struct{}, termSig, killSig os.Signal, signal func(pgid int, sig os.Signal) error, exitWait time.Duration) (escalated, observed bool, err error) {
 	if grace <= 0 {
 		if err := signal(pgid, killSig); err != nil {
-			return true, false, err
+			return false, false, err
 		}
 		return true, awaitExit(exited, exitWait), nil
 	}
-	if err := signal(pgid, termSig); err != nil {
-		return false, false, err
+	if termErr := signal(pgid, termSig); termErr != nil {
+		// SignalGroup already maps ESRCH to nil; this is for a signaller that
+		// passes it up.
+		if errors.Is(termErr, syscall.ESRCH) {
+			return false, awaitExit(exited, exitWait), nil
+		}
+		select {
+		case <-exited:
+			return false, true, termErr
+		default:
+		}
+		if err := signal(pgid, killSig); err != nil {
+			return false, false, errors.Join(termErr, err)
+		}
+		return true, awaitExit(exited, exitWait), termErr
 	}
 	t := time.NewTimer(grace)
 	defer t.Stop() // stop the timer on every path (incl. early exit) — no leak
@@ -95,7 +119,7 @@ func GracefulStop(ctx context.Context, pgid int, grace time.Duration, exited <-c
 		// half-terminated pod behind.
 	}
 	if err := signal(pgid, killSig); err != nil {
-		return true, false, err
+		return false, false, err
 	}
 	return true, awaitExit(exited, exitWait), nil
 }

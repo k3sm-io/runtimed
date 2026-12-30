@@ -26,6 +26,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"k3sm.io/runtimed/pkg/pathsafe"
 )
 
 // PodReferencesName is the per-pod reachability record the daemon writes inside
@@ -49,6 +54,31 @@ const PodReferencesName = "images.json"
 // So an unreadable, absent, malformed, or unexpected node anywhere under the
 // pods tree aborts the whole prune with this error and deletes nothing.
 var ErrRootsIncomplete = errors.New("image: reachability root set is incomplete")
+
+// ErrPodReferencesInvalid reports that a pod dir already holds an entry at
+// PodReferencesName that is not a usable record: not a regular file (a
+// directory, a symlink, a device), larger than maxPodReferencesBytes, or not
+// decodable as the record. EnsurePodReferences refuses it rather than accept it
+// as "already there", because Roots would then fail closed for the whole node.
+// The ensure step leaves the entry untouched; the failed create's pod-dir
+// cleanup is what clears it. writePodReferences returns it too, for a record it
+// is asked to write that names a digest the readers would refuse. Its text names
+// no host path, so it is safe in an RPC response.
+var ErrPodReferencesInvalid = errors.New("image: pod reachability record is not a valid record")
+
+// ErrPodReferencesTooLarge reports that a pod reachability record would
+// serialize to more than maxPodReferencesBytes. writePodReferences refuses to
+// write it, because every reader refuses a record that large and Roots would
+// then fail closed for the whole node; the pod's existing record is left as it
+// was. Its text names no host path and no registry-supplied text, so it is safe
+// in an RPC response.
+var ErrPodReferencesTooLarge = errors.New("image: pod reachability record is too large")
+
+// maxPodReferencesBytes bounds the read of an existing pod reachability record
+// at ensure time. A record holds one ImageRoot per image the pod pulled, each a
+// reference and a handful of digests, so this is orders of magnitude above any
+// real record while keeping a planted file from being read whole.
+const maxPodReferencesBytes = 8 << 20
 
 // ImageRoot is one daemon-authored reachability root: the blobs one pod
 // resolved for one image reference.
@@ -89,7 +119,10 @@ type podReferences struct {
 }
 
 // EnsurePodReferences creates an EMPTY reachability record for podID if none
-// exists, and is a no-op if one does.
+// exists, and is a no-op if a valid one does. An existing entry that is not a
+// regular file holding a decodable record whose every digest parses is refused with
+// ErrPodReferencesInvalid and left untouched: accepting it would let the create
+// succeed and then fail Roots for the whole node.
 //
 // Every pod dir must carry a record from the moment it exists, including a pod
 // that pulls nothing (a native host-binary pod, a vm pod). Absence is what
@@ -98,13 +131,123 @@ type podReferences struct {
 // pod. Creating the empty record at pod-dir creation is what keeps absence rare
 // enough to be treated as the anomaly it is.
 func (c *Cache) EnsurePodReferences(podID PodID) error {
-	dir := c.PodDir(podID)
-	if _, err := os.Lstat(filepath.Join(dir, PodReferencesName)); err == nil {
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("stat pod references %s: %w", podID, err)
+	path := filepath.Join(c.PodDir(podID), PodReferencesName)
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return c.writePodReferences(podID, nil)
 	}
-	return c.writePodReferences(podID, nil)
+	if err != nil {
+		return fmt.Errorf("stat pod references %s: %w", podID, unwrapPath(err))
+	}
+	// An existing entry counts as "already there" only if Roots would accept
+	// it: a regular file (judged on itself, never through a link) that decodes
+	// as the record. Anything else is refused and left exactly as found.
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: pod %s: %s is not a regular file (mode %v)",
+			ErrPodReferencesInvalid, podID, PodReferencesName, fi.Mode().Type())
+	}
+	if err := checkPodReferences(path); err != nil {
+		return fmt.Errorf("%w: pod %s: %v", ErrPodReferencesInvalid, podID, err)
+	}
+	return nil
+}
+
+// recordOpenFlags is the one way this package opens a record it is about to
+// trust: never through a final symlink (O_NOFOLLOW), and O_NONBLOCK so a FIFO
+// planted (or swapped in after a caller's Lstat) cannot block the open waiting
+// for a writer; readCheckedRecord then refuses it on the descriptor. A regular
+// file ignores O_NONBLOCK, so its read is unaffected.
+const recordOpenFlags = os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+
+// maxIndexEntryBytes bounds the read of one image index entry. It must admit every entry FileIndex.Record accepts, or a single large
+// entry makes List fail for the whole node. An entry carries the manifest
+// twice: Raw, capped at maxIndexManifestBytes (4 MiB) and base64-encoded by
+// encoding/json, so at most 4/3 x 4 MiB (about 5.4 MiB); and the protojson copy
+// of the same manifest, which the writer does NOT cap, so no tighter bound is
+// provable from the code. 64 MiB is sixteen times the manifest ceiling, room for
+// the base64 copy plus a protojson copy many times the manifest's size (JSON
+// escaping at worst sixfold a byte), plus the small fixed envelope.
+//
+// Tree records do not share it: they have their own cap, maxTreeRecordBytes
+// (unpack.go), enforced at their writer and both readers.
+const maxIndexEntryBytes = 64 << 20
+
+// readCheckedRecord re-checks on the open descriptor f that it is a regular
+// file (a check made before the open can race a swap) and reads it bounded by
+// limit: a record past the bound is refused, never read whole. Its errors name
+// only name, never a path, and each refusal says which it is.
+func readCheckedRecord(f *os.File, name string, limit int64) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %v", name, unwrapPath(err))
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file (mode %v)", name, fi.Mode().Type())
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %v", name, unwrapPath(err))
+	}
+	if int64(len(buf)) > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", name, limit)
+	}
+	return buf, nil
+}
+
+// checkPodReferences reads the record at path without following a final
+// symlink, re-checks on the open descriptor that it is a regular file (the
+// Lstat in the caller can race a swap), bounds the read, decodes it, and parses
+// every digest it names. Its
+// errors name only PodReferencesName, never path.
+func checkPodReferences(path string) error {
+	f, err := os.OpenFile(path, recordOpenFlags, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %v", PodReferencesName, unwrapPath(err))
+	}
+	defer f.Close()
+	buf, err := readCheckedRecord(f, PodReferencesName, maxPodReferencesBytes)
+	if err != nil {
+		return err
+	}
+	var rec podReferences
+	if err := json.Unmarshal(buf, &rec); err != nil {
+		// Bounded as DATA: encoding/json echoes the offending byte.
+		return fmt.Errorf("decode %s: %v", PodReferencesName, boundErr(err))
+	}
+	// The same digest check Roots applies: a record that decodes but names a
+	// digest this store cannot map to a path would fail Roots just the same.
+	if perr := validateRecordDigests(rec); perr != nil {
+		// Already bounded at the source (see validateRecordDigests).
+		return fmt.Errorf("%s records unusable digest: %v", PodReferencesName, perr)
+	}
+	return nil
+}
+
+// validateRecordDigests parses every digest rec names and returns the first
+// parse failure unwrapped, so each caller adds its own context. The error is
+// ALREADY BOUNDED AT THE SOURCE, so callers apply no second boundErr: it is
+// this package's own error, and parseBlobDigest caps both halves of it —
+// quoteBounded on the registry-supplied digest, boundErr on ggcr's parser
+// message. Wrapping again would only re-quote a quoted string.
+func validateRecordDigests(rec podReferences) error {
+	for _, r := range rec.Images {
+		for _, d := range r.Digests() {
+			if _, err := parseBlobDigest(d); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// unwrapPath strips the host path an *fs.PathError carries, keeping its
+// operation-independent cause, so an error built from it is path-free.
+func unwrapPath(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
 }
 
 // RecordPodImage records that podID references root's blobs, unioning it into
@@ -138,7 +281,14 @@ func (c *Cache) RecordPodImage(podID PodID, root ImageRoot) error {
 // the pod dir), so a crashed write can never leave a TRUNCATED record — which
 // would read back as "this pod references fewer blobs than it does", the one
 // corruption that loses data instead of merely refusing to reclaim it.
+//
+// It refuses, before touching disk, a record its readers would refuse: one
+// naming a digest the store cannot parse, or one over maxPodReferencesBytes.
 func (c *Cache) writePodReferences(podID PodID, roots []ImageRoot) error {
+	if perr := validateRecordDigests(podReferences{Images: roots}); perr != nil {
+		// Already bounded at the source (see validateRecordDigests).
+		return fmt.Errorf("write pod references %s: %w: unusable digest: %v", podID, ErrPodReferencesInvalid, perr)
+	}
 	dir := c.PodDir(podID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create pod dir %s: %w", dir, err)
@@ -149,6 +299,12 @@ func (c *Cache) writePodReferences(podID PodID, roots []ImageRoot) error {
 	buf, err := json.Marshal(podReferences{Images: roots})
 	if err != nil {
 		return fmt.Errorf("encode pod references %s: %w", podID, err)
+	}
+	// Refuse a record every reader would refuse, before anything is written:
+	// on disk it would make Roots fail closed for the whole node.
+	if len(buf) > maxPodReferencesBytes {
+		return fmt.Errorf("write pod references %s: %w: %d bytes exceeds the %d-byte limit",
+			podID, ErrPodReferencesTooLarge, len(buf), maxPodReferencesBytes)
 	}
 	tmp, err := os.CreateTemp(dir, ".images-*")
 	if err != nil {
@@ -177,11 +333,22 @@ func (c *Cache) writePodReferences(podID PodID, roots []ImageRoot) error {
 // empty slice with no error — the caller that is WRITING a record must be able
 // to read the absent one first; it is Roots, the GC's enumerator, that treats
 // absence as fatal.
+//
+// The record is opened with recordOpenFlags and read through readCheckedRecord,
+// as Roots reads it: a FIFO planted at the name is refused on its descriptor
+// rather than blocking the caller, and a record past maxPodReferencesBytes is
+// refused rather than read whole.
 func (c *Cache) PodImageRoots(podID PodID) ([]ImageRoot, error) {
-	buf, err := os.ReadFile(filepath.Join(c.PodDir(podID), PodReferencesName))
+	f, err := os.OpenFile(filepath.Join(c.PodDir(podID), PodReferencesName), recordOpenFlags, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		// Path-free: a container restart publishes this error in its reply.
+		return nil, fmt.Errorf("read pod references %s: %w", podID, unwrapPath(err))
+	}
+	defer f.Close()
+	buf, err := readCheckedRecord(f, PodReferencesName, maxPodReferencesBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read pod references %s: %w", podID, err)
 	}
@@ -325,7 +492,7 @@ func (c *Cache) roots(untracked UntrackedPodFunc) ([]ImageRoot, []string, error)
 			return nil, nil, fmt.Errorf("%w: %q under %s is not a pod directory (mode %v)",
 				ErrRootsIncomplete, name, podsRoot, fi.Mode().Type())
 		}
-		buf, err := readAnchored(root, filepath.Join(name, PodReferencesName))
+		buf, err := readAnchored(root, filepath.Join(name, PodReferencesName), maxPodReferencesBytes)
 		if errors.Is(err, fs.ErrNotExist) && untracked != nil {
 			if id, perr := ParsePodID(name); perr == nil && untracked(id) {
 				skipped = append(skipped, name)
@@ -334,7 +501,7 @@ func (c *Cache) roots(untracked UntrackedPodFunc) ([]ImageRoot, []string, error)
 		}
 		if err != nil {
 			// LOCAL-ONLY, no boundErr: readAnchored fails with an fs.PathError (or
-			// its own not-a-regular-file message) naming a daemon-composed path. The
+			// its own not-a-regular-file or over-the-bound message) naming a daemon-composed path. The
 			// record's CONTENT reaches a message only at the decode below — which is
 			// bounded, because that is where foreign bytes actually arrive.
 			return nil, nil, fmt.Errorf("%w: pod %q: %v", ErrRootsIncomplete, name, err)
@@ -346,18 +513,12 @@ func (c *Cache) roots(untracked UntrackedPodFunc) ([]ImageRoot, []string, error)
 			// references and digests. Bounded as DATA, never adopted.
 			return nil, nil, fmt.Errorf("%w: pod %q: decode %s: %v", ErrRootsIncomplete, name, PodReferencesName, boundErr(err))
 		}
-		for _, r := range rec.Images {
-			for _, d := range r.Digests() {
-				if _, perr := parseBlobDigest(d); perr != nil {
-					// ALREADY BOUNDED AT THE SOURCE, so no second boundErr: perr is this
-					// package's own error, and parseBlobDigest caps both halves of it —
-					// quoteBounded on the registry-supplied digest, boundErr on ggcr's
-					// parser message. Wrapping again would only re-quote a quoted string.
-					return nil, nil, fmt.Errorf("%w: pod %q records unusable digest: %v", ErrRootsIncomplete, name, perr)
-				}
-			}
-			out = append(out, r)
+		if perr := validateRecordDigests(rec); perr != nil {
+			// Already bounded at the source (see validateRecordDigests). Fail-closed:
+			// one unusable digest makes the whole set incomplete.
+			return nil, nil, fmt.Errorf("%w: pod %q records unusable digest: %v", ErrRootsIncomplete, name, perr)
 		}
+		out = append(out, rec.Images...)
 	}
 	return append(out, shared...), skipped, nil
 }
@@ -404,21 +565,44 @@ func operatorRootSet(roots []OperatorImageRoot) []ImageRoot {
 	return out
 }
 
-// readAnchored reads rel through root, refusing anything that is not a regular
-// file. It exists so the "absent" and "not a regular file" cases both surface as
-// errors here rather than as an empty record at the call site.
-func readAnchored(root *os.Root, rel string) ([]byte, error) {
-	f, err := root.Open(rel)
+// readAnchored reads rel through root with the same checked open and bound as
+// the ensure-time check (checkPodReferences): its directory is opened below
+// root one component at a time (pathsafe.OpenDirFrom), each only if it is a real
+// directory, its final component is opened with recordOpenFlags (no symlink
+// followed, no block on a FIFO), and readCheckedRecord refuses anything that is
+// not a regular file or exceeds limit, which each caller sizes to its record
+// kind (maxPodReferencesBytes, MaxArtifactRecordBytes, MaxArtifactHoldBytes,
+// maxIndexEntryBytes for index entries, treeRecordLimit (maxTreeRecordBytes)
+// for tree records). It exists so the "absent" and "not a regular file" cases
+// both surface as errors here rather than as an empty record at the call site;
+// an absent file or directory keeps its fs.ErrNotExist identity.
+//
+// The directory is not opened through root itself: os.Root refuses a link that
+// leaves the root but follows one that stays inside it, whatever flags it is
+// given, so one pod's directory or record could stand in for another's.
+func readAnchored(root *os.Root, rel string, limit int64) ([]byte, error) {
+	top, err := root.Open(".")
 	if err != nil {
 		return nil, err
 	}
+	defer top.Close()
+	dirfd, err := pathsafe.OpenDirFrom(int(top.Fd()), ".", filepath.Dir(rel), false, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirfd)
+	base := filepath.Base(rel)
+	var fd int
+	for {
+		fd, err = unix.Openat(dirfd, base, recordOpenFlags, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return nil, &fs.PathError{Op: "openat", Path: rel, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), rel)
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file (mode %v)", rel, fi.Mode().Type())
-	}
-	return io.ReadAll(f)
+	return readCheckedRecord(f, rel, limit)
 }
