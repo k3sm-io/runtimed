@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"k3sm.io/runtimed/pkg/image"
+	"k3sm.io/runtimed/pkg/pathsafe"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	storagev1 "k3sm.io/apis/storage/v1"
@@ -85,6 +86,12 @@ type Binding struct {
 // escapes the pod rootfs, a missing claim name, or a non-PVC path conflict). Wrap
 // it with %w; test for it with errors.Is.
 var ErrInvalid = errors.New("volume: invalid persistent-volume binding")
+
+// ErrClaimDirNotPlain reports that a claim's data dir, or the namespace dir that
+// holds it, exists as something other than a plain directory (a symlink, dangling
+// or not, or a file), so the claim path does not name the claim's own data. An
+// error that wraps it also wraps ErrInvalid.
+var ErrClaimDirNotPlain = errors.New("claim directory is not a plain directory")
 
 // NewBinder constructs a Binder. class carries the APFS storage root (BasePath);
 // it is defaulted via WithDefaults so a zero-value BasePath falls back to
@@ -237,7 +244,21 @@ func (b *Binder) Bind(ctx context.Context, box *runtimev1.PodBox, rootfs string)
 // exists: a reuse (dir already present) is left untouched (seed-once); a fresh
 // claim is SEEDED-once from a template when one is configured, else
 // empty-created (never a clonefile on the empty hot path).
+//
+// The namespace dir and the claim dir must be plain directories when they exist
+// (ErrClaimDirNotPlain otherwise): os.Stat and os.MkdirAll follow a link, and so
+// does whatever is handed the path next. This is a check of the path as it is
+// now, not a held handle; the pod profile keeps the claim dir's entry in place
+// afterwards (sandbox.GenerateOptions.WritePaths). The storage root above them is
+// the daemon's own configuration, so a linked root stays allowed.
 func (b *Binder) materialize(ctx context.Context, namespace, claimName, dataDir string) (seeded bool, err error) {
+	if err := pathsafe.RefuseSymlinkedPath(filepath.Dir(dataDir), dataDir); err != nil {
+		if errors.Is(err, pathsafe.ErrSymlinkedPath) {
+			return false, fmt.Errorf("%w: %w: %w", ErrInvalid, ErrClaimDirNotPlain, err)
+		}
+		return false, fmt.Errorf("check pv dir: %w", err)
+	}
+
 	if _, statErr := os.Stat(dataDir); statErr == nil {
 		return false, nil // reuse: NEVER re-seed (durable, lifecycle-decoupled)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
@@ -272,10 +293,11 @@ func (b *Binder) materialize(ctx context.Context, namespace, claimName, dataDir 
 }
 
 // linkInto creates a symlink at the pod's (rebased) mount path that points to
-// dataDir. Because k3sm has no mount namespace, an absolute mountPath is
-// interpreted relative to the pod rootfs (mirroring pkg/mount); a path that would
-// escape the rootfs is rejected. A pre-existing symlink at the target is replaced
-// (idempotent re-bind); a pre-existing real file/dir is a conflict (fail closed).
+// dataDir and returns the link's path. Because k3sm has no mount namespace, an
+// absolute mountPath is interpreted relative to the pod rootfs (mirroring
+// pkg/mount); a path that would escape the rootfs is rejected. The link is placed
+// by placeLink, which follows no link below rootfs and says what an existing
+// entry at the path means.
 func linkInto(rootfs, mountPath, subPath, dataDir string) (string, error) {
 	if strings.TrimSpace(mountPath) == "" {
 		return "", fmt.Errorf("%w: empty mount path", ErrInvalid)
@@ -284,21 +306,12 @@ func linkInto(rootfs, mountPath, subPath, dataDir string) (string, error) {
 	if !isUnder(target, rootfs) {
 		return "", fmt.Errorf("%w: mount path %q escapes the pod rootfs", ErrInvalid, filepath.Join(mountPath, subPath))
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", fmt.Errorf("create mount parent %s: %w", filepath.Dir(target), err)
+	rel, err := filepath.Rel(rootfs, target)
+	if err != nil {
+		return "", fmt.Errorf("%w: mount path %q: %w", ErrInvalid, filepath.Join(mountPath, subPath), err)
 	}
-	if fi, lerr := os.Lstat(target); lerr == nil {
-		if fi.Mode()&os.ModeSymlink == 0 {
-			return "", fmt.Errorf("%w: %q already exists and is not a symlink", ErrInvalid, target)
-		}
-		if err := os.Remove(target); err != nil { // stale link (ephemeral, in the pod dir)
-			return "", fmt.Errorf("replace stale pv link %s: %w", target, err)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return "", fmt.Errorf("lstat pv link %s: %w", target, lerr)
-	}
-	if err := os.Symlink(dataDir, target); err != nil {
-		return "", fmt.Errorf("symlink %s -> %s: %w", target, dataDir, err)
+	if err := placeLink(rootfs, rel, dataDir); err != nil {
+		return "", err
 	}
 	return target, nil
 }

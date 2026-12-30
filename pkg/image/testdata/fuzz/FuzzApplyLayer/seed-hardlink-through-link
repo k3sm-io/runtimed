@@ -1,0 +1,2 @@
+go test fuzz v1
+string("d|\nd/f|+in\nl|d\nhl|=l/f\nl/g|=hl\nhl|+new\nl/sub|")
