@@ -186,18 +186,24 @@ func TestPodRecordReadsRefuseALinkedPodDir(t *testing.T) {
 	}
 }
 
-// TestPodRecordWriteFailuresNameNoHostPath pins that a failed write of a pod's
-// record reports its cause and not where the store is: a create or a restart
-// can put the text in its reply.
-func TestPodRecordWriteFailuresNameNoHostPath(t *testing.T) {
+// TestPodRecordWriteFailuresKeepTheirCause pins what a caller of the pod record
+// writer relies on. A failed file operation keeps its cause and its host path,
+// which the daemon log reports, and matches neither record refusal, so a reply
+// adds no refusal text to its fixed sentence. A record the writer refuses
+// matches its own refusal sentinel, whose constant text is what a reply adds.
+func TestPodRecordWriteFailuresKeepTheirCause(t *testing.T) {
 	t.Parallel()
 
+	refusals := []error{ErrPodReferencesInvalid, ErrPodReferencesTooLarge}
 	for _, tc := range []struct {
 		name string
-		// seed makes the write fail.
-		seed func(t *testing.T, cache *Cache, podDir string)
-		step string
-		want error
+		// seed makes the write fail; nil when roots is what is refused.
+		seed  func(t *testing.T, cache *Cache, podDir string)
+		roots []ImageRoot
+		step  string
+		want  error
+		// wantPath is set when the error must name the store's host path.
+		wantPath bool
 	}{
 		{
 			name: "pod dir cannot be created",
@@ -212,8 +218,9 @@ func TestPodRecordWriteFailuresNameNoHostPath(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			step: "create pod dir",
-			want: syscall.ENOTDIR,
+			step:     "create pod dir",
+			want:     syscall.ENOTDIR,
+			wantPath: true,
 		},
 		{
 			name: "temp file cannot be created",
@@ -226,8 +233,9 @@ func TestPodRecordWriteFailuresNameNoHostPath(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = os.Chmod(podDir, 0o755) })
 			},
-			step: "temp pod references",
-			want: fs.ErrPermission,
+			step:     "temp pod references",
+			want:     fs.ErrPermission,
+			wantPath: true,
 		},
 		{
 			// os.Rename reports both of its paths, in an *os.LinkError.
@@ -237,20 +245,40 @@ func TestPodRecordWriteFailuresNameNoHostPath(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			step: "commit pod references",
-			want: fs.ErrExist,
+			step:     "commit pod references",
+			want:     fs.ErrExist,
+			wantPath: true,
+		},
+		{
+			name:  "digest no reader can parse",
+			roots: []ImageRoot{{Reference: "bad:v1", Config: "sha256:not-hex"}},
+			step:  "write pod references",
+			want:  ErrPodReferencesInvalid,
+		},
+		{
+			name:  "one image over the count limit",
+			roots: make([]ImageRoot, maxRecordImages+1),
+			step:  "write pod references",
+			want:  ErrPodReferencesTooLarge,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cache, pid := cacheWithPodDir(t)
-			tc.seed(t, cache, cache.PodDir(pid))
-			err := cache.writePodReferences(pid, nil)
+			if tc.seed != nil {
+				tc.seed(t, cache, cache.PodDir(pid))
+			}
+			err := cache.writePodReferences(pid, tc.roots)
 			if !errors.Is(err, tc.want) || !strings.Contains(err.Error(), tc.step) {
 				t.Fatalf("writePodReferences = %v, want a %q failure carrying %v", err, tc.step, tc.want)
 			}
-			if strings.Contains(err.Error(), cache.Root()) {
-				t.Errorf("err %q names a host path", err)
+			for _, refusal := range refusals {
+				if got, want := errors.Is(err, refusal), tc.want == refusal; got != want {
+					t.Errorf("errors.Is(%v, %v) = %v, want %v", err, refusal, got, want)
+				}
+			}
+			if got := strings.Contains(err.Error(), cache.PodsRoot()); got != tc.wantPath {
+				t.Errorf("err %q names the pods root = %v, want %v", err, got, tc.wantPath)
 			}
 		})
 	}

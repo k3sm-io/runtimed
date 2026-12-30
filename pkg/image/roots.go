@@ -271,17 +271,12 @@ func validateRecordDigests(rec podReferences) error {
 	return nil
 }
 
-// unwrapPath strips the host path an *fs.PathError carries, or the two an
-// *os.LinkError (a rename) does, keeping the operation-independent cause, so an
-// error built from it is path-free.
+// unwrapPath strips the host path an *fs.PathError carries, keeping its
+// operation-independent cause, so an error built from it is path-free.
 func unwrapPath(err error) error {
 	var pe *fs.PathError
 	if errors.As(err, &pe) {
 		return pe.Err
-	}
-	var le *os.LinkError
-	if errors.As(err, &le) {
-		return le.Err
 	}
 	return err
 }
@@ -322,7 +317,9 @@ func (c *Cache) RecordPodImage(podID PodID, root ImageRoot) error {
 // naming a digest the store cannot parse, one over maxPodReferencesBytes, or one
 // over maxRecordImages.
 //
-// Its errors name no host path: a create or a restart can publish them.
+// A failed file operation keeps its host path in the error, because the daemon
+// log is where the operator reads it. The caller that replies to a client words
+// its own message and never publishes this text.
 func (c *Cache) writePodReferences(podID PodID, roots []ImageRoot) error {
 	if perr := validateRecordDigests(podReferences{Images: roots}); perr != nil {
 		// Already bounded at the source (see validateRecordDigests).
@@ -334,7 +331,7 @@ func (c *Cache) writePodReferences(podID PodID, roots []ImageRoot) error {
 	}
 	dir := c.PodDir(podID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("create pod dir %s: %w", podID, unwrapPath(err))
+		return fmt.Errorf("create pod dir %s: %w", dir, err)
 	}
 	if roots == nil {
 		roots = []ImageRoot{}
@@ -351,23 +348,23 @@ func (c *Cache) writePodReferences(podID PodID, roots []ImageRoot) error {
 	}
 	tmp, err := os.CreateTemp(dir, ".images-*")
 	if err != nil {
-		return fmt.Errorf("temp pod references %s: %w", podID, unwrapPath(err))
+		return fmt.Errorf("temp pod references %s: %w", podID, err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName) // no-op after a successful rename
 	if _, err := tmp.Write(buf); err != nil {
 		tmp.Close()
-		return fmt.Errorf("write pod references %s: %w", podID, unwrapPath(err))
+		return fmt.Errorf("write pod references %s: %w", podID, err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("sync pod references %s: %w", podID, unwrapPath(err))
+		return fmt.Errorf("sync pod references %s: %w", podID, err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close pod references %s: %w", podID, unwrapPath(err))
+		return fmt.Errorf("close pod references %s: %w", podID, err)
 	}
 	if err := os.Rename(tmpName, filepath.Join(dir, PodReferencesName)); err != nil {
-		return fmt.Errorf("commit pod references %s: %w", podID, unwrapPath(err))
+		return fmt.Errorf("commit pod references %s: %w", podID, err)
 	}
 	return nil
 }
