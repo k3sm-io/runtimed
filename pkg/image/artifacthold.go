@@ -418,7 +418,7 @@ func (c *Cache) artifactHoldRoots() ([]ImageRoot, error) {
 	x := &FileIndex{dir: c.IndexRoot()}
 	holds, err := x.artifactHolds()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrRootsIncomplete, err)
+		return nil, fmt.Errorf("%w: %s", ErrRootsIncomplete, c.storeRelative(err))
 	}
 	var out []ImageRoot
 	for id, h := range holds {

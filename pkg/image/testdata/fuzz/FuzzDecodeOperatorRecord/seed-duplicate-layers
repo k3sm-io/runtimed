@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"schema\":1,\"images\":[{\"reference\":\"a:v1\",\"platform\":{\"os\":\"darwin\",\"architecture\":\"arm64\"},\"config\":\"sha256:abababababababababababababababababababababababababababababababab\",\"layers\":[\"sha256:abababababababababababababababababababababababababababababababab\"],\"layers\":null}]}")

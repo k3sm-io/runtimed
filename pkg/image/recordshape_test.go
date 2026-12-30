@@ -338,7 +338,7 @@ func TestOperatorRecordReadIsBounded(t *testing.T) {
 			name: "one image over the count limit",
 			plant: func(t *testing.T, dir string) {
 				write(t, filepath.Join(dir, OperatorReferencesName),
-					[]byte(`{"schema":1,"images":[`+strings.Repeat(`{},`, maxRecordImages)+`{}]}`))
+					[]byte(`{"schema":1,"images":[`+strings.Repeat(minimalOperatorEntry+`,`, maxRecordImages)+minimalOperatorEntry+`]}`))
 			},
 			wantCause: "over the limit",
 		},
@@ -431,22 +431,18 @@ func TestOperatorRecordReadIsBounded(t *testing.T) {
 }
 
 // TestOperatorRecordWriterRefusesAnOversizedRecord pins that the writer refuses
-// a record its reader would refuse, by size or by image count: on disk it would
+// a record its reader would refuse, by size, image count or layer count: on disk it would
 // fail Roots for the whole node. The existing record is left byte for byte.
 func TestOperatorRecordWriterRefusesAnOversizedRecord(t *testing.T) {
 	t.Parallel()
 
-	// A digest serializes to over 70 bytes, so these alone pass the byte cap.
-	layers := make([]string, maxOperatorReferencesBytes/70+1)
-	for i := range layers {
-		layers[i] = fmt.Sprintf("sha256:%064x", i)
-	}
 	for _, tc := range []struct {
 		name    string
 		entries []operatorRootEntry
 	}{
-		{name: "bytes", entries: []operatorRootEntry{{Reference: "huge:v1", Layers: layers}}},
+		{name: "bytes", entries: oversizedOperatorEntries()},
 		{name: "images", entries: make([]operatorRootEntry, maxRecordImages+1)},
+		{name: "layers of one image", entries: []operatorRootEntry{{Reference: "deep:v1", Layers: make([]string, MaxManifestLayers+1)}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

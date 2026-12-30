@@ -441,6 +441,10 @@ func (c *Cache) PodImageRoots(podID PodID) ([]ImageRoot, error) {
 // The one carve-out is a DOT-entry at the top of the pods tree, which is skipped
 // rather than judged — see the loop below for why that is total and not a
 // loosening.
+//
+// A refusal's text reaches clients through the image RPCs, so it names what is
+// wrong relative to the store and never the store's host path. The daemon log
+// carries that path beside it (ReclaimUnderPressure).
 func (c *Cache) Roots() ([]ImageRoot, error) {
 	roots, _, err := c.roots(nil)
 	return roots, err
@@ -492,14 +496,14 @@ func (c *Cache) roots(untracked UntrackedPodFunc) ([]ImageRoot, []string, error)
 	}
 	if err != nil {
 		// LOCAL-ONLY, no boundErr (this one and the OpenRoot below): stdlib os
-		// errors over the daemon's OWN store root. Their rendering is a path this
-		// package composed plus an errno — none of the foreign, unbounded content
-		// boundErr exists to cap can reach them.
-		return nil, nil, fmt.Errorf("%w: read pods root %s: %v", ErrRootsIncomplete, podsRoot, err)
+		// errors over the daemon's OWN store root, stripped to their errno, so
+		// none of the foreign, unbounded content boundErr exists to cap can reach
+		// them.
+		return nil, nil, fmt.Errorf("%w: read the pods root: %v", ErrRootsIncomplete, unwrapPath(err))
 	}
 	root, err := os.OpenRoot(podsRoot)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: open pods root %s: %v", ErrRootsIncomplete, podsRoot, err)
+		return nil, nil, fmt.Errorf("%w: open the pods root: %v", ErrRootsIncomplete, unwrapPath(err))
 	}
 	defer root.Close()
 
@@ -537,8 +541,8 @@ func (c *Cache) roots(untracked UntrackedPodFunc) ([]ImageRoot, []string, error)
 			return nil, nil, fmt.Errorf("%w: stat pod dir %q: %v", ErrRootsIncomplete, name, err)
 		}
 		if !fi.IsDir() {
-			return nil, nil, fmt.Errorf("%w: %q under %s is not a pod directory (mode %v)",
-				ErrRootsIncomplete, name, podsRoot, fi.Mode().Type())
+			return nil, nil, fmt.Errorf("%w: %q in the pods root is not a pod directory (mode %v)",
+				ErrRootsIncomplete, name, fi.Mode().Type())
 		}
 		buf, err := readAnchored(root, filepath.Join(name, PodReferencesName), maxPodReferencesBytes)
 		if errors.Is(err, fs.ErrNotExist) && untracked != nil {
@@ -583,7 +587,7 @@ func (c *Cache) artifactRoots() ([]ImageRoot, error) {
 		// LOCAL-ONLY, no second boundErr: ArtifactRecords renders paths this
 		// package composed plus errnos, and DecodeArtifactRoot bounds the foreign
 		// text it echoes.
-		return nil, fmt.Errorf("%w: artifact records: %v", ErrRootsIncomplete, err)
+		return nil, fmt.Errorf("%w: artifact records: %s", ErrRootsIncomplete, c.storeRelative(err))
 	}
 	out := make([]ImageRoot, 0, len(records))
 	for _, rec := range records {
@@ -594,6 +598,13 @@ func (c *Cache) artifactRoots() ([]ImageRoot, error) {
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// storeRelative renders err with every path under the store root made relative
+// to it. It serves the index readers' errors, which name absolute paths for
+// their other callers.
+func (c *Cache) storeRelative(err error) string {
+	return strings.ReplaceAll(err.Error(), filepath.Clean(c.root)+string(filepath.Separator), "")
 }
 
 // operatorRootSet flattens the operator record to the ImageRoot shape the prune

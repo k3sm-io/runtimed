@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -53,6 +54,13 @@ func TestOperatorRecordWithoutAnImagesKeyIsRefused(t *testing.T) {
 
 	const noList = "no images list"
 	pinned := fmt.Sprintf(`{"reference":"a:v1","platform":{"os":"darwin","architecture":"arm64"},"config":%q,"layers":null}`, opDigest("a"))
+	const platform = `"platform":{"os":"darwin","architecture":"arm64"}`
+	digest := opDigest("a")
+	// entry is a record of one image holding fields.
+	entry := func(fields ...string) string {
+		return `{"schema":1,"images":[{` + strings.Join(fields, ",") + `}]}`
+	}
+	config, layers := `"config":"`+digest+`"`, `"layers":["`+digest+`"]`
 	for _, tc := range []struct {
 		name string
 		body string
@@ -70,7 +78,19 @@ func TestOperatorRecordWithoutAnImagesKeyIsRefused(t *testing.T) {
 		{name: "images key in another case", body: `{"schema":1,"Images":[]}`, wantCause: "unknown field"},
 		{name: "unknown field beside images", body: `{"schema":1,"images":[],"roots":[]}`, wantCause: "unknown field"},
 		{name: "unknown field in an image", body: `{"schema":1,"images":[{"digest":"x"}]}`, wantCause: "unknown field"},
-		{name: "second images key", body: `{"schema":1,"images":[` + pinned + `],"images":[]}`, wantCause: "two images lists"},
+		{name: "second images key", body: `{"schema":1,"images":[` + pinned + `],"images":[]}`, wantCause: "repeated field"},
+		{name: "repeated schema key", body: `{"schema":2,"images":[],"schema":1}`, wantCause: "repeated field"},
+		{name: "null image", body: `{"schema":1,"images":[null]}`, wantCause: "not an object"},
+		{name: "empty image", body: `{"schema":1,"images":[{}]}`, wantCause: "missing field"},
+		{name: "repeated config key", body: entry(`"reference":"a:v1"`, platform, config, layers, `"config":""`), wantCause: "repeated field"},
+		{name: "repeated layers key", body: entry(`"reference":"a:v1"`, platform, config, layers, `"layers":null`), wantCause: "repeated field"},
+		{name: "config key in another case", body: entry(`"reference":"a:v1"`, platform, config, layers, `"Config":""`), wantCause: "unknown field"},
+		{name: "layers key in another case", body: entry(`"reference":"a:v1"`, platform, config, `"Layers":["`+digest+`"]`), wantCause: "unknown field"},
+		{name: "no layers key", body: entry(`"reference":"a:v1"`, platform, config), wantCause: "missing field"},
+		{name: "null config", body: entry(`"reference":"a:v1"`, platform, `"config":null`, layers), wantCause: "not a string"},
+		{name: "null layer", body: entry(`"reference":"a:v1"`, platform, config, `"layers":[null]`), wantCause: "not a string"},
+		{name: "null platform", body: entry(`"reference":"a:v1"`, `"platform":null`, config, layers), wantCause: "not an object"},
+		{name: "repeated platform key", body: entry(`"reference":"a:v1"`, `"platform":{"os":"darwin","architecture":"arm64","os":"linux"}`, config, layers), wantCause: "repeated field"},
 		{name: "data after the record", body: `{"schema":1,"images":[]}{}`, wantCause: "after top-level value"},
 		{name: "control: empty images", body: `{"schema":1,"images":[]}`},
 		{name: "control: images before schema", body: `{"images":[` + pinned + `],"schema":1}`, want: 1},
@@ -114,20 +134,35 @@ func TestOperatorRecordWithoutAnImagesKeyIsRefused(t *testing.T) {
 	}
 }
 
-// oversizedOperatorRecord returns a record of two pins that is over
-// maxOperatorReferencesBytes: "huge:v1" is over the limit by itself, "small:v1"
-// is well within it.
-func oversizedOperatorRecord(t *testing.T) []byte {
-	t.Helper()
-	// A digest serializes to over 70 bytes, so these alone pass the byte cap.
-	layers := make([]string, maxOperatorReferencesBytes/70+1)
+// minimalOperatorEntry is the smallest image the writer emits.
+const minimalOperatorEntry = `{"reference":"a:v1","platform":{"os":"darwin","architecture":"arm64"},"config":"","layers":null}`
+
+// operatorLayers returns n distinct layer digests.
+func operatorLayers(n int) []string {
+	layers := make([]string, n)
 	for i := range layers {
 		layers[i] = fmt.Sprintf("sha256:%064x", i)
 	}
-	return marshalOperatorRecord(t, []operatorRootEntry{
-		{Reference: "huge:v1", Platform: toIndexPlatform(darwinPlatform), Layers: layers},
-		{Reference: "small:v1", Platform: toIndexPlatform(darwinPlatform), Config: opDigest("small")},
-	})
+	return layers
+}
+
+// oversizedOperatorEntries returns pins "huge:v0", "huge:v1" and so on, each at
+// the layer limit, that are over maxOperatorReferencesBytes together and within
+// it with any one of them gone.
+func oversizedOperatorEntries() []operatorRootEntry {
+	layers := operatorLayers(MaxManifestLayers)
+	// A layer serializes to 74 bytes: a 71-byte digest, two quotes and a comma.
+	entries := make([]operatorRootEntry, maxOperatorReferencesBytes/(74*MaxManifestLayers)+1)
+	for i := range entries {
+		entries[i] = operatorRootEntry{Reference: fmt.Sprintf("huge:v%d", i), Platform: toIndexPlatform(darwinPlatform), Layers: layers}
+	}
+	return entries
+}
+
+// oversizedOperatorRecord returns the record of oversizedOperatorEntries.
+func oversizedOperatorRecord(t *testing.T) []byte {
+	t.Helper()
+	return marshalOperatorRecord(t, oversizedOperatorEntries())
 }
 
 // marshalOperatorRecord encodes entries as an older daemon, which had no limit,
@@ -159,7 +194,7 @@ func TestOversizedOperatorRecordCanBeShrunk(t *testing.T) {
 		// want is how many pins remain.
 		want int
 	}{
-		{name: "over the byte limit", body: oversizedOperatorRecord(t), remove: []string{"huge:v1"}, want: 1},
+		{name: "over the byte limit", body: oversizedOperatorRecord(t), remove: []string{"huge:v0"}, want: len(oversizedOperatorEntries()) - 1},
 		{name: "over the image limit", body: marshalOperatorRecord(t, many), remove: []string{"app:v0", "app:v1"}, want: maxRecordImages},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,7 +225,7 @@ func TestOversizedOperatorRecordCanBeShrunk(t *testing.T) {
 func TestOversizedOperatorRecordKeepsItsBounds(t *testing.T) {
 	t.Parallel()
 
-	overRepairCount := []byte(`{"schema":1,"images":[` + strings.Repeat(`{},`, operatorRepairLimits.images) + `{}]}`)
+	overRepairCount := []byte(`{"schema":1,"images":[` + strings.Repeat(minimalOperatorEntry+`,`, operatorRepairLimits.images) + minimalOperatorEntry + `]}`)
 	for _, tc := range []struct {
 		name string
 		body []byte
@@ -244,6 +279,49 @@ func TestOversizedOperatorRecordKeepsItsBounds(t *testing.T) {
 	}
 }
 
+// TestOperatorRecordLayersAreCounted pins the layer limit of one image, on the
+// normal read and on the larger one a removal falls back to.
+func TestOperatorRecordLayersAreCounted(t *testing.T) {
+	t.Parallel()
+
+	image := func(layers int) operatorRootEntry {
+		return operatorRootEntry{Reference: "deep:v1", Platform: toIndexPlatform(darwinPlatform), Layers: operatorLayers(layers)}
+	}
+	for _, tc := range []struct {
+		name    string
+		entries []operatorRootEntry
+		// wantRead and wantRemove are whether each call is refused as too large.
+		wantRead, wantRemove bool
+	}{
+		{name: "at the limit", entries: []operatorRootEntry{image(MaxManifestLayers)}},
+		{name: "one over", entries: []operatorRootEntry{image(MaxManifestLayers + 1)}, wantRead: true, wantRemove: true},
+		{name: "oversized record, at the limit", entries: append(oversizedOperatorEntries(), image(MaxManifestLayers)), wantRead: true},
+		{name: "oversized record, one over", entries: append(oversizedOperatorEntries(), image(MaxManifestLayers+1)), wantRead: true, wantRemove: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cache := cacheWithOperatorRecord(t, marshalOperatorRecord(t, tc.entries))
+			_, readErr := cache.OperatorImageRoots()
+			_, removeErr := cache.RemoveOperatorImage("deep:v1", darwinPlatform)
+			for _, got := range []struct {
+				call string
+				err  error
+				want bool
+			}{{"OperatorImageRoots", readErr, tc.wantRead}, {"RemoveOperatorImage", removeErr, tc.wantRemove}} {
+				if !got.want && got.err != nil {
+					t.Errorf("%s = %v, want the record accepted", got.call, got.err)
+				}
+				if got.want && (!errors.Is(got.err, ErrOperatorReferencesTooLarge) || !errors.Is(got.err, ErrRootsIncomplete)) {
+					t.Errorf("%s = %v, want ErrRootsIncomplete and ErrOperatorReferencesTooLarge", got.call, got.err)
+				}
+			}
+			if tc.wantRemove && !strings.Contains(removeErr.Error(), fmt.Sprintf("limit of %d layers", MaxManifestLayers)) {
+				t.Errorf("RemoveOperatorImage = %v, want it to name the layer limit", removeErr)
+			}
+		})
+	}
+}
+
 // TestOversizedOperatorRecordCanBeMovedAside pins the recovery the refusal
 // itself names: with the record moved out of the store the root set is complete
 // again, and it still holds what a pod's own record names.
@@ -279,13 +357,14 @@ func TestOversizedOperatorRecordCanBeMovedAside(t *testing.T) {
 
 // FuzzDecodeOperatorRecord asserts that the operator record's decoder either
 // refuses a document with ErrRootsIncomplete and no images, or accepts one that
-// really holds an images list within the limit and re-encodes to the same pins.
+// really holds an images list within the limit, reads as encoding/json reads it,
+// and re-encodes to the same number of pins.
 func FuzzDecodeOperatorRecord(f *testing.F) {
 	const maxImages = 4
 	f.Add([]byte(`{"schema":1,"images":[]}`))
 	f.Add([]byte(`{"schema":1}`))
 	f.Add([]byte(`{"schema":1,"images":null}`))
-	f.Add([]byte(`{"schema":1,"images":[{},{},{},{},{}]}`))
+	f.Add([]byte(`{"schema":1,"images":[` + strings.Repeat(minimalOperatorEntry+`,`, maxImages) + minimalOperatorEntry + `]}`))
 	f.Fuzz(func(t *testing.T, buf []byte) {
 		images, err := decodeOperatorRecord(buf, maxImages)
 		if err != nil {
@@ -303,6 +382,10 @@ func FuzzDecodeOperatorRecord(f *testing.F) {
 		}
 		if list := doc["images"]; len(list) == 0 || list[0] != '[' {
 			t.Fatalf("accepted %q, whose images value is %q", buf, list)
+		}
+		var plain operatorRecord
+		if err := json.Unmarshal(buf, &plain); err != nil || !reflect.DeepEqual(plain.Images, images) {
+			t.Fatalf("accepted %q as %+v, encoding/json reads (%+v, %v)", buf, images, plain.Images, err)
 		}
 		out, err := json.Marshal(operatorRecord{Schema: operatorSchema, Images: images})
 		if err != nil {

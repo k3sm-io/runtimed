@@ -86,8 +86,9 @@ var (
 )
 
 // ErrOperatorReferencesTooLarge reports that the operator record is, or would
-// serialize to, more than maxOperatorReferencesBytes, or lists more than
-// maxRecordImages images. writeOperatorRecord refuses to write one, because the
+// serialize to, more than maxOperatorReferencesBytes, lists more than
+// maxRecordImages images, or gives one image more than MaxManifestLayers layers,
+// the most any pull accepts. writeOperatorRecord refuses to write one, because the
 // reader refuses a record that large and Roots then fails closed for the whole
 // node; the existing record is left as it was. A read that finds one returns
 // this beside ErrRootsIncomplete (see maxOperatorReferencesBytes for the way
@@ -299,15 +300,16 @@ func operatorRecordTooLarge(cause error) error {
 }
 
 // decodeOperatorRecord is the one decoder of the operator record. It accepts
-// only the shape writeOperatorRecord produces: the known schema, exactly one
-// images key holding a list, and no field it does not know. A missing or null
-// list is refused because the writer always writes one, and reading its absence
-// as "no images" would make every operator-pinned blob collectable. A second
-// images key is refused because only one of the two lists could be honored.
+// only the shape writeOperatorRecord produces: the known schema, a list under
+// images, and in every object each required key exactly once, spelled exactly,
+// and no other key. encoding/json alone would take a missing key, a repeated
+// one (the last wins), a null and a key in another case, and each of those can
+// make a record that lists a pin read as one that does not, which would leave
+// the pinned blobs collectable.
 //
-// The images are counted as they are decoded, so a record over maxImages is
-// refused before the rest of it is held in memory. The caller has bounded buf.
-// Every error is ErrRootsIncomplete, and the text it echoes is bounded.
+// Images and layers are counted as they are decoded, so a record over a limit
+// is refused before the rest of it is held in memory. The caller has bounded
+// buf. Every error is ErrRootsIncomplete, and the text it echoes is bounded.
 func decodeOperatorRecord(buf []byte, maxImages int) ([]operatorRootEntry, error) {
 	// The schema comes first, whatever the field order, so a record of another
 	// version is reported as that. This pass also proves buf is one JSON value.
@@ -323,36 +325,26 @@ func decodeOperatorRecord(buf []byte, maxImages int) ([]operatorRootEntry, error
 	}
 
 	dec := json.NewDecoder(bytes.NewReader(buf))
-	dec.DisallowUnknownFields()
-	if _, err := dec.Token(); err != nil { // the opening brace
-		return nil, undecodableOperatorRecord(err)
-	}
 	var images []operatorRootEntry // nil until the images list is seen
-	for dec.More() {
-		key, err := dec.Token()
-		if err != nil {
-			return nil, undecodableOperatorRecord(err)
-		}
+	err := decodeStrictObject(dec, nil, func(key string) (err error) {
 		switch key {
 		case "schema":
-			var schema int
-			if err := dec.Decode(&schema); err != nil {
-				return nil, undecodableOperatorRecord(err)
-			}
+			var schema int // checked above
+			return dec.Decode(&schema)
 		case "images":
-			if images != nil {
-				return nil, undecodableOperatorRecord(errors.New("the record has two images lists"))
-			}
 			images, err = decodeOperatorImages(dec, maxImages)
-			if err != nil {
-				return nil, err
-			}
-		default:
-			return nil, undecodableOperatorRecord(fmt.Errorf("unknown field %q", key))
+			return err
 		}
+		return unknownFieldError(key)
+	})
+	if err == nil && images == nil {
+		err = errNoOperatorImages
 	}
-	if images == nil {
-		return nil, undecodableOperatorRecord(errNoOperatorImages)
+	if errors.Is(err, ErrOperatorReferencesTooLarge) {
+		return nil, err // operatorRecordTooLarge, complete as it is
+	}
+	if err != nil {
+		return nil, undecodableOperatorRecord(err)
 	}
 	for _, e := range images {
 		for _, d := range (ImageRoot{Config: e.Config, Layers: e.Layers}).Digests() {
@@ -367,32 +359,155 @@ func decodeOperatorRecord(buf []byte, maxImages int) ([]operatorRootEntry, error
 	return images, nil
 }
 
+// decodeStrictObject decodes the object dec is positioned at, calling field to
+// decode the value of each key. It refuses any other value, a repeated key, and
+// an object without every key in required.
+func decodeStrictObject(dec *json.Decoder, required []string, field func(key string) error) error {
+	open, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if open != json.Delim('{') {
+		return errors.New("a value that must be an object is not an object")
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return errors.New("an object key is not a string")
+		}
+		if seen[key] {
+			return fmt.Errorf("repeated field %q", key)
+		}
+		// field refuses every key it does not know, which bounds seen.
+		if err := field(key); err != nil {
+			return err
+		}
+		seen[key] = true
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return err
+	}
+	for _, key := range required {
+		if !seen[key] {
+			return fmt.Errorf("missing field %q", key)
+		}
+	}
+	return nil
+}
+
+// unknownFieldError is a decodeStrictObject field's refusal of a key it does
+// not know, a known key spelled in another case included.
+func unknownFieldError(key string) error {
+	return fmt.Errorf("unknown field %q", key)
+}
+
+// decodeStrictString decodes the string dec is positioned at into dst, refusing
+// any other value, null included.
+func decodeStrictString(dec *json.Decoder, dst *string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	s, ok := tok.(string)
+	if !ok {
+		return errors.New("a value that must be a string is not a string")
+	}
+	*dst = s
+	return nil
+}
+
 // decodeOperatorImages decodes the value of the images key, which dec is
 // positioned at, refusing anything but a list of at most maxImages entries. The
 // list it returns is never nil.
 func decodeOperatorImages(dec *json.Decoder, maxImages int) ([]operatorRootEntry, error) {
 	open, err := dec.Token()
 	if err != nil {
-		return nil, undecodableOperatorRecord(err)
+		return nil, err
 	}
 	if open != json.Delim('[') {
-		return nil, undecodableOperatorRecord(errNoOperatorImages)
+		return nil, errNoOperatorImages
 	}
 	images := []operatorRootEntry{}
 	for dec.More() {
 		if len(images) == maxImages {
 			return nil, operatorRecordTooLarge(fmt.Errorf("the record is over the limit of %d images", maxImages))
 		}
-		var e operatorRootEntry
-		if err := dec.Decode(&e); err != nil {
-			return nil, undecodableOperatorRecord(err)
+		e, err := decodeOperatorEntry(dec)
+		if err != nil {
+			return nil, err
 		}
 		images = append(images, e)
 	}
 	if _, err := dec.Token(); err != nil { // the closing bracket
-		return nil, undecodableOperatorRecord(err)
+		return nil, err
 	}
 	return images, nil
+}
+
+// decodeOperatorEntry decodes one image of the record. The writer always emits
+// all four fields, so an entry without one of them is refused.
+func decodeOperatorEntry(dec *json.Decoder) (operatorRootEntry, error) {
+	var e operatorRootEntry
+	err := decodeStrictObject(dec, []string{"reference", "platform", "config", "layers"}, func(key string) (err error) {
+		switch key {
+		case "reference":
+			return decodeStrictString(dec, &e.Reference)
+		case "platform":
+			return decodeStrictObject(dec, []string{"os", "architecture"}, func(key string) error {
+				switch key {
+				case "os":
+					return decodeStrictString(dec, &e.Platform.OS)
+				case "architecture":
+					return decodeStrictString(dec, &e.Platform.Architecture)
+				case "variant":
+					return decodeStrictString(dec, &e.Platform.Variant)
+				case "osVersion":
+					return decodeStrictString(dec, &e.Platform.OSVersion)
+				}
+				return unknownFieldError(key)
+			})
+		case "config":
+			return decodeStrictString(dec, &e.Config)
+		case "layers":
+			e.Layers, err = decodeOperatorLayers(dec)
+			return err
+		}
+		return unknownFieldError(key)
+	})
+	return e, err
+}
+
+// decodeOperatorLayers decodes one image's layers, at most MaxManifestLayers of
+// them. Null is the empty list: it is how the writer spells an image recorded
+// with no layers.
+func decodeOperatorLayers(dec *json.Decoder) ([]string, error) {
+	open, err := dec.Token()
+	if err != nil || open == nil {
+		return nil, err
+	}
+	if open != json.Delim('[') {
+		return nil, errors.New("an image's layers are not a list")
+	}
+	layers := []string{}
+	for dec.More() {
+		if len(layers) == MaxManifestLayers {
+			return nil, operatorRecordTooLarge(fmt.Errorf("an image in the record is over the limit of %d layers", MaxManifestLayers))
+		}
+		var layer string
+		if err := decodeStrictString(dec, &layer); err != nil {
+			return nil, err
+		}
+		layers = append(layers, layer)
+	}
+	if _, err := dec.Token(); err != nil { // the closing bracket
+		return nil, err
+	}
+	return layers, nil
 }
 
 // errNoOperatorImages reports a record with no images key, or one whose value is
@@ -423,12 +538,19 @@ func (c *Cache) readOperatorRecordBytes(limit int64) ([]byte, error) {
 // one, which would read back as "fewer images are pinned than are", the
 // corruption that loses data instead of merely refusing to reclaim it. It
 // refuses, before touching disk, a record over limits
+// or with an image over MaxManifestLayers layers, which every read refuses
 // (ErrOperatorReferencesTooLarge). Only a removal from a record already over
 // operatorLimits passes anything larger than those. The caller holds operatorMu.
 func (c *Cache) writeOperatorRecord(entries []operatorRootEntry, limits operatorRecordLimits) error {
 	if len(entries) > limits.images {
 		return fmt.Errorf("write operator image roots: %w: %d images exceeds the limit of %d",
 			ErrOperatorReferencesTooLarge, len(entries), limits.images)
+	}
+	for _, e := range entries {
+		if len(e.Layers) > MaxManifestLayers {
+			return fmt.Errorf("write operator image roots: %w: an image of %d layers exceeds the limit of %d",
+				ErrOperatorReferencesTooLarge, len(e.Layers), MaxManifestLayers)
+		}
 	}
 	if entries == nil {
 		entries = []operatorRootEntry{}
