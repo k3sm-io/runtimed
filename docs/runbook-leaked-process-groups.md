@@ -83,13 +83,17 @@ sudo ps -g <pgid> -o pid,ppid,pgid,lstart,state,command
 
 - **Empty output** — the group is already gone; there's nothing left to kill.
   Skip to recovery branch (b) below and just clear the record.
-- **A member with `PID == PGID`** is present — the group now has a leader
-  again. This is no longer the keep-and-warn case: either it's a genuinely new
-  process that reused the pgid (its `lstart` will not match the record's
-  converted timestamp), or the daemon simply hasn't reaped since the group
-  changed. Either way, do not act by hand here — restart the daemon and let
-  the reap's exact-identity check make the call (it will kill on a match, or
-  silently drop the stale record on a mismatch).
+- **A member with `PID == PGID`** is present: the group has a leader. What to
+  do depends on `startUnixNano` in the record:
+  - *Not `0`*: do not act by hand. Restart the daemon and let the reap's
+    exact-identity check make the call. It kills the group if the leader's
+    start time matches the record, and drops the stale record if it does not.
+  - *`0`* (logged as `leader alive, no recorded leader identity`): do **not**
+    restart the daemon yet. The record has no start time to compare, so the
+    next daemon start drops it without signalling the group, and a create for
+    the pod then runs beside a group that may be the pod's. Inspect the group
+    with the `ps` command above first and decide with step 3 whether it is the
+    pod's. If it is, use recovery branch (a). If it is not, use branch (b).
 - **No `PID == PGID` member** (the expected keep-and-warn shape) — every
   surviving process is a descendant of the original leader, which has exited.
   This is the group you're deciding about below.
@@ -149,6 +153,16 @@ If the processes are not gone, go by the reason in the log:
     normally write such an entry. Find out where it came from. The group to check with the
     triage above is the number in its name. Once that group is dealt with,
     remove only that one entry.
+  - *Does not parse, names another process group, or an unrecognised entry*:
+    treat it the same way, and check both the group in the file name and any
+    `pgid` in the file. Do that before you restart the daemon: the next start
+    removes a record that does not parse without signalling anything.
+  - *The record directory is not a directory*: the daemon only makes a real
+    one, so a symbolic link or a file there came from something else. Find out
+    what put it there before you remove it.
+  - *More than 256 entries*: the daemon checks no record in a directory that
+    large. Check the group each `<pgid>.json` names with the triage above. The
+    next daemon start removes the records of groups that are gone.
 - **Any other reason**: run `sudo ps -g <pgid>` with the `pgid` from the log.
   If it prints members, follow the triage above. Remove the record only when
   the triage says the group is not the pod's (recovery branch (b)). If it
