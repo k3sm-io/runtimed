@@ -18,10 +18,12 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	"k3sm.io/runtimed/pkg/hostshare"
@@ -74,7 +76,9 @@ func (r *Runtime) exposeGrantsFromFile() ([]hostshare.ExposeGrant, error) {
 // authorizeExposures decides box's exposure volumes against the node's
 // grants, read now from the root-owned file and never from the request. A
 // box with no exposure volume gets nil without the file being read. A
-// refusal is errInvalidPodBox wrapping hostshare.ErrNotExposed.
+// refusal is errInvalidPodBox wrapping hostshare.ErrNotExposed. Grants that
+// cannot be loaded are the node's fault, not the pod's: a hostFaultError, whose
+// text names the file, its owner and its entries for the daemon log only.
 func (r *Runtime) authorizeExposures(box *runtimev1.PodBox) ([]hostshare.Exposure, error) {
 	if !hasExposeVolume(box) {
 		return nil, nil
@@ -88,30 +92,94 @@ func (r *Runtime) authorizeExposures(box *runtimev1.PodBox) ([]hostshare.Exposur
 	}
 	grants, err := load()
 	if err != nil {
-		return nil, fmt.Errorf("%w: pod %s: read exposure grants: %w", errInvalidPodBox, box.GetPodId(), err)
+		return nil, &hostFaultError{err: fmt.Errorf("pod %s: read exposure grants from %s: %w", box.GetPodId(), r.cfg.HostSharesFile, err)}
 	}
-	exps, err := hostshare.AuthorizeExposures(grants, box, r.exposeDataRoot(), name)
+	// The answers the decision was made from; "" is a failed lookup.
+	names := map[uint32]string{}
+	exps, err := hostshare.AuthorizeExposures(grants, box, r.exposeDataRoot(), func(uid uint32) (string, error) {
+		cur, err := name(uid)
+		if err != nil {
+			names[uid] = ""
+			return "", err
+		}
+		names[uid] = cur
+		return cur, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
+		return nil, exposureRefusal(box, names, err)
 	}
 	return exps, nil
+}
+
+// exposureRefusal is errInvalidPodBox for refusal, AuthorizeExposures' refusal of
+// one of box's exposures, with a client sentence of its own when that volume's
+// account is at fault. The pod's owner names the account, but its uid is what the
+// node resolved the name to, and hostshare's text for that refusal quotes it;
+// every other refusal is worded from the spec and published as it is. names holds
+// the account names the decision looked up. The account rules are restated here
+// only to word the refusal: they admit nothing.
+//
+// The refusal names its volume in its text alone, so the volume is read from
+// there: another volume may have a fault the decision never reached. A refusal
+// that names none of box's exposures publishes no text of its own.
+func exposureRefusal(box *runtimev1.PodBox, names map[uint32]string, refusal error) error {
+	err := fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), refusal)
+	prefix := fmt.Sprintf("%v: pod %s: %v", errInvalidPodBox, box.GetPodId(), hostshare.ErrNotExposed)
+	named := false
+	for _, v := range box.GetVolumes() {
+		x := v.GetExpose()
+		if x == nil || !strings.HasPrefix(refusal.Error(), fmt.Sprintf("%v: volume %q: ", hostshare.ErrNotExposed, v.GetName())) {
+			continue
+		}
+		named = true
+		// A valid namespace, so only the account can fail the check.
+		account := hostshare.ExposeGrant{UID: x.GetUid(), User: x.GetUser(), Namespaces: []string{"default"}}
+		cur, asked := names[x.GetUid()]
+		if hostshare.ValidateExposeGrant(account) == nil && (!asked || cur == x.GetUser()) {
+			continue
+		}
+		return withClientMessage(fmt.Sprintf("%s: volume %q: %q is not the account name of a user on this node",
+			prefix, v.GetName(), x.GetUser()), err)
+	}
+	if !named {
+		return withClientMessage(prefix+daemonLogTail, err)
+	}
+	return err
 }
 
 // prepareExposures is createPod's fail-fast half, run before anything about
 // the pod exists on disk: a node with no ExposeACL, an exposure the grants do
 // not admit or a mount path that would nest refuses the pod here
-// (errInvalidPodBox).
-func (r *Runtime) prepareExposures(box *runtimev1.PodBox) ([]hostshare.Exposure, error) {
+// (errInvalidPodBox, INVALID_POD_BOX). Grants the node cannot load and a data
+// root no exposure can be derived from are host faults, reported as
+// bindExposures' are (ROOTFS_SETUP).
+func (r *Runtime) prepareExposures(box *runtimev1.PodBox) ([]hostshare.Exposure, runtimev1.FailureReason, error) {
+	const invalidBox = runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX
+	const hostFault = runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP
+	const none = runtimev1.FailureReason_FAILURE_REASON_UNSPECIFIED
 	if !hasExposeVolume(box) {
-		return nil, nil
+		return nil, none, nil
 	}
 	if r.exposeACL == nil {
-		return nil, fmt.Errorf("%w: pod %s: %w: %w", errInvalidPodBox, box.GetPodId(), hostshare.ErrNotExposed, volume.ErrNoExposeACL)
+		return nil, invalidBox, fmt.Errorf("%w: pod %s: %w: %w", errInvalidPodBox, box.GetPodId(), hostshare.ErrNotExposed, volume.ErrNoExposeACL)
 	}
-	if _, err := volume.PlanExposures(box, r.exposeDataRoot()); err != nil {
-		return nil, fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
+	root := r.exposeDataRoot()
+	if _, err := volume.PlanExposures(box, root); err != nil {
+		if !filepath.IsAbs(root) {
+			// hostshare.ExposeDir refuses such a root by quoting it.
+			return nil, hostFault, &hostFaultError{err: fmt.Errorf("pod %s: %w", box.GetPodId(), err)}
+		}
+		return nil, invalidBox, fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
 	}
-	return r.authorizeExposures(box)
+	exps, err := r.authorizeExposures(box)
+	var fault *hostFaultError
+	switch {
+	case errors.As(err, &fault):
+		return nil, hostFault, err
+	case err != nil:
+		return nil, invalidBox, err
+	}
+	return exps, none, nil
 }
 
 // bindExposures materializes the authorized exposures and returns their

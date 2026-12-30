@@ -584,9 +584,9 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// mount path that would nest refuses the pod with nothing to unwind. The
 	// grants are re-read from the root-owned file, never taken from the
 	// request (authorizeExposures).
-	exposures, err := r.prepareExposures(box)
+	exposures, reason, err := r.prepareExposures(box)
 	if err != nil {
-		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, err
+		return nil, reason, err
 	}
 
 	// A mount below a volume that is linked into place is refused here for the
@@ -741,16 +741,8 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	}()
 	exposeLeaves, err := r.bindExposures(ctx, box, rootfs, exposures)
 	if err != nil {
-		// errInvalidPodBox publishes the whole chain, so a host fault, whose
-		// text names the exposures root, must not carry it.
-		err = markExposureBind(box, rootfs, exposures, err)
-		var fault *hostFaultError
-		if !errors.As(err, &fault) && (errors.Is(err, volume.ErrInvalid) || errors.Is(err, hostshare.ErrNotExposed)) {
-			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
-				fmt.Errorf("%w: bind exposures for pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
-		}
-		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-			fmt.Errorf("bind exposures for pod %s: %w", box.GetPodId(), err)
+		reason, err := exposureBindFailure(box, rootfs, exposures, err)
+		return nil, reason, err
 	}
 
 	// Every container's resident-shim dir, before the profile is compiled: a
@@ -774,7 +766,11 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// get the read-only sub-scope and the PV mount roots get the read/write scope.
 	profile, err := r.compileProfile(box, rootfs, ip, roScope, pvWritePaths, pvReadPaths, viewPaths, exposeLeaves)
 	if err != nil {
-		if errors.Is(err, errInvalidPodBox) {
+		var fault *hostFaultError
+		switch {
+		case errors.As(err, &fault):
+			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP, err
+		case errors.Is(err, errInvalidPodBox):
 			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, err
 		}
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP, err
@@ -968,8 +964,9 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 // (volume.PlanExposures), each granted read+write after the exposures-root
 // deny.
 //
-// An underived data volume is errInvalidPodBox (wrapped); any other failure is
-// the generator's.
+// An underived data volume and a hostPath volume the node does not share are
+// errInvalidPodBox (wrapped); host shares the node cannot load are a
+// hostFaultError; any other failure is the generator's.
 func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roScope mount.ReadOnlyScope, pvWrite, pvRead, views, exposes []string) (string, error) {
 	// The data volume the profile is about to re-allow read+write must be one this
 	// runtime derived for this pod. Checked here, immediately before the
@@ -992,7 +989,12 @@ func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roSco
 	sp.DataVolumePath = rootfs
 
 	shares, err := r.hostShares(box)
-	if err != nil {
+	var fault *hostFaultError
+	switch {
+	case errors.As(err, &fault):
+		// Never errInvalidPodBox, which would publish the file's name and text.
+		return "", fmt.Errorf("pod %s: %w", box.GetPodId(), err)
+	case err != nil:
 		return "", fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
 	}
 
@@ -1407,7 +1409,7 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 		if _, berr := r.binder.Provision(ctx, box); berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
 				vmPodStartError(box.GetPodId(), "its persistent volumes could not be provisioned",
-					fmt.Errorf("provision persistent volumes for pod %s: %w", box.GetPodId(), berr))
+					fmt.Errorf("provision persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimProvision(box, berr)))
 		}
 	}
 	// Every container is resolved host-side: the four-quadrant merge of

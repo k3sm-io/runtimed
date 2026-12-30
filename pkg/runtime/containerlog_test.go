@@ -18,6 +18,7 @@ package runtime
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,7 +74,8 @@ func readCRILog(t *testing.T, path string) []criLine {
 // contract: runtimed will not start a container without being told where its
 // output goes. A default would put every container on a mis-wired node's output
 // somewhere nobody reads, and the symptom would be empty logs rather than an
-// error anyone can act on.
+// error anyone can act on. The node chose the path, so the reply names the field
+// alone and the daemon log has the value.
 func TestCreatePodRequiresLogDirectory(t *testing.T) {
 	cases := []struct {
 		name string
@@ -89,6 +91,8 @@ func TestCreatePodRequiresLogDirectory(t *testing.T) {
 			rt := newTestRuntime(t, Deps{Waiter: w})
 			box := hostBinBox(rt, "pod-nolog")
 			box.LogDirectory = tc.dir
+			logs := &lockedBuffer{}
+			rt.log = slog.New(slog.NewTextHandler(logs, nil))
 
 			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
 			if err != nil {
@@ -102,6 +106,15 @@ func TestCreatePodRequiresLogDirectory(t *testing.T) {
 			}
 			if !strings.Contains(resp.GetError().GetMessage(), "log_directory") {
 				t.Errorf("message %q does not name the field", resp.GetError().GetMessage())
+			}
+			if tc.dir == "" {
+				return
+			}
+			if msg := resp.GetError().GetMessage(); strings.Contains(msg, tc.dir) {
+				t.Errorf("message %q carries the node's path", msg)
+			}
+			if got := logs.String(); !strings.Contains(got, tc.dir) {
+				t.Errorf("the daemon log does not name %s:\n%s", tc.dir, got)
 			}
 		})
 	}

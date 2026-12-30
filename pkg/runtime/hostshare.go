@@ -17,6 +17,8 @@ limitations under the License.
 package runtime
 
 import (
+	"fmt"
+
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	"k3sm.io/runtimed/pkg/hostshare"
 	"k3sm.io/runtimed/pkg/sandbox"
@@ -39,6 +41,10 @@ import (
 // record of what each pod was given. A delegated entry the node drops (it no
 // longer passes its delegation's checks) is logged at Warn on each create
 // that reads it.
+//
+// A volume the shares do not admit is hostshare.ErrNotShared, worded from the
+// spec. A file that cannot be loaded is the node's fault: a hostFaultError,
+// whose text names the file, its owner and its entries for the daemon log only.
 func (r *Runtime) hostShares(box *runtimev1.PodBox) ([]sandbox.HostShare, error) {
 	if !mountsHostPath(box) {
 		return nil, nil
@@ -47,7 +53,7 @@ func (r *Runtime) hostShares(box *runtimev1.PodBox) ([]sandbox.HostShare, error)
 	if r.cfg.HostSharesFile != "" {
 		var err error
 		if eff, err = hostshare.LoadEffective(r.cfg.HostSharesFile); err != nil {
-			return nil, err
+			return nil, &hostFaultError{err: fmt.Errorf("read host shares from %s: %w", r.cfg.HostSharesFile, err)}
 		}
 	}
 	// Log only the drops this pod could have used (or a whole user file),
