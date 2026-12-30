@@ -18,6 +18,7 @@ package volume
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -64,6 +65,11 @@ func TestCheckNesting(t *testing.T) {
 		{"an emptyDir's subPath is not part of its path", vm("claim", "/data/x", ""), vm("scratch", "/data", "x/y"), false},
 		{"host path below a claim", vm("claim", "/data", ""), vm("host", "/data/x", ""), false},
 		{"undefined volume", vm("claim", "/data", ""), vm("missing", "/data/x", ""), false},
+		// Not folded here; placeLink refuses the second link where the filesystem
+		// treats the spellings as one (TestNestedMountDoesNotFollowALinkInClaimContent).
+		{"composed and decomposed accents", vm("claim", "/donn\u00e9es", ""), vm("claim", "/donne\u0301es/x", ""), false},
+		// Current behaviour: admitted, and the last link wins (TestBindTwoClaimsAtOnePath).
+		{"two claims at one path", vm("claim", "/data", ""), vm("other", "/data", ""), false},
 		{"empty mount path", vm("claim", "/data", ""), vm("other", "", "data/x"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,6 +86,57 @@ func TestCheckNesting(t *testing.T) {
 			}
 			if !errors.Is(err, ErrNestedMount) || !errors.Is(err, ErrInvalid) {
 				t.Fatalf("CheckNesting = %v, want ErrNestedMount and ErrInvalid", err)
+			}
+		})
+	}
+}
+
+// TestMountPathSpellingRefused pins that a ".." segment or an absolute subPath is
+// refused before mount paths are compared, by the nesting check and, in a pod
+// with an exposure, by the exposure overlap rule, which also runs without it.
+func TestMountPathSpellingRefused(t *testing.T) {
+	const dotDot, absolute = `must not contain a ".." segment`, "must be relative"
+	claim := &runtimev1.Volume{Name: "claim", PersistentVolumeClaim: &runtimev1.PersistentVolumeClaimVolumeSource{ClaimName: "one"}}
+	scratch := &runtimev1.Volume{Name: "scratch", EmptyDir: &runtimev1.EmptyDirVolumeSource{}}
+	share := &runtimev1.Volume{Name: "share", Expose: &runtimev1.ExposeVolumeSource{}}
+	vm := func(name, path, subPath string) *runtimev1.VolumeMount {
+		return &runtimev1.VolumeMount{Name: name, MountPath: path, SubPath: subPath}
+	}
+	for _, tc := range []struct {
+		name  string
+		mount *runtimev1.VolumeMount
+		want  string // "" means the spelling is accepted
+	}{
+		{"claim that leaves the rootfs and comes back", vm("claim", "/../rootfs/data", ""), dotDot},
+		{"the same with a subPath", vm("claim", "/../rootfs/data", "x"), dotDot},
+		{"exposure that leaves the rootfs and comes back", vm("share", "/../rootfs/data", ""), dotDot},
+		{"claim whose dot-dot stays inside", vm("claim", "/a/../b", ""), dotDot},
+		{"trailing dot-dot", vm("claim", "/a/..", ""), dotDot},
+		{"dot-dot subPath", vm("claim", "/a", "../data"), dotDot},
+		{"emptyDir with a dot-dot", vm("scratch", "/a/../b", ""), dotDot},
+		{"absolute subPath", vm("claim", "/a", "/x"), absolute},
+		{"names that only contain dots", vm("claim", "/a/..data", "b..c/..."), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			box := &runtimev1.PodBox{
+				Namespace: "prod", Name: "demo",
+				Volumes: []*runtimev1.Volume{claim, scratch, share},
+				Containers: []*runtimev1.Container{{
+					Name:         "main",
+					VolumeMounts: []*runtimev1.VolumeMount{vm("share", "/run/s", ""), tc.mount},
+				}},
+			}
+			_, planErr := PlanExposures(box, t.TempDir())
+			for check, err := range map[string]error{"CheckNesting": CheckNesting(box), "PlanExposures": planErr} {
+				if tc.want == "" {
+					if err != nil {
+						t.Errorf("%s = %v, want nil", check, err)
+					}
+					continue
+				}
+				if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%s = %v, want ErrInvalid saying %q", check, err, tc.want)
+				}
 			}
 		})
 	}

@@ -95,13 +95,15 @@ func mustSymlink(t *testing.T, target, link string) {
 	}
 }
 
-// caseInsensitive reports whether dir is on a case-insensitive filesystem.
-func caseInsensitive(t *testing.T, dir string) bool {
+// sameName reports whether the test filesystem treats the names a and b as one.
+// It probes in a temp directory of its own.
+func sameName(t *testing.T, a, b string) bool {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, "case-probe"), nil, 0o644); err != nil {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, a), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err := os.Lstat(filepath.Join(dir, "CASE-PROBE"))
+	_, err := os.Lstat(filepath.Join(dir, b))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
@@ -114,23 +116,29 @@ func caseInsensitive(t *testing.T, dir string) bool {
 // a claim points at is changed.
 func TestNestedMountDoesNotFollowALinkInClaimContent(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		mounts   []claimMount
-		foldOnly bool // the paths meet only on a case-insensitive filesystem
+		name   string
+		mounts []claimMount
+		// spellings, when set, are two names the row needs the filesystem to
+		// treat as one; it is skipped where they are distinct.
+		spellings [2]string
 	}{
 		{name: "same mount path, deeper subPath", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data", "x/y"}}},
 		{name: "same mount path, deeper subPath, another claim", mounts: []claimMount{{"one", "/data", ""}, {"two", "/data", "x/y"}}},
 		{name: "subPath names the link itself", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data", "x"}}},
 		{name: "subPath below a missing directory of the link", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data", "x/new/y"}}},
-		{name: "case-variant mount path", foldOnly: true, mounts: []claimMount{{"one", "/data", ""}, {"one", "/DATA/x/y", ""}}},
-		{name: "case-variant mount path with subPath", foldOnly: true, mounts: []claimMount{{"one", "/data", ""}, {"two", "/DATA", "x/y"}}},
+		{name: "case-variant mount path", spellings: [2]string{"data", "DATA"}, mounts: []claimMount{{"one", "/data", ""}, {"one", "/DATA/x/y", ""}}},
+		{name: "case-variant mount path with subPath", spellings: [2]string{"data", "DATA"}, mounts: []claimMount{{"one", "/data", ""}, {"two", "/DATA", "x/y"}}},
+		{name: "composed, then decomposed accent", spellings: [2]string{"donn\u00e9es", "donne\u0301es"},
+			mounts: []claimMount{{"one", "/donn\u00e9es", ""}, {"one", "/donne\u0301es/x/y", ""}}},
+		{name: "decomposed, then composed accent", spellings: [2]string{"donne\u0301es", "donn\u00e9es"},
+			mounts: []claimMount{{"one", "/donne\u0301es", ""}, {"two", "/donn\u00e9es/x/y", ""}}},
 		{name: "nested mount path", mounts: []claimMount{{"one", "/data", ""}, {"two", "/data/x/y", ""}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			if tc.foldOnly && !caseInsensitive(t, root) {
-				t.Skip("the test filesystem is case-sensitive: the two paths are distinct on it")
+			if a, b := tc.spellings[0], tc.spellings[1]; a != "" && !sameName(t, a, b) {
+				t.Skipf("the test filesystem keeps %+q and %+q apart", a, b)
 			}
+			root := t.TempDir()
 			class := testClass(root)
 			rootfs := filepath.Join(root, "rootfs")
 			outside := filepath.Join(root, "outside")
@@ -255,6 +263,37 @@ func TestBindExistingEntryAtMountPath(t *testing.T) {
 				t.Errorf("link -> %q (%v), want %q", dst, err, dataDir)
 			}
 		})
+	}
+}
+
+// TestBindTwoClaimsAtOnePath records the current behaviour, not a promise: two
+// claims mounted at one path by different containers are not refused, and the
+// link of the last mount is the one every container gets.
+func TestBindTwoClaimsAtOnePath(t *testing.T) {
+	root := t.TempDir()
+	class := testClass(root)
+	rootfs := filepath.Join(root, "rootfs")
+	mustMkdirAll(t, rootfs)
+	last, err := class.DataDir("prod", "two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBinder(class, image.ByteCopier{}, nil, nil)
+	got, err := b.Bind(context.Background(), claimsBox(claimMount{"one", "/data", ""}, claimMount{"two", "/data", ""}), rootfs)
+	if err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	link := filepath.Join(rootfs, "data")
+	if dst, err := os.Readlink(link); err != nil || dst != last {
+		t.Errorf("link -> %q (%v), want the last claim's %q", dst, err, last)
+	}
+	if len(got) != 2 {
+		t.Fatalf("bindings = %+v, want two", got)
+	}
+	for _, bd := range got {
+		if len(bd.Links) != 1 || bd.Links[0] != link {
+			t.Errorf("claim %s links = %q, want [%s]", bd.ClaimName, bd.Links, link)
+		}
 	}
 }
 

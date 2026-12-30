@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -59,6 +60,10 @@ type nestMount struct {
 //     as composed and decomposed accents, are left to placeLink, which follows
 //     no link whatever the names are.
 //
+// Before any comparison, a mount path or subPath with a ".." segment and an
+// absolute subPath are refused with ErrInvalid, on every volume mount
+// (checkMountSpelling).
+//
 // Two mounts at one path are not nested and are not this check's to judge, nor
 // is a volume mount that names no volume or an empty path. A host path is not
 // placed in the rootfs at all, so it is skipped.
@@ -71,6 +76,9 @@ func CheckNesting(box *runtimev1.PodBox) error {
 	for _, cs := range [][]*runtimev1.Container{box.GetInitContainers(), box.GetContainers()} {
 		for _, c := range cs {
 			for _, m := range c.GetVolumeMounts() {
+				if err := checkMountSpelling(m); err != nil {
+					return err
+				}
 				v, ok := volumes[m.GetName()]
 				if !ok || v.GetHostPath() != nil || strings.TrimSpace(m.GetMountPath()) == "" {
 					continue
@@ -99,6 +107,30 @@ func CheckNesting(box *runtimev1.PodBox) error {
 		}
 	}
 	return nil
+}
+
+// checkMountSpelling refuses (ErrInvalid) a mount path or subPath with a ".."
+// segment, and an absolute subPath. The checks that compare mount paths clean
+// them against "/", while a link is placed at the path joined to the rootfs; with
+// a ".." the two can name different places, so the comparison would not be about
+// the path that is used. A name that only contains dots, such as "..data", is
+// kept.
+func checkMountSpelling(m *runtimev1.VolumeMount) error {
+	if hasDotDot(m.GetMountPath()) {
+		return fmt.Errorf("%w: volume %q: mount path %q must not contain a %q segment", ErrInvalid, m.GetName(), m.GetMountPath(), "..")
+	}
+	if hasDotDot(m.GetSubPath()) {
+		return fmt.Errorf("%w: volume %q: subPath %q must not contain a %q segment", ErrInvalid, m.GetName(), m.GetSubPath(), "..")
+	}
+	if filepath.IsAbs(m.GetSubPath()) {
+		return fmt.Errorf("%w: volume %q: subPath %q must be relative", ErrInvalid, m.GetName(), m.GetSubPath())
+	}
+	return nil
+}
+
+// hasDotDot reports whether a segment of path, as written, is "..".
+func hasDotDot(path string) bool {
+	return slices.Contains(strings.Split(path, "/"), "..")
 }
 
 // strictlyUnderFold reports whether path is below prefix and not prefix itself,
