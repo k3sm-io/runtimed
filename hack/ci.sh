@@ -16,10 +16,13 @@
 #                      A missing, unreadable, malformed or unknown-version file, or an
 #                      @full line for runtimed, runs the full gate. A list holding no runtimed
 #                      package is red when the diff against --base (default: the merge
-#                      base with origin/main) holds a .go file, runs the full gate when it
-#                      holds any other non-doc file (the gate cannot map it to a package)
-#                      or the base does not resolve, and skips vet and test when only doc
-#                      files (*.md, docs/, LICENSE, NOTICE, DCO) changed.
+#                      base with the landing base ref) holds a .go file, runs the full gate
+#                      when it holds any other non-doc file (the gate cannot map it to a
+#                      package) or the base does not resolve, and skips vet and test when
+#                      only doc files (*.md, docs/, LICENSE, NOTICE, DCO) changed.
+#                      The landing base ref is $CI_BASE_REF if set, else origin/main on a
+#                      release/ or hotfix/ branch, else origin/dev; without --base, a ref
+#                      that does not resolve is red.
 # --dry-run resolves the mode, prints the plan (mode, reason, vet and test sets) and
 # exits before any stage runs: 0 for a plan, 1 for a red verdict.
 set -euo pipefail
