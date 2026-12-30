@@ -154,44 +154,63 @@ func FuzzSymlinkTargetContained(f *testing.F) {
 	})
 }
 
-// FuzzApplyLayer builds a native layer from "name|target" lines (an empty target
-// makes a directory) and asserts that every link the applier accepted resolves
-// inside the tree.
+// FuzzApplyLayer builds a native layer from "name|op" lines and asserts that
+// every link the applier accepted resolves inside the tree, and that a canary
+// beside the tree ("../outside/canary" from its root) is untouched. A refused
+// entry ends the layer; what was applied before it is still checked. The op is:
+//
+//	""         a directory
+//	"=target"  a hard link to target
+//	"+data"    a regular file holding data
+//	otherwise  a symlink to op
 func FuzzApplyLayer(f *testing.F) {
 	f.Add("a|\na/b|\na/b/l|../..\nx|\nx/e|../a/b/l/../..")
 	f.Add("a|\na/b|\nx|\nx/e|../a/b/l/../..\na/b/l|../..")
 	f.Add("a|\na/b|\na/b/l|../..\na/b/l/x/y|../../../..")
 	f.Add("usr|\nusr/bin|\nbin|usr/bin\nbin/sh|busybox")
+	f.Add("d|\nd/f|+in\nl|d\nhl|=l/f\nl/g|=hl\nhl|+new\nl/sub|")
+	f.Add("up|.\nh|=up/../outside/canary\nh|+x")
+	f.Add("h|=../outside/canary\nh|+x")
+	f.Add("out|../outside\nh|=out/canary\nout/canary|+x")
 	f.Fuzz(func(t *testing.T, data string) {
 		if len(data) > 4096 {
 			return
 		}
 		var specs []tarSpec
 		for _, line := range strings.Split(data, "\n") {
-			name, target, ok := strings.Cut(line, "|")
+			name, op, ok := strings.Cut(line, "|")
 			if !ok {
 				continue
 			}
 			if _, err := layerEntryPath(name); err != nil {
 				continue
 			}
+			if data, ok := strings.CutPrefix(op, "+"); ok {
+				// archive/tar cannot encode a regular file whose name ends
+				// in a slash, so such a line cannot reach the applier.
+				if !strings.HasSuffix(name, "/") {
+					specs = append(specs, tarSpec{name: name, mode: 0o644, data: data})
+				}
+				continue
+			}
 			// archive/tar cannot encode a NUL in a link target, so such a
 			// line cannot reach the applier; FuzzSymlinkTargetContained
 			// covers the applier's own NUL refusal.
-			if strings.ContainsRune(target, 0) {
+			if strings.ContainsRune(op, 0) {
 				continue
 			}
-			if target == "" {
+			if op == "" {
 				specs = append(specs, tarSpec{name: name, typ: tar.TypeDir, mode: 0o755})
+			} else if target, ok := strings.CutPrefix(op, "="); ok {
+				specs = append(specs, tarSpec{name: name, typ: tar.TypeLink, link: target})
 			} else {
-				specs = append(specs, tarSpec{name: name, typ: tar.TypeSymlink, link: target})
+				specs = append(specs, tarSpec{name: name, typ: tar.TypeSymlink, link: op})
 			}
 		}
-		tree, _, _ := applyInto(t, ApplyLimits{}, specs)
-		if _, err := os.Lstat(tree); err != nil {
-			return
-		}
-		assertLinksInside(t, tree)
+		c := newOutsideCanary(t)
+		_ = c.applyNative(t, specs) // a refusal is a valid outcome; the tree is checked either way
+		assertLinksInside(t, c.tree)
+		c.assertIntact(t)
 	})
 }
 
