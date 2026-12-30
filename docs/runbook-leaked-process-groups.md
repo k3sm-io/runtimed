@@ -54,8 +54,9 @@ It keeps the record and warns instead.
 - **Refuses `CreatePod` for that pod id** with the error "a recorded process
   group of the pod is still alive". The error names only the pod; the details
   are in the daemon log. The same refusal can appear after a delete left
-  survivors, while another create of the same pod is still in progress, and
-  when the pod's records cannot be read. See "If a create is refused" below.
+  survivors, and when the pod's records cannot be read. A duplicate create in
+  flight is refused separately ("another create of the pod is in flight") and
+  clears when the first create finishes. See "If a create is refused" below.
 
 ## Triage
 
