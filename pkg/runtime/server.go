@@ -81,6 +81,13 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 	if err := r.refuseBesideUnadoptedHelper(box); err != nil {
 		return nil, err
 	}
+	// The native counterpart: a recorded process group of this id that no
+	// registered pod owns may still use the rootfs createPod writes into.
+	// Refused here, as an RPC error, because a create failure below removes the
+	// pod dir (see ErrPodGroupStillAlive).
+	if err := r.refuseBesideLiveNativeGroup(box.GetPodId()); err != nil {
+		return nil, err
+	}
 
 	p, reason, err := r.createPod(ctx, box)
 	if err != nil {
