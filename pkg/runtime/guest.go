@@ -734,8 +734,15 @@ func (r *Runtime) restartGuest(ctx context.Context, p *pod, req *runtimev1.Resta
 		if status.Code(err) == codes.Unimplemented {
 			return guestRestartUnsupported(podID, name)
 		}
-		st := status.Convert(guestStreamError("restart", podID, err))
-		return restartFailure(st.Code(), guestRestartFailureReason(st.Code()), "%s", st.Message())
+		// The client reads the fixed restart sentence and the code. The error's
+		// text can be the transport's, which names the guest-agent socket's host
+		// path, and nothing on it tells that from text the guest wrote.
+		err = guestStreamError("restart", podID, err)
+		code := status.Code(err)
+		r.log.Error("restart: the guest did not restart the container",
+			"pod", podID, "container", name, "code", code.String(), "err", failureLogText(err))
+		return restartFailure(code, guestRestartFailureReason(code),
+			"restart %s/%s: %s", podID, name, startErrorReply(stageStart, &hostFaultError{err: err}))
 	}
 	r.settleGuestRestartLog(p, name, prev, w, true)
 	r.startGuestLogFollower(p, name)

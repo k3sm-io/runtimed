@@ -25,6 +25,7 @@ import (
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 
+	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/supervisor"
 )
 
@@ -105,37 +106,50 @@ func restrictedFlags(flags uint32) string {
 	return supervisor.CSFlagNames(flags & (supervisor.CSPlatformBinary | supervisor.CSRestrict))
 }
 
+// shimProgram names c's main process for the condition message, in the pod's
+// own words, quoted and bounded: command[0] as the spec gives it, or the image
+// reference when the spec leaves the program to the image. The file that was
+// exec'd is a host path (inside the pod rootfs, or the node's shadow copy), so
+// it is for the daemon log only.
+func shimProgram(c *runtimev1.Container) string {
+	if cmd := c.GetCommand(); len(cmd) > 0 {
+		return image.QuoteBounded(cmd[0], maxReplyNameBytes)
+	}
+	return "image " + image.QuoteBounded(c.GetImage(), maxReplyNameBytes)
+}
+
 // shimInactiveMessage is the condition message for one container: it names
 // BOTH losses, because the shim carries the bind/connect source discipline as
 // well as DNS, and no node resolver restores the former.
-func shimInactiveMessage(container, path, bits string) string {
+func shimInactiveMessage(container, program, bits string) string {
 	return fmt.Sprintf("container %s: pod shim inactive for a restricted main process (%s, %s): "+
 		"per-namespace DNS precedence and bind/connect source discipline are unavailable; "+
-		"FQDN and name.ns.svc resolve through the node resolver", container, path, bits)
+		"FQDN and name.ns.svc resolve through the node resolver", container, program, bits)
 }
 
 // shimUnknownMessage is the condition message for a container whose shim load
 // could not be determined: it names both possible losses.
-func shimUnknownMessage(container, path, cause string) string {
+func shimUnknownMessage(container, program, cause string) string {
 	return fmt.Sprintf("container %s: whether the pod shim loaded into the main process (%s) is unknown (%s): "+
 		"per-namespace DNS precedence and bind/connect source discipline may be unavailable; "+
-		"FQDN and name.ns.svc may resolve through the node resolver", container, path, cause)
+		"FQDN and name.ns.svc may resolve through the node resolver", container, program, cause)
 }
 
 // shimCondition maps a Loud shim-load verdict to its condition reason and
-// message.
-func shimCondition(container, path string, ld supervisor.ShimLoad) (string, string) {
+// message. program is the main process as shimProgram names it, never a host
+// path the pod did not write.
+func shimCondition(container, program string, ld supervisor.ShimLoad) (string, string) {
 	if ld.Verdict == supervisor.ShimUnknown {
-		return ShimInactiveUnknownReason, shimUnknownMessage(container, path, ld.Cause)
+		return ShimInactiveUnknownReason, shimUnknownMessage(container, program, ld.Cause)
 	}
 	if bits := restrictedFlags(ld.Flags); bits != "" {
-		return ShimInactiveReason, shimInactiveMessage(container, path, bits)
+		return ShimInactiveReason, shimInactiveMessage(container, program, bits)
 	}
 	if ld.Flags&supervisor.CSRuntime != 0 {
-		return ShimInactiveHardenedReason, shimInactiveMessage(container, path, "CS_RUNTIME: hardened runtime; the shim loads only if "+
+		return ShimInactiveHardenedReason, shimInactiveMessage(container, program, "CS_RUNTIME: hardened runtime; the shim loads only if "+
 			"the binary carries com.apple.security.cs.allow-dyld-environment-variables")
 	}
-	return ShimInactiveLibraryValidationReason, shimInactiveMessage(container, path,
+	return ShimInactiveLibraryValidationReason, shimInactiveMessage(container, program,
 		supervisor.CSFlagNames(ld.Flags)+": library validation rejects the ad-hoc-signed shim dylib")
 }
 
@@ -151,12 +165,13 @@ func shimCondition(container, path string, ld supervisor.ShimLoad) (string, stri
 // not observed or csops failed, ESRCH included) is logged at Warn, recorded in
 // cp.shim under p.mu and, once the pod is registered, published as a MODIFIED
 // status so the condition reaches the node without waiting for the next
-// transition.
+// transition. path is the file exec'd on the host: the log line names it, the
+// condition names the program as the pod wrote it (shimProgram).
 func (r *Runtime) observeShim(p *pod, cp *containerProc, path string, env []string) func(pid int, observed bool) {
 	if r.codeSignStatus == nil || !envHasName(env, dyldInsertEnv) {
 		return nil
 	}
-	podID, container := p.box.GetPodId(), cp.name
+	podID, container, program := p.box.GetPodId(), cp.name, shimProgram(cp.spec)
 	ins := supervisor.CodeSignFunc(r.codeSignStatus)
 	return func(pid int, observed bool) {
 		ld := supervisor.ClassifyShimLoad(ins, pid, observed, supervisor.HandshakeUnsupported)
@@ -164,7 +179,7 @@ func (r *Runtime) observeShim(p *pod, cp *containerProc, path string, env []stri
 		if !ld.Loud() {
 			return
 		}
-		reason, msg := shimCondition(container, path, ld)
+		reason, msg := shimCondition(container, program, ld)
 		p.mu.Lock()
 		cp.shim = shimInactive{inactive: true, reason: reason, message: msg, at: time.Now()}
 		p.mu.Unlock()
