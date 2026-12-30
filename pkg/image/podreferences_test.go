@@ -136,10 +136,7 @@ func TestEnsurePodReferencesRecordValidation(t *testing.T) {
 			check:   wantFile(unusableConfig),
 		},
 		{
-			// The caller's Lstat pre-check refuses this before any open, so this row
-			// does not exercise O_NONBLOCK; TestCheckPodReferencesFIFONonBlocking is
-			// what proves the open itself cannot block on a FIFO.
-			name: "fifo is refused by the Lstat pre-check and left",
+			name: "fifo is refused and left",
 			seed: func(t *testing.T, record, outside string) {
 				if err := syscall.Mkfifo(record, 0o644); err != nil {
 					t.Fatal(err)
@@ -194,25 +191,41 @@ func wantFile(want string) func(t *testing.T, path, _ string) {
 	}
 }
 
-// TestCheckPodReferencesFIFONonBlocking pins the descriptor-side half of the
-// FIFO refusal: a FIFO swapped in after EnsurePodReferences' Lstat reaches the
-// open itself, and that open must return (to be refused by the regular-file
-// check on the descriptor) instead of blocking for a writer that never comes.
+// TestCheckPodReferencesFIFONonBlocking pins that the open of a FIFO at the
+// record name returns (to be refused by the regular-file check on the
+// descriptor) instead of blocking for a writer that never comes.
 func TestCheckPodReferencesFIFONonBlocking(t *testing.T) {
-	base := t.TempDir()
-	record := filepath.Join(base, PodReferencesName)
+	cache, pid := cacheWithPodDir(t)
+	record := filepath.Join(cache.PodDir(pid), PodReferencesName)
 	if err := syscall.Mkfifo(record, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
-	err := checkPodReferences(record)
+	err := cache.checkPodReferences(pid)
 	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("checkPodReferences(fifo) = %v, want a not-a-regular-file refusal", err)
 	}
-	if strings.Contains(err.Error(), base) {
-		t.Errorf("err %q names the host path %s", err, base)
+	if strings.Contains(err.Error(), cache.Root()) {
+		t.Errorf("err %q names the host path %s", err, cache.Root())
 	}
 	wantFIFO(t, record, "")
+}
+
+// cacheWithPodDir returns a cache holding one pod's directory, with no record.
+func cacheWithPodDir(t *testing.T) (*Cache, PodID) {
+	t.Helper()
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := ParsePodID("pod-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cache.PodDir(pid), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return cache, pid
 }
 
 func wantFIFO(t *testing.T, path, _ string) {
