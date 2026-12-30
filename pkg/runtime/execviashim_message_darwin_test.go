@@ -201,14 +201,18 @@ func (p *shimExecPod) loseShim(t *testing.T) {
 	t.Helper()
 	p.dialer.fail(supervisor.ShimSockPath(p.dir))
 	p.srv.Stop()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := p.conn.Status(context.Background()); err != nil && strings.Contains(err.Error(), shimMarker) {
+	// Each Status blocks until gRPC has an answer. One sent before the client saw
+	// the stop fails with the broken transport; one sent after it waits for the
+	// redial, which fails with the planted error. The go test timeout is the guard.
+	for {
+		_, err := p.conn.Status(context.Background())
+		if err == nil {
+			t.Fatal("a stopped shim answered Status")
+		}
+		if strings.Contains(err.Error(), shimMarker) {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("the connection never reported the lost shim")
 }
 
 // TestExecViaShimFailureHidesHostPaths pins that an exec on a shim-backed
@@ -352,19 +356,15 @@ func TestExecViaShimClientGoneIsNotAFailure(t *testing.T) {
 	st.feed(&runtimev1.ExecRequest{PodId: p.podID, Command: []string{"/bin/tool"}})
 	done := make(chan error, 1)
 	go func() { done <- p.rt.Exec(st) }()
+	// The go test timeout is the guard on both waits.
 	select {
 	case <-entered:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the session never reached the shim")
+	case err := <-done:
+		t.Fatalf("Exec = %v before the session reached the shim", err)
 	}
 	cancel()
-	select {
-	case err := <-done:
-		if status.Code(err) != codes.Canceled {
-			t.Errorf("Exec = %v, want %v", err, codes.Canceled)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Exec did not return after its client left")
+	if err := <-done; status.Code(err) != codes.Canceled {
+		t.Errorf("Exec = %v, want %v", err, codes.Canceled)
 	}
 	if out := logs.String(); strings.Contains(out, "exec failed") {
 		t.Errorf("a client hang-up was logged as a failure:\n%s", out)
