@@ -122,7 +122,8 @@ func (r *Runtime) Exec(stream runtimev1.Runtime_ExecServer) error {
 	}
 	cred := resolveCredential(p.box, c)
 	if err := r.checkPodUID(cred); err != nil {
-		return status.Errorf(codes.PermissionDenied, "exec: %v", err)
+		sentence := fmt.Sprintf("exec: %s; the daemon log has the cause", podIdentityRule(err))
+		return r.execFailure(p, c.GetName(), codes.PermissionDenied, sentence, err)
 	}
 
 	// Reuse the pod's confinement: WrapCommand returns the exec-shim invocation

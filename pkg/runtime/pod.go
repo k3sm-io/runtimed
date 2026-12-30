@@ -558,11 +558,11 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	if fsGroup := box.GetPodSecurityContext().GetFsGroup(); fsGroup != 0 {
 		if fsGroup < 0 || fsGroup > math.MaxInt32 {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
-				fmt.Errorf("%w: fsGroup %d: %w", errInvalidPodBox, fsGroup, supervisor.ErrFSGroupGidRefused)
+				fsGroupRefusal(fmt.Errorf("%w: gid %d", supervisor.ErrFSGroupGidRefused, fsGroup))
 		}
 		if err := supervisor.FSGroupGidAllowedWith(int(fsGroup), r.cfg.FSGroupAdmitted, r.lookupGroup); err != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
-				fmt.Errorf("%w: fsGroup: %w", errInvalidPodBox, err)
+				fsGroupRefusal(err)
 		}
 	}
 
@@ -2846,12 +2846,29 @@ func initStepError(name string, code int, werr error, tail string) error {
 // directories, so the client reads which rule refused the pod and the field
 // that sets it, and the daemon log has the detail.
 func podIdentityStartError(name string, err error) error {
-	what := "pod uid refused: a pod may not run as the uid its runAsUser gives it"
-	if errors.Is(err, supervisor.ErrPodGroupRefused) {
-		what = "pod group refused: a pod may not hold a group its securityContext gives it"
-	}
-	return withClientMessage(fmt.Sprintf("container %q: %s; the daemon log has the cause", name, what),
+	return withClientMessage(fmt.Sprintf("container %q: %s; the daemon log has the cause", name, podIdentityRule(err)),
 		fmt.Errorf("container %s: %w", name, err))
+}
+
+// podIdentityRule names the rule checkPodUID refused a drop target by, as a
+// client reads it on a start and on an exec. The refusal err can name the
+// daemon's installed directories and the host's groups.
+func podIdentityRule(err error) string {
+	if errors.Is(err, supervisor.ErrPodGroupRefused) {
+		return "pod group refused: a pod may not hold a group its securityContext gives it"
+	}
+	return "pod uid refused: a pod may not run as the uid its runAsUser gives it"
+}
+
+// fsGroupRefusal is the create failure for a pod whose fsGroup the allow-list
+// refused with err. err names the host group that holds the gid, so a tenant
+// who read it could walk fsGroup values and list the node's groups. Every
+// refusal therefore reads the same, whichever part of the rule decided it, and
+// the daemon log has the detail.
+func fsGroupRefusal(err error) error {
+	return withClientMessage(
+		fmt.Sprintf("%v: fsGroup refused: a pod may not be given the group its fsGroup names; the daemon log has the cause", errInvalidPodBox),
+		fmt.Errorf("%w: fsGroup: %w", errInvalidPodBox, err))
 }
 
 // spawnStartError is the start failure for container name whose spawn failed
