@@ -148,6 +148,9 @@ func TestStartContainerResolvesTheServiceOwnerEachStart(t *testing.T) {
 	if resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX || !strings.Contains(resp.GetError().GetMessage(), "pod uid refused") {
 		t.Fatalf("start after the work dir is installed = %v (reason %v), want a pod uid refusal", resp.GetError(), resp.GetFailureReason())
 	}
+	if msg := resp.GetError().GetMessage(); strings.Contains(msg, stateDir) {
+		t.Errorf("refusal %q names the daemon's work dir", msg)
+	}
 	be.mu.Lock()
 	defer be.mu.Unlock()
 	if len(be.argvs) != wrapped {
