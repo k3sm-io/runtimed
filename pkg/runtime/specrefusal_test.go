@@ -609,7 +609,7 @@ func TestExposureNodeFaultBesideATakenMountPathStaysGeneric(t *testing.T) {
 			box := exposeBoxFor(rt, fmt.Sprintf("pod-leftover-%d", i))
 			box.Containers[0].VolumeMounts[0].MountPath = taken
 
-			target := filepath.Join(t.TempDir(), "MARKER")
+			target := filepath.Join(t.TempDir(), "elsewhere")
 			if err := os.MkdirAll(filepath.Join(target, tc.left), 0o711); err != nil {
 				t.Fatal(err)
 			}
@@ -639,12 +639,144 @@ func TestExposureNodeFaultBesideATakenMountPathStaysGeneric(t *testing.T) {
 			if want := strconv.Quote(stageCreate.sentence()); msg != want {
 				t.Errorf("message = %s, want %s", msg, want)
 			}
-			// The fixed sentence has no digit, so any would be a uid or an id.
-			if strings.ContainsAny(msg, "/0123456789") || strings.Contains(msg, "MARKER") {
-				t.Errorf("message %s carries a path, a uid or the fixture marker", msg)
-			}
 			if got := logs.String(); !strings.Contains(got, link+" is a symlink or not a directory") {
 				t.Errorf("the daemon log does not name %s:\n%s", link, got)
+			}
+		})
+	}
+}
+
+// TestExposureGrantsLoadFaultStaysGeneric drives CreatePod's decision on an
+// exposure. Grants the node cannot load are its own fault: the client reads the
+// fixed sentence alone and the daemon log names the file. A refusal of the spec
+// still tells the owner what was refused, without the uid the node resolved.
+func TestExposureGrantsLoadFaultStaysGeneric(t *testing.T) {
+	const rootfsSetup = runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP
+	const invalidBox = runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX
+	const refused = "invalid pod box: pod pod-grants: hostshare: exposure is not admitted: volume \"sockets\": "
+	generic := stageCreate.sentence()
+	writeFile := func(t *testing.T, file string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Not left to the umask.
+		if err := os.Chmod(file, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fromFile := func(rt *Runtime) { rt.exposeGrants = nil }
+
+	for _, tc := range []struct {
+		name string
+		// setup puts the node's grants file at file, or edits the pod.
+		setup  func(t *testing.T, rt *Runtime, box *runtimev1.PodBox, file string)
+		reason runtimev1.FailureReason
+		want   string
+		// logged is what the daemon log says beside the file, for a load
+		// fault, or of the refusal.
+		logged string
+	}{
+		{
+			name: "file writable by others",
+			setup: func(t *testing.T, rt *Runtime, _ *runtimev1.PodBox, file string) {
+				writeFile(t, file, 0o666)
+				fromFile(rt)
+			},
+			reason: rootfsSetup, want: generic, logged: "is group- or other-writable",
+		},
+		{
+			name: "file of another uid",
+			setup: func(t *testing.T, rt *Runtime, _ *runtimev1.PodBox, file string) {
+				if os.Geteuid() == 0 {
+					t.Skip("running as root: the test's own file is root-owned")
+				}
+				writeFile(t, file, 0o600)
+				fromFile(rt)
+			},
+			reason: rootfsSetup, want: generic, logged: fmt.Sprintf("owned by uid %d, not 0", os.Geteuid()),
+		},
+		{
+			name: "file is a link",
+			setup: func(t *testing.T, rt *Runtime, _ *runtimev1.PodBox, file string) {
+				if err := os.Symlink(t.TempDir(), file); err != nil {
+					t.Fatal(err)
+				}
+				fromFile(rt)
+			},
+			reason: rootfsSetup, want: generic, logged: hostshare.ErrUnsafeFile.Error(),
+		},
+		{
+			// Only a root-owned file is parsed, so the parse is fed directly.
+			name: "malformed entry",
+			setup: func(_ *testing.T, rt *Runtime, _ *runtimev1.PodBox, _ string) {
+				rt.exposeGrants = func() ([]hostshare.ExposeGrant, error) {
+					f, err := hostshare.ParseFile(strings.NewReader("rw /Users/bob/.keys\n"))
+					return f.Exposes, err
+				}
+			},
+			reason: rootfsSetup, want: generic, logged: "/Users/bob/.keys",
+		},
+		{
+			name: "no grant",
+			setup: func(_ *testing.T, rt *Runtime, _ *runtimev1.PodBox, _ string) {
+				rt.exposeGrants = func() ([]hostshare.ExposeGrant, error) { return nil, nil }
+			},
+			reason: invalidBox,
+			want: refused + "no exposure grant lets namespace default expose to jane; " +
+				"the node admin adds one with `sudo k3sm expose allow --user jane --namespace default`",
+			logged: "no exposure grant lets namespace default expose to jane",
+		},
+		{
+			name: "account of another name",
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox, _ string) {
+				box.Volumes[0].Expose.User = "someone"
+			},
+			reason: invalidBox, want: refused + `"someone" is not the account name of a user on this node`,
+			logged: "uid 501 is not the account",
+		},
+		{
+			name: "account no name is found for",
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox, _ string) {
+				box.Volumes[0].Expose.Uid = 777
+			},
+			reason: invalidBox, want: refused + `"jane" is not the account name of a user on this node`,
+			logged: "uid 777 is not the account",
+		},
+		{
+			name: "system account",
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox, _ string) {
+				box.Volumes[0].Expose.Uid = 200
+			},
+			reason: invalidBox, want: refused + `"jane" is not the account name of a user on this node`,
+			logged: "(uid 200) is not a user account",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := exposeRuntime(t, &recordingACL{}, nil, exposeGrant)
+			logs := &lockedBuffer{}
+			rt.log = slog.New(slog.NewTextHandler(logs, nil))
+			file := filepath.Join(t.TempDir(), "node-shares")
+			rt.cfg.HostSharesFile = file
+			box := exposeBoxFor(rt, "pod-grants")
+			tc.setup(t, rt, box, file)
+
+			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.GetFailureReason(); got != tc.reason {
+				t.Errorf("failure_reason = %v, want %v", got, tc.reason)
+			}
+			if got, want := resp.GetError().GetMessage(), strconv.Quote(tc.want); got != want {
+				t.Errorf("message = %s, want %s", got, want)
+			}
+			got := logs.String()
+			if !strings.Contains(got, tc.logged) {
+				t.Errorf("the daemon log does not say %q:\n%s", tc.logged, got)
+			}
+			if tc.reason == rootfsSetup && !strings.Contains(got, file) {
+				t.Errorf("the daemon log does not name %s:\n%s", file, got)
 			}
 		})
 	}
@@ -673,22 +805,38 @@ func TestExposureBindFailurePublishesConstants(t *testing.T) {
 	if !errors.Is(noACL, volume.ErrNoExposeACL) {
 		t.Fatalf("bindExposures = %v, want %v", noACL, volume.ErrNoExposeACL)
 	}
+	// The mount path is taken, which the spec would be refused for. foreign is an
+	// exposure whose directory stands, below directories another uid (root) owns,
+	// so only the check on those directories shows the fault is the node's.
+	if err := os.MkdirAll(filepath.Join(rootfs, "var/run/svcd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	foreign := []hostshare.Exposure{{Volume: "sockets", Dir: "/usr/bin", UID: 501, User: "jane", ReadWrite: true}}
 
 	for _, tc := range []struct {
 		name   string
 		err    error
 		reason runtimev1.FailureReason
 		want   string
+		// exps are the exposures bound, nil for the authorized ones.
+		exps []hostshare.Exposure
 	}{
-		{"no ExposeACL", noACL, invalidBox, refused + "hostshare: exposure is not admitted"},
-		{"not admitted, naming a path", fmt.Errorf("%w: %s", hostshare.ErrNotExposed, unwrappedMarker), invalidBox, refused + "hostshare: exposure is not admitted"},
-		{"file on the way to the mount path", inRootfs(syscall.ENOTDIR), invalidBox, refused + "mount path does not lead through plain directories"},
-		{"file on the way beside a system call error", errors.Join(inRootfs(syscall.ENOTDIR), syscall.EIO), rootfsSetup, stageCreate.sentence()},
-		{"not admitted beside a file error", withHostPath(hostshare.ErrNotExposed), rootfsSetup, stageCreate.sentence()},
-		{"directory of another uid", fmt.Errorf("%w: %s is owned by uid 4242, not this runtime", volume.ErrInvalid, unwrappedMarker), rootfsSetup, stageCreate.sentence()},
+		{"no ExposeACL", noACL, invalidBox, refused + "hostshare: exposure is not admitted", nil},
+		{"not admitted, naming a path", fmt.Errorf("%w: %s", hostshare.ErrNotExposed, unwrappedMarker), invalidBox, refused + "hostshare: exposure is not admitted", nil},
+		{"file on the way to the mount path", inRootfs(syscall.ENOTDIR), invalidBox, refused + "mount path does not lead through plain directories", nil},
+		{"file on the way beside a system call error", errors.Join(inRootfs(syscall.ENOTDIR), syscall.EIO), rootfsSetup, stageCreate.sentence(), nil},
+		{"not admitted beside a file error", withHostPath(hostshare.ErrNotExposed), rootfsSetup, stageCreate.sentence(), nil},
+		{"directory of another uid", fmt.Errorf("%w: %s is owned by uid 4242, not this runtime", volume.ErrInvalid, unwrappedMarker), rootfsSetup, stageCreate.sentence(), foreign},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reason, err := exposureBindFailure(box, rootfs, exps, tc.err)
+			bound := exps
+			if tc.exps != nil {
+				if os.Geteuid() == 0 {
+					t.Skip("running as root: the system directories are this uid's own")
+				}
+				bound = tc.exps
+			}
+			reason, err := exposureBindFailure(box, rootfs, bound, tc.err)
 			if reason != tc.reason {
 				t.Errorf("reason = %v, want %v", reason, tc.reason)
 			}

@@ -584,9 +584,9 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// mount path that would nest refuses the pod with nothing to unwind. The
 	// grants are re-read from the root-owned file, never taken from the
 	// request (authorizeExposures).
-	exposures, err := r.prepareExposures(box)
+	exposures, reason, err := r.prepareExposures(box)
 	if err != nil {
-		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, err
+		return nil, reason, err
 	}
 
 	// A mount below a volume that is linked into place is refused here for the
