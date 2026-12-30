@@ -1993,7 +1993,8 @@ func (r *Runtime) blockRemainingLocked(p *pod, fromInit int) {
 // wrote — see restartCountFromLogDir.
 //
 // ctx is the pod-lifetime supervision context (createPod's podCtx; restart
-// passes a context.WithoutCancel), not the CreatePod request ctx. It scopes the
+// passes one that context's cancel reaches only once the spawn is installed),
+// not the CreatePod request ctx. It scopes the
 // spawn, the kqueue reaper, and the watchContainerExit drain-wait to the pod's
 // lifetime so they survive the unary RPC's return under the daemon split.
 func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *runtimev1.Container, isInit bool, wantRestart int32) (*containerProc, runtimev1.FailureReason, error) {
@@ -2797,6 +2798,11 @@ func pullFailureReason(c *runtimev1.Container, err error) runtimev1.FailureReaso
 	switch {
 	case errors.Is(err, image.ErrInvalidReference):
 		return runtimev1.FailureReason_FAILURE_REASON_INVALID_IMAGE_NAME
+	case errors.Is(err, image.ErrTooManyLayers), errors.Is(err, image.ErrManifestTooLarge),
+		errors.Is(err, image.ErrConfigSizeRejected):
+		// Terminal like a platform mismatch; the label is imperfect, and a purpose-built reason needs an apis change.
+		// Before Never-pull: a stored entry over the limit wraps both, and the limit is the actionable fact.
+		return runtimev1.FailureReason_FAILURE_REASON_IMAGE_NO_PLATFORM_MATCH
 	case errors.Is(err, image.ErrImageNotPresent) &&
 		c.GetImagePullPolicy() == runtimev1.ImagePullPolicy_IMAGE_PULL_POLICY_NEVER:
 		return runtimev1.FailureReason_FAILURE_REASON_IMAGE_NEVER_PULL
