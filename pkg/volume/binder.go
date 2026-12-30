@@ -272,10 +272,11 @@ func (b *Binder) materialize(ctx context.Context, namespace, claimName, dataDir 
 }
 
 // linkInto creates a symlink at the pod's (rebased) mount path that points to
-// dataDir. Because k3sm has no mount namespace, an absolute mountPath is
-// interpreted relative to the pod rootfs (mirroring pkg/mount); a path that would
-// escape the rootfs is rejected. A pre-existing symlink at the target is replaced
-// (idempotent re-bind); a pre-existing real file/dir is a conflict (fail closed).
+// dataDir and returns the link's path. Because k3sm has no mount namespace, an
+// absolute mountPath is interpreted relative to the pod rootfs (mirroring
+// pkg/mount); a path that would escape the rootfs is rejected. The link is placed
+// by placeLink, which follows no link below rootfs and says what an existing
+// entry at the path means.
 func linkInto(rootfs, mountPath, subPath, dataDir string) (string, error) {
 	if strings.TrimSpace(mountPath) == "" {
 		return "", fmt.Errorf("%w: empty mount path", ErrInvalid)
@@ -284,21 +285,12 @@ func linkInto(rootfs, mountPath, subPath, dataDir string) (string, error) {
 	if !isUnder(target, rootfs) {
 		return "", fmt.Errorf("%w: mount path %q escapes the pod rootfs", ErrInvalid, filepath.Join(mountPath, subPath))
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", fmt.Errorf("create mount parent %s: %w", filepath.Dir(target), err)
+	rel, err := filepath.Rel(rootfs, target)
+	if err != nil {
+		return "", fmt.Errorf("%w: mount path %q: %w", ErrInvalid, filepath.Join(mountPath, subPath), err)
 	}
-	if fi, lerr := os.Lstat(target); lerr == nil {
-		if fi.Mode()&os.ModeSymlink == 0 {
-			return "", fmt.Errorf("%w: %q already exists and is not a symlink", ErrInvalid, target)
-		}
-		if err := os.Remove(target); err != nil { // stale link (ephemeral, in the pod dir)
-			return "", fmt.Errorf("replace stale pv link %s: %w", target, err)
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return "", fmt.Errorf("lstat pv link %s: %w", target, lerr)
-	}
-	if err := os.Symlink(dataDir, target); err != nil {
-		return "", fmt.Errorf("symlink %s -> %s: %w", target, dataDir, err)
+	if err := placeLink(rootfs, rel, dataDir); err != nil {
+		return "", err
 	}
 	return target, nil
 }
