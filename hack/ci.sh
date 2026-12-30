@@ -302,10 +302,16 @@ if grep -qx "module k3sm.io/runtimed" go.mod 2>/dev/null; then
 fi
 
 # DCO sign-off (there is no CI on GitHub: this stage is the check). Every commit this
-# branch adds over origin/main must carry a Signed-off-by line whose email is the
+# branch adds over the base ref must carry a Signed-off-by line whose email is the
 # author's, matched as a FIXED string (an ERE breaks on id+user@users.noreply addresses).
-# A lone clone without origin/main skips, saying so; a synced main checks nothing.
-echo "==> [runtimed] DCO sign-off (commits not on origin/main)"
+# The base is origin/dev, or origin/main on a release/ or hotfix/ branch; DCO_BASE_REF
+# overrides both. A base that does not resolve fails the stage.
+case "$(git symbolic-ref -q --short HEAD || true)" in
+	release/* | hotfix/*) dco_base=origin/main ;;
+	*) dco_base=origin/dev ;;
+esac
+dco_base="${DCO_BASE_REF:-$dco_base}"
+echo "==> [runtimed] DCO sign-off (commits not on $dco_base)"
 dco_signed() { # <author-email> <message>: exit 0 iff a Signed-off-by line names the email
 	# With pipefail, grep -q can close a pipe early and turn a match into SIGPIPE.
 	local so
@@ -395,14 +401,13 @@ dco_fx_run() { (cd "$dco_fx/r" && dco_fixture_config && "$@") >/dev/null 2>&1; }
 rm -rf "$dco_fx"
 dco_exceptions_valid hack/dco-exceptions HEAD \
 	|| { echo "FAIL: [runtimed] fix or remove the hack/dco-exceptions entries above"; exit 1; }
-if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
-	dco_bad=0
-	dco_check hack/dco-exceptions origin/main..HEAD || dco_bad=1
-	[ "$dco_bad" = 0 ] || { echo "FAIL: [runtimed] sign off the commits above: git commit -s (see CONTRIBUTING.md)"; exit 1; }
-	echo "    sign-off OK ($(git rev-list --no-merges --count origin/main..HEAD) new commit(s))"
-else
-	echo "    SKIP: no origin/main ref in this clone, nothing to compare against"
-fi
+dco_base_sha="$(git rev-parse --verify -q "${dco_base}^{commit}")" \
+	|| { echo "FAIL: [runtimed] DCO base ref $dco_base does not resolve to a commit: fetch it, or set DCO_BASE_REF"; exit 1; }
+echo "    base: $dco_base ($dco_base_sha)"
+dco_bad=0
+dco_check hack/dco-exceptions "$dco_base..HEAD" || dco_bad=1
+[ "$dco_bad" = 0 ] || { echo "FAIL: [runtimed] sign off the commits above: git commit -s (see CONTRIBUTING.md)"; exit 1; }
+echo "    sign-off OK ($(git rev-list --no-merges --count "$dco_base..HEAD") new commit(s))"
 
 echo "OK: runtimed ci green"
 ci_done=1
