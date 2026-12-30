@@ -1,0 +1,301 @@
+/*
+Copyright The k3sm Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"k3sm.io/runtimed/pkg/mount"
+
+	runtimev1 "k3sm.io/apis/runtime/v1"
+)
+
+// The refusals of a pod's volumes its owner fixes in the spec, or by creating
+// the object the spec names. pkg/mount's own errors also name host paths, so a
+// client never reads them; it reads one of these texts (clientSafeCauses). Each
+// is a constant: it names no volume, key, object or path.
+var (
+	errConfigMapNotFound = errors.New("volume: a ConfigMap the pod requires does not exist")
+	errSecretNotFound    = errors.New("volume: a Secret the pod requires does not exist")
+	errSourceKeyNotFound = errors.New("volume: a key the pod selects is not in its ConfigMap or Secret")
+	errVolumeUndefined   = errors.New("volume: a volume mount names a volume the pod does not define")
+	errMountPathConflict = errors.New("volume: two volume mounts use the same mount path")
+	errSubPathInvalid    = errors.New("volume: a volume mount has a subPath that is not a clean relative path")
+	errSubPathNotFound   = errors.New("volume: a volume mount has a subPath that is not in its volume")
+)
+
+// sourceRecord is the mount.Resolver one materialization reads through. It
+// passes every answer on, marks a missing object with its sentinel, and
+// remembers which keys each object had, never their values, so mark can tell a
+// refusal of the spec from a fault of the host.
+type sourceRecord struct {
+	inner mount.Resolver
+	// keys is the key set of each object fetched, by sourceID. An object that
+	// does not exist has an empty set.
+	keys map[string]map[string]bool
+	// failed is set when a fetch failed for any reason but a missing object.
+	failed bool
+}
+
+// recordSources returns the resolver to materialize with and the record it
+// fills. A nil r stays nil, so pkg/mount still refuses a source nothing serves.
+// The record is for one materialization, which fetches from one goroutine.
+func recordSources(r mount.Resolver) (mount.Resolver, *sourceRecord) {
+	rec := &sourceRecord{inner: r, keys: map[string]map[string]bool{}}
+	if r == nil {
+		return nil, rec
+	}
+	return rec, rec
+}
+
+// ConfigMap implements mount.Resolver.
+func (s *sourceRecord) ConfigMap(ctx context.Context, namespace, name string) (mount.SourceData, error) {
+	d, err := s.inner.ConfigMap(ctx, namespace, name)
+	return d, s.note(sourceID("configMap", name), d, err, errConfigMapNotFound)
+}
+
+// Secret implements mount.Resolver.
+func (s *sourceRecord) Secret(ctx context.Context, namespace, name string) (mount.SourceData, error) {
+	d, err := s.inner.Secret(ctx, namespace, name)
+	return d, s.note(sourceID("secret", name), d, err, errSecretNotFound)
+}
+
+// ServiceAccountToken implements mount.Resolver.
+func (s *sourceRecord) ServiceAccountToken(ctx context.Context, namespace, audience string, expirationSeconds int64) (string, error) {
+	tok, err := s.inner.ServiceAccountToken(ctx, namespace, audience, expirationSeconds)
+	if err != nil {
+		s.failed = true
+	}
+	return tok, err
+}
+
+// note records one fetch and returns its error, joined to missing when the
+// object does not exist. The joined error still matches fs.ErrNotExist, which
+// is what lets pkg/mount skip an optional source.
+func (s *sourceRecord) note(id string, d mount.SourceData, err, missing error) error {
+	if err != nil && (!errors.Is(err, fs.ErrNotExist) || isHostFault(err)) {
+		s.failed = true
+		return err
+	}
+	keys := make(map[string]bool, len(d.Data))
+	s.keys[id] = keys
+	if err != nil {
+		return fmt.Errorf("%w: %w", missing, err)
+	}
+	for k := range d.Data {
+		keys[k] = true
+	}
+	return nil
+}
+
+// mark returns err, the failure to materialize box's volumes, joined to the
+// refusal of the spec behind it. It fails closed: when the spec and the
+// record show no refusal, or the host is at fault, err is returned as it is and
+// a client reads the fixed sentence alone. vm selects the rules of the vm share
+// plan over those of the host-process spine.
+func (s *sourceRecord) mark(box *runtimev1.PodBox, err error, vm bool) error {
+	if listedCause(err) != nil {
+		return err
+	}
+	cause := volumePlanRefusal(box, vm)
+	if cause == nil && !s.failed && !isHostFault(err) {
+		cause = s.contentRefusal(box, vm)
+	}
+	return withRefusal(cause, err)
+}
+
+// contentRefusal returns the refusal of a mounted volume whose source lacks what
+// the spec selects from it, or nil. A volume with a source that was never
+// fetched is not judged. A vm pod's subPath is applied in the guest, so it is
+// not judged for one.
+func (s *sourceRecord) contentRefusal(box *runtimev1.PodBox, vm bool) error {
+	volumes := volumesByName(box)
+	for _, c := range mountingContainers(box) {
+	mounts:
+		for _, m := range c.GetVolumeMounts() {
+			v := volumes[m.GetName()]
+			files := fieldFiles(v)
+			sources := keyedSources(v)
+			for _, src := range sources {
+				keys, fetched := s.keys[src.id]
+				if !fetched {
+					continue mounts
+				}
+				if len(src.items) == 0 {
+					for k := range keys {
+						files = append(files, k)
+					}
+				}
+				for _, item := range src.items {
+					if keys[item.GetKey()] {
+						files = append(files, item.GetPath())
+					} else if !src.optional {
+						return errSourceKeyNotFound
+					}
+				}
+			}
+			rendered := len(sources) > 0 || v.GetDownwardApi() != nil || v.GetProjected() != nil
+			if !vm && rendered && m.GetSubPath() != "" && !holdsSubPath(files, m.GetSubPath()) {
+				return errSubPathNotFound
+			}
+		}
+	}
+	return nil
+}
+
+// volumePlanRefusal returns the refusal box's volume mounts earn from the spec
+// alone, or nil. It restates the rules pkg/mount refuses by, and is asked only
+// after pkg/mount refused, to name the refusal: it admits nothing.
+//
+// The host-process spine has one tree for the whole pod, so two different
+// selections at one path conflict across containers; a claim, an exposure and a
+// host path are placed by other code. A vm container has its own mounts, so a
+// path conflicts only when that container repeats it.
+func volumePlanRefusal(box *runtimev1.PodBox, vm bool) error {
+	type selection struct{ volume, subPath string }
+	volumes := volumesByName(box)
+	seen := map[string]selection{}
+	for _, c := range mountingContainers(box) {
+		if vm {
+			seen = map[string]selection{}
+		}
+		for _, m := range c.GetVolumeMounts() {
+			v, ok := volumes[m.GetName()]
+			if !ok {
+				return errVolumeUndefined
+			}
+			dest := m.GetMountPath()
+			if vm {
+				if sp := m.GetSubPath(); sp != "" && (!filepath.IsLocal(sp) || filepath.Clean(sp) != sp) {
+					return errSubPathInvalid
+				}
+			} else {
+				if v.GetPersistentVolumeClaim() != nil || v.GetHostPath() != nil || v.GetExpose() != nil {
+					continue
+				}
+				dest = filepath.Join("/", dest)
+			}
+			sel := selection{volume: m.GetName(), subPath: m.GetSubPath()}
+			if prev, dup := seen[dest]; dup && (vm || prev != sel) {
+				return errMountPathConflict
+			}
+			seen[dest] = sel
+		}
+	}
+	return nil
+}
+
+// withRefusal joins err to the refusal cause; a nil cause leaves err as it is.
+func withRefusal(cause, err error) error {
+	if cause == nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w", cause, err)
+}
+
+// isHostFault reports whether err carries a file or system call error: the
+// host failed, whatever the spec says.
+func isHostFault(err error) bool {
+	var pe *fs.PathError
+	var errno syscall.Errno
+	return errors.As(err, &pe) || errors.As(err, &errno)
+}
+
+// keyedSource is one ConfigMap or Secret a volume reads.
+type keyedSource struct {
+	id       string
+	items    []*runtimev1.KeyToPath
+	optional bool
+}
+
+// sourceID keys sourceRecord.keys: an object of the pod's namespace.
+func sourceID(kind, name string) string { return kind + "/" + name }
+
+// keyedSources returns the ConfigMaps and Secrets v reads, projected or not.
+func keyedSources(v *runtimev1.Volume) []keyedSource {
+	var out []keyedSource
+	if cm := v.GetConfigMap(); cm != nil {
+		out = append(out, keyedSource{sourceID("configMap", cm.GetName()), cm.GetItems(), cm.GetOptional()})
+	}
+	if sec := v.GetSecret(); sec != nil {
+		out = append(out, keyedSource{sourceID("secret", sec.GetSecretName()), sec.GetItems(), sec.GetOptional()})
+	}
+	for _, p := range v.GetProjected().GetSources() {
+		if cm := p.GetConfigMap(); cm != nil {
+			out = append(out, keyedSource{sourceID("configMap", cm.GetName()), cm.GetItems(), cm.GetOptional()})
+		}
+		if sec := p.GetSecret(); sec != nil {
+			out = append(out, keyedSource{sourceID("secret", sec.GetName()), sec.GetItems(), sec.GetOptional()})
+		}
+	}
+	return out
+}
+
+// fieldFiles returns the files v holds whatever its ConfigMaps and Secrets
+// have: its downward API fields and service account tokens.
+func fieldFiles(v *runtimev1.Volume) []string {
+	var files []string
+	for _, item := range v.GetDownwardApi().GetItems() {
+		files = append(files, item.GetPath())
+	}
+	for _, p := range v.GetProjected().GetSources() {
+		for _, item := range p.GetDownwardApi().GetItems() {
+			files = append(files, item.GetPath())
+		}
+		if tok := p.GetServiceAccountToken(); tok != nil {
+			files = append(files, tok.GetPath())
+		}
+	}
+	return files
+}
+
+// holdsSubPath reports whether subPath is one of files, a directory above one,
+// or the volume itself. Case is ignored, as the default APFS volume does.
+func holdsSubPath(files []string, subPath string) bool {
+	want := strings.ToLower(filepath.Clean(subPath))
+	if want == "." {
+		return true
+	}
+	for _, f := range files {
+		f = strings.ToLower(filepath.Clean(f))
+		if f == want || strings.HasPrefix(f, want+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// volumesByName indexes box's volumes.
+func volumesByName(box *runtimev1.PodBox) map[string]*runtimev1.Volume {
+	volumes := make(map[string]*runtimev1.Volume, len(box.GetVolumes()))
+	for _, v := range box.GetVolumes() {
+		volumes[v.GetName()] = v
+	}
+	return volumes
+}
+
+// mountingContainers returns the containers whose mounts are planned at create,
+// init containers first.
+func mountingContainers(box *runtimev1.PodBox) []*runtimev1.Container {
+	return append(append([]*runtimev1.Container(nil), box.GetInitContainers()...), box.GetContainers()...)
+}

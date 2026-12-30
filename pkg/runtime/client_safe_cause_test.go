@@ -27,6 +27,7 @@ import (
 	"k3sm.io/runtimed/pkg/artifact"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/sandbox"
+	"k3sm.io/runtimed/pkg/volume"
 )
 
 // clientSafeCauseCases names every sentinel of clientSafeCauses with its text
@@ -42,7 +43,21 @@ var clientSafeCauseCases = []struct {
 	{"pod references too large", image.ErrPodReferencesTooLarge, "image: pod reachability record is too large"},
 	{"too many layers", image.ErrTooManyLayers, "image: refusing the manifest, it names too many layers"},
 	{"manifest too large", image.ErrManifestTooLarge, "image: refusing the manifest, its bytes exceed the manifest size cap"},
+	{"config size", image.ErrConfigSizeRejected, "image: refusing the manifest, its declared config size is out of range"},
 	{"backend unavailable", sandbox.ErrBackendUnavailable, "sandbox: requested backend unavailable; refusing to downgrade"},
+	{"protected path", sandbox.ErrProtectedPath, "sbpl: extra path is under a protected deny-set"},
+	{"denied port", sandbox.ErrInvalidDeniedPort, "sbpl: denied_local_ports entry is not a TCP port"},
+	{"toolchain dir", sandbox.ErrXcodeToolchainDir, "sbpl: invalid xcode toolchain dir"},
+	{"config map missing", errConfigMapNotFound, "volume: a ConfigMap the pod requires does not exist"},
+	{"secret missing", errSecretNotFound, "volume: a Secret the pod requires does not exist"},
+	{"source key missing", errSourceKeyNotFound, "volume: a key the pod selects is not in its ConfigMap or Secret"},
+	{"undefined volume", errVolumeUndefined, "volume: a volume mount names a volume the pod does not define"},
+	{"mount path conflict", errMountPathConflict, "volume: two volume mounts use the same mount path"},
+	{"sub path invalid", errSubPathInvalid, "volume: a volume mount has a subPath that is not a clean relative path"},
+	{"sub path missing", errSubPathNotFound, "volume: a volume mount has a subPath that is not in its volume"},
+	{"mount path not plain", volume.ErrMountPathNotPlain, "mount path does not lead through plain directories"},
+	{"claim dir not plain", volume.ErrClaimDirNotPlain, "claim directory is not a plain directory"},
+	{"claim binding", volume.ErrInvalid, "volume: invalid persistent-volume binding"},
 }
 
 // withHostPath wraps cause in the shape a daemon error has: a host path before
