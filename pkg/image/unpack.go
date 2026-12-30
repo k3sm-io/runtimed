@@ -256,6 +256,9 @@ type MaterializeResult struct {
 	// darwin means the tree and the pod rootfs are not on one APFS volume, which
 	// is a performance fact worth logging, not an error.
 	Cloned int
+	// Root identifies the pod rootfs directory the tree was cloned into, for the
+	// steps after it that reopen the rootfs by name (AdHocSignByReplace).
+	Root os.FileInfo
 }
 
 // treeRecord is the daemon-authored record written beside a committed tree.
@@ -652,6 +655,14 @@ func (u *Unpacker) locate(mfst *runtimev1.ImageManifest, policy UnpackPolicy) (t
 // (see refuseCaseMerge), so a tree that is correct on its own store never loses a
 // path on the way into a pod.
 func (u *Unpacker) MaterializeTree(ctx context.Context, mfst *runtimev1.ImageManifest, policy UnpackPolicy, dstRootfs string) (*MaterializeResult, error) {
+	return u.MaterializeTreeUnderMounts(ctx, mfst, policy, dstRootfs, nil)
+}
+
+// MaterializeTreeUnderMounts is MaterializeTree for a rootfs that may already
+// hold volume links. mounted names the container paths where volumes are
+// mounted; where the rootfs holds any link at one of them, that part of the
+// image is skipped (see the package-level MaterializeTree).
+func (u *Unpacker) MaterializeTreeUnderMounts(ctx context.Context, mfst *runtimev1.ImageManifest, policy UnpackPolicy, dstRootfs string, mounted []string) (*MaterializeResult, error) {
 	if dstRootfs == "" {
 		return nil, errors.New("materialize tree: destination rootfs is required")
 	}
@@ -670,11 +681,11 @@ func (u *Unpacker) MaterializeTree(ctx context.Context, mfst *runtimev1.ImageMan
 			return nil, fmt.Errorf("materialize tree %s into %s: %w", quoteBounded(t.Key, maxDigestLen), dstRootfs, err)
 		}
 	}
-	cloned, err := MaterializeTree(u.cloner, t.Rootfs, dstRootfs)
+	cloned, root, err := materializeTree(u.cloner, t.Rootfs, dstRootfs, mounted)
 	if err != nil {
 		return nil, fmt.Errorf("materialize tree %s into %s: %w", quoteBounded(t.Key, maxDigestLen), dstRootfs, err)
 	}
-	return &MaterializeResult{Tree: t, Cloned: cloned}, nil
+	return &MaterializeResult{Tree: t, Cloned: cloned, Root: root}, nil
 }
 
 // refuseCaseMerge returns ErrPathCollision when t holds a case-only pair and
@@ -683,9 +694,10 @@ func (u *Unpacker) MaterializeTree(ctx context.Context, mfst *runtimev1.ImageMan
 // The unpack measured the store, and dstRootfs is a different directory, so a
 // store and a pod rootfs that straddle a mount can disagree. The clone cannot be
 // left to find out: its walk treats a destination that already exists as already
-// materialized, which drops the second spelling, and it joins plain paths, so a
-// symlink "Dir" and a file "dir/x" from a case-sensitive store would write x
-// through the link and out of the pod's rootfs.
+// materialized, which drops the second spelling, and a symlink "Dir" and a file
+// "dir/x" from a case-sensitive store would merge on the destination, landing x
+// wherever "Dir" points inside the pod's rootfs (the walk never leaves the
+// rootfs, but it would follow an in-root link the store kept apart).
 //
 // The measurement comes first because it is four syscalls and the sidecar is
 // O(entries), and on a case-sensitive destination the sidecar has no question to
