@@ -19,10 +19,12 @@ package runtime
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -235,7 +237,13 @@ func TestRetainedStartIsWrittenOnEachDeletePath(t *testing.T) {
 				Spawner:     g,
 				Waiter:      g,
 				SignalGroup: g.signal,
-				ProcTable:   g.procTable,
+				ProcTable: func() ([]supervisor.ProcEntry, bool) {
+					entries, ok := g.procTable()
+					if recycled.Load() {
+						entries = append(entries, supervisor.ProcEntry{Pid: stranger, Ppid: 1, Pgid: pgid, Sid: pgid, StartUnixNano: strangerStart})
+					}
+					return entries, ok
+				},
 				KillProcess: g.killProcess,
 				ProcGroup: func(id int) ([]supervisor.ProcMember, bool) {
 					if id == pgid && recycled.Load() {
@@ -321,7 +329,9 @@ func TestRetainedStartIsWrittenOnEachDeletePath(t *testing.T) {
 // TestLeaderlessRecordEndsOnceItsGroupIsProvenAStrangers pins the bound on a
 // record whose group has members but no leader: the create guard stops refusing
 // over it, and the startup reap drops it, only when every member is proven not
-// to be the pod's. Every doubt keeps both, and no row ever signals the group.
+// to be the pod's, and each says so in one log line. Every doubt keeps both, as
+// does a recorded survivor alive outside the group, and no row ever signals the
+// group.
 func TestLeaderlessRecordEndsOnceItsGroupIsProvenAStrangers(t *testing.T) {
 	const (
 		podID    = "pod-leaderless"
@@ -329,43 +339,65 @@ func TestLeaderlessRecordEndsOnceItsGroupIsProvenAStrangers(t *testing.T) {
 		first    = 5001
 		second   = 5002
 		survivor = 6001
+		dropLine = "dropping a record whose process group is not the pod's"
+		passLine = "creating a pod beside a recorded process group that is not the pod's"
 	)
 	type answer struct{ sandboxed, ok bool }
 	free, confined, failed := answer{false, true}, answer{true, true}, answer{false, false}
+	survivors := []ReapSurvivor{{Pid: survivor, StartUnixNano: 3, Sid: survivor}}
 	for _, tc := range []struct {
 		name string
 		rec  podProcRecord
-		// first and second are the policy answers of the group's two members.
-		first, second answer
-		noProbe       bool
-		// replaced: second's pid names another process by the time it is checked.
-		replaced bool
-		// guardAlive and kept are what the guard and the reap must conclude.
-		guardAlive, kept bool
+		// second is the policy answer of the group's second member; the first
+		// is never sandboxed.
+		second  answer
+		noProbe bool
+		// zombie: the second member has exited and awaits its reap.
+		zombie bool
+		// survivorSid is the survivor's session now, 0 when it has exited.
+		survivorSid int
+		// kept: the guard refuses and the reap keeps the record.
+		kept bool
+		// wantKills are the pids signalled one by one.
+		wantKills []int
 	}{
-		{name: "no member is sandboxed", first: free, second: free},
-		{name: "one member is sandboxed", first: free, second: confined, guardAlive: true, kept: true},
-		{name: "one member cannot be probed", first: free, second: failed, guardAlive: true, kept: true},
-		{name: "one member was replaced", first: free, second: free, replaced: true, guardAlive: true, kept: true},
-		{name: "no policy probe", first: free, second: free, noProbe: true, guardAlive: true, kept: true},
-		{name: "a shim's container was never recorded", rec: podProcRecord{ShimDir: "/nonexistent/shim"},
-			first: free, second: free, guardAlive: true, kept: true},
-		{name: "a recorded survivor lives elsewhere", rec: podProcRecord{Survivors: []ReapSurvivor{{Pid: survivor, StartUnixNano: 3, Sid: survivor}}},
-			first: free, second: free, guardAlive: true, kept: true},
+		{name: "no member is sandboxed", second: free},
+		{name: "one member is sandboxed", second: confined, kept: true},
+		{name: "one member cannot be probed", second: failed, kept: true},
+		{name: "one member is a zombie", second: free, zombie: true, kept: true},
+		{name: "no policy probe", second: free, noProbe: true, kept: true},
+		{name: "a shim's container was never recorded", rec: podProcRecord{ShimDir: "/nonexistent/shim"}, second: free, kept: true},
+		{name: "a shim's recorded container has exited", rec: podProcRecord{ShimDir: "/nonexistent/shim", ChildPid: 7001, ChildStartUnixNano: 8}, second: free},
+		{name: "a recorded survivor has exited", rec: podProcRecord{Survivors: survivors}, second: free},
+		{name: "a recorded survivor ignores its kill", rec: podProcRecord{Survivors: survivors}, second: free,
+			survivorSid: survivor, kept: true, wantKills: []int{survivor}},
+		{name: "a recorded survivor called setsid again", rec: podProcRecord{Survivors: survivors}, second: free,
+			survivorSid: survivor + 1, kept: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sigs := &recordingSignalGroup{}
-			starts := map[int]int64{first: 11, second: 12, survivor: 3}
-			if tc.replaced {
-				starts[second] = 13
-			}
-			answers := map[int]answer{first: tc.first, second: tc.second}
+			logs := &lockedBuffer{}
+			answers := map[int]answer{first: free, second: tc.second}
+			var kills []int
 			deps := Deps{
-				ProcGroup:     fakeGroups{members: map[int][]supervisor.ProcMember{pgid: {mem(first, 11), mem(second, 12)}}}.inspect,
-				ProcStartTime: func(pid int) (int64, bool) { s, ok := starts[pid]; return s, ok },
-				ProcSession:   func(pid int) (int, bool) { return pid, true },
-				// The survivor ignores its SIGKILL.
-				KillProcess: func(int, syscall.Signal) error { return nil },
+				ProcGroup: fakeGroups{members: map[int][]supervisor.ProcMember{pgid: {mem(first, 11), mem(second, 12)}}}.inspect,
+				ProcTable: func() ([]supervisor.ProcEntry, bool) {
+					return []supervisor.ProcEntry{
+						{Pid: first, Pgid: pgid, StartUnixNano: 11},
+						{Pid: second, Pgid: pgid, StartUnixNano: 12, Zombie: tc.zombie},
+					}, true
+				},
+				ProcStartTime: func(pid int) (int64, bool) { return 3, pid == survivor && tc.survivorSid != 0 },
+				ProcSession: func(pid int) (int, bool) {
+					if pid == survivor {
+						return tc.survivorSid, tc.survivorSid != 0
+					}
+					return pid, true
+				},
+				KillProcess: func(pid int, _ syscall.Signal) error {
+					kills = append(kills, pid)
+					return nil
+				},
 				SignalGroup: sigs.signal,
 			}
 			if !tc.noProbe {
@@ -374,27 +406,143 @@ func TestLeaderlessRecordEndsOnceItsGroupIsProvenAStrangers(t *testing.T) {
 					return a.sandboxed, !a.sandboxed, a.ok
 				}
 			}
-			rt := newTestRuntime(t, deps)
+			rt := newTestRuntimeCfg(t, Config{Logger: slog.New(slog.NewTextHandler(logs, nil))}, deps)
 			rt.exitObsGrace = time.Millisecond
 			rec := tc.rec
 			rec.PodID, rec.Container, rec.Pgid, rec.StartUnixNano = podID, "main", pgid, 7
 			if err := rt.writePodProcRecord(rec); err != nil {
 				t.Fatal(err)
 			}
-
-			err := rt.refuseBesideLiveNativeGroup(podID)
-			if tc.guardAlive != errors.Is(err, ErrPodGroupStillAlive) || (!tc.guardAlive && err != nil) {
-				t.Errorf("create guard = %v, want a refusal: %v", err, tc.guardAlive)
+			checkGuard := func(when string) {
+				t.Helper()
+				err := rt.refuseBesideLiveNativeGroup(podID)
+				if tc.kept && !errors.Is(err, ErrPodGroupStillAlive) || !tc.kept && err != nil {
+					t.Errorf("create guard %s the startup reap = %v, want a refusal: %v", when, err, tc.kept)
+				}
 			}
+			// logged returns the log lines carrying msg.
+			logged := func(msg string) []string {
+				var out []string
+				for _, line := range strings.Split(logs.String(), "\n") {
+					if strings.Contains(line, msg) {
+						out = append(out, line)
+					}
+				}
+				return out
+			}
+
+			checkGuard("before")
 			if err := rt.ReapOrphanedPods(); err != nil {
 				t.Fatal(err)
 			}
-			if has, ok := rt.podHasReapRecord(podID); has != tc.kept || !ok {
-				t.Errorf("podHasReapRecord after the startup reap = (%v, %v), want (%v, true)", has, ok, tc.kept)
+			checkGuard("after")
+
+			records, _, err := rt.listPodProcRecords()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.kept {
+				if len(records) != 1 || !reflect.DeepEqual(records[0].Survivors, rec.Survivors) {
+					t.Errorf("records after the startup reap = %+v, want the one record with survivors %+v", records, rec.Survivors)
+				}
+			} else if len(records) != 0 {
+				t.Errorf("records after the startup reap = %+v, want none", records)
+			}
+			// The guard's second call finds no record, so it adds no line.
+			for _, msg := range []string{dropLine, passLine} {
+				lines := logged(msg)
+				if tc.kept {
+					if len(lines) != 0 {
+						t.Errorf("a kept record logged %q", lines)
+					}
+					continue
+				}
+				if len(lines) != 1 {
+					t.Errorf("%d log lines say %q, want 1:\n%s", len(lines), msg, logs.String())
+					continue
+				}
+				for _, want := range []string{"pod=" + podID, "pgid=4242", notPodsReason, `members="[5001 5002]"`, "memberCount=2"} {
+					if !strings.Contains(lines[0], want) {
+						t.Errorf("log line lacks %q: %s", want, lines[0])
+					}
+				}
 			}
 			if got := sigs.signals(); len(got) != 0 {
 				t.Errorf("signals to the group = %v, want none", got)
 			}
+			if !equalInts(kills, tc.wantKills) {
+				t.Errorf("processes signalled = %v, want %v", kills, tc.wantKills)
+			}
 		})
 	}
+}
+
+// TestLeaderlessGroupNotPods pins the proof itself: every member unsandboxed and
+// running, and the group listed again with exactly the same processes. A change
+// while the members are probed is a doubt, never a proof.
+func TestLeaderlessGroupNotPods(t *testing.T) {
+	const (
+		pgid   = 4242
+		first  = 5001
+		second = 5002
+		third  = 5003
+	)
+	a, b := mem(first, 11), mem(second, 12)
+	entry := func(pid int, start int64) supervisor.ProcEntry {
+		return supervisor.ProcEntry{Pid: pid, Pgid: pgid, StartUnixNano: start}
+	}
+	ea, eb := entry(first, 11), entry(second, 12)
+	zombie := eb
+	zombie.Zombie = true
+	other := supervisor.ProcEntry{Pid: 9001, Pgid: 9001, StartUnixNano: 1, Zombie: true}
+	both := []supervisor.ProcMember{a, b}
+	running := []supervisor.ProcEntry{other, ea, eb}
+	child := podProcRecord{ShimDir: "/nonexistent/shim", ChildPid: second, ChildStartUnixNano: 12}
+	exitedChild := podProcRecord{ShimDir: "/nonexistent/shim", ChildPid: 7001, ChildStartUnixNano: 8}
+	for _, tc := range []struct {
+		name    string
+		rec     podProcRecord
+		members []supervisor.ProcMember
+		// table is the process table read after the probes, nil for a failed read.
+		table []supervisor.ProcEntry
+		// again is the second listing of the group, nil for a failed one.
+		again []supervisor.ProcMember
+		want  bool
+	}{
+		{name: "nothing changed", members: both, table: running, again: both, want: true},
+		{name: "listed again in another order", members: both, table: running, again: []supervisor.ProcMember{b, a}, want: true},
+		{name: "a member exits while it is probed", members: both, table: []supervisor.ProcEntry{ea}, again: []supervisor.ProcMember{a}},
+		{name: "a member exits after the table read", members: both, table: running, again: []supervisor.ProcMember{a}},
+		{name: "a member is replaced between the listings", members: both, table: running, again: []supervisor.ProcMember{a, mem(second, 13)}},
+		{name: "a member is replaced before the table read", members: both, table: []supervisor.ProcEntry{ea, entry(second, 13)}, again: both},
+		{name: "a child appears between the listings", members: both, table: running, again: []supervisor.ProcMember{a, b, mem(third, 13)}},
+		{name: "a member is a zombie", members: both, table: []supervisor.ProcEntry{ea, zombie}, again: both},
+		{name: "the process table cannot be read", members: both, again: both},
+		{name: "the group cannot be listed again", members: both, table: running},
+		{name: "the recorded shim child is a member", rec: child, members: both, table: running, again: both},
+		{name: "the recorded shim child has exited", rec: exitedChild, members: both, table: running, again: both, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newTestRuntime(t, Deps{
+				ProcTable:   func() ([]supervisor.ProcEntry, bool) { return tc.table, tc.table != nil },
+				ProcGroup:   func(int) ([]supervisor.ProcMember, bool) { return tc.again, tc.again != nil },
+				PolicyProbe: func(int, sandbox.PolicyOp, string) (bool, bool, bool) { return false, true, true },
+			})
+			rec := tc.rec
+			rec.PodID, rec.Pgid, rec.StartUnixNano = "pod-leaderless", pgid, 7
+			if got := rt.leaderlessGroupNotPods(rec, tc.members); got != tc.want {
+				t.Errorf("leaderlessGroupNotPods = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("the logged pids are bounded", func(t *testing.T) {
+		var members []supervisor.ProcMember
+		for i := range maxLoggedMembers + 5 {
+			members = append(members, mem(first+i, 1))
+		}
+		if got := loggedMembers(members); len(got) != maxLoggedMembers || got[0] != first {
+			t.Errorf("loggedMembers = %v, want the first %d pids", got, maxLoggedMembers)
+		}
+	})
 }

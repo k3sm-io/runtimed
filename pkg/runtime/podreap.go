@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -841,17 +842,20 @@ func startupPodReapDecision(records []podProcRecord, owned map[int]bool, procGro
 //
 // The proof is that no member runs under a Seatbelt policy. A pod's container
 // always does (the exec-shim refuses to run it otherwise), every descendant
-// inherits the policy, and no process can drop it. Only the start time is
-// re-read after the policy query, which is enough: a pid that still reports the
-// listed start was that same process all along.
+// inherits the policy, and no process can drop it. What the policy query says
+// about a process that is exiting is not known, and a member may fork a child
+// the listing missed. So after the queries every member must still be running
+// (the process table, which tells a zombie), and a second listing of the group
+// must name exactly the same processes.
 //
-// Every doubt answers false, which keeps the record: no policy probe, a failed
-// query, a member that exited or changed since it was listed, and a sandboxed
-// member, even one that is not the pod's. So does a resident shim's group whose
-// container was not recorded or is a member: the shim is not sandboxed, and its
-// container is not until the exec-shim has applied the profile.
+// Every doubt answers false, which keeps the record: no policy probe or process
+// table, a failed query or read, a zombie, a group whose members changed, and a
+// sandboxed member, even one that is not the pod's. So does a resident shim's
+// group whose container was not recorded or is a member: the shim is not
+// sandboxed, and its container is not until the exec-shim has applied the
+// profile.
 func (r *Runtime) leaderlessGroupNotPods(rec podProcRecord, members []supervisor.ProcMember) bool {
-	if r.policyProbe == nil || len(members) == 0 {
+	if r.policyProbe == nil || r.procTable == nil || len(members) == 0 {
 		return false
 	}
 	if _, found := leaderMember(members, rec.Pgid); found {
@@ -868,11 +872,52 @@ func (r *Runtime) leaderlessGroupNotPods(rec podProcRecord, members []supervisor
 		if !ok || sandboxed {
 			return false
 		}
-		if start, ok := r.procStart(m.Pid); !ok || start != m.StartUnixNano {
+	}
+	listed := memberStarts(members)
+	entries, ok := r.procTable()
+	if !ok {
+		return false
+	}
+	running := make(map[int]int64, len(listed))
+	for _, e := range entries {
+		if e.Pgid != rec.Pgid {
+			continue
+		}
+		if e.Zombie {
 			return false
 		}
+		running[e.Pid] = e.StartUnixNano
 	}
-	return true
+	if !maps.Equal(listed, running) {
+		return false
+	}
+	again, ok := r.procGroup(rec.Pgid)
+	return ok && maps.Equal(listed, memberStarts(again))
+}
+
+// memberStarts maps each member's pid to its start time.
+func memberStarts(members []supervisor.ProcMember) map[int]int64 {
+	starts := make(map[int]int64, len(members))
+	for _, m := range members {
+		starts[m.Pid] = m.StartUnixNano
+	}
+	return starts
+}
+
+// notPodsReason is the reason logged when a record is dropped, or a create
+// allowed, because of leaderlessGroupNotPods.
+const notPodsReason = "the group has no leader and none of its members runs under a sandbox policy, as every process of a pod does"
+
+// maxLoggedMembers bounds the member pids one log line names.
+const maxLoggedMembers = 16
+
+// loggedMembers is the pids of the first maxLoggedMembers members.
+func loggedMembers(members []supervisor.ProcMember) []int {
+	pids := make([]int, 0, min(len(members), maxLoggedMembers))
+	for _, m := range members[:min(len(members), maxLoggedMembers)] {
+		pids = append(pids, m.Pid)
+	}
+	return pids
 }
 
 // leaderMember returns the group member that is the process-group LEADER
@@ -1141,9 +1186,12 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	}
 	for _, rec := range keepWarn {
 		if members, ok := r.procGroup(rec.Pgid); ok && r.leaderlessGroupNotPods(rec, members) {
-			r.log.Info("startup pod reap: a recorded process group without its leader is not the pod's (not signalled)",
-				"pod", rec.PodID, "container", rec.Container, "pgid", rec.Pgid)
+			// Pinned: a recorded survivor still lives outside the group, and
+			// reapRecordedSurvivors has warned that the record is kept.
 			if !pinned[keyOf(rec)] {
+				r.log.Warn("startup pod reap: dropping a record whose process group is not the pod's (nothing signalled)",
+					"pod", rec.PodID, "container", rec.Container, "pgid", rec.Pgid,
+					"reason", notPodsReason, "members", loggedMembers(members), "memberCount", len(members))
 				r.removePodProcRecord(rec.PodID, rec.Pgid)
 			}
 			continue
@@ -1209,6 +1257,12 @@ const survivorPoll = 50 * time.Millisecond
 // recorded Sid and not the daemon's own session. A survivor failing any of
 // these is not the recorded instance: it is skipped (logged once at Debug),
 // never signalled, and not kept.
+//
+// One exception to "not kept": when the record's group has members but no
+// leader, a survivor still alive under its recorded start is kept whatever its
+// session is now, still unsignalled. It may be a process of the pod that called
+// setsid again, and once the group is proven a stranger's
+// (leaderlessGroupNotPods) nothing else would keep the record.
 func (r *Runtime) reapRecordedSurvivors(records []podProcRecord) ([]podProcRecord, map[recordKey]bool) {
 	pinned := map[recordKey]bool{}
 	self := os.Getpid()
@@ -1260,6 +1314,17 @@ func (r *Runtime) reapRecordedSurvivors(records []podProcRecord) ([]podProcRecor
 			}
 			if alive(s) {
 				left = append(left, s)
+			}
+		}
+		if len(left) < len(rec.Survivors) && leaderGone(rec, r.procGroup) {
+			left = nil
+			for _, s := range rec.Survivors {
+				if s.Pid <= 1 || s.Pid == self || s.StartUnixNano == 0 {
+					continue
+				}
+				if start, ok := r.procStart(s.Pid); ok && start == s.StartUnixNano {
+					left = append(left, s)
+				}
 			}
 		}
 		rec.Survivors = left

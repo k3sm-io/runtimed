@@ -30,6 +30,8 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"k3sm.io/runtimed/pkg/supervisor"
 )
 
 // ErrPodCreateInFlight is returned (wrapped, gRPC code Aborted) by CreatePod
@@ -114,6 +116,9 @@ type liveRecordedGroup struct {
 	survivors []int
 	// why names the evidence the group is alive.
 	why string
+	// notPods are the members of a leaderless group proven not to be the pod's
+	// (leaderlessGroupNotPods), nil otherwise.
+	notPods []supervisor.ProcMember
 }
 
 // refuseBesideLiveNativeGroup returns ErrPodGroupStillAlive (wrapped) when a
@@ -144,14 +149,24 @@ func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
 		return nil
 	}
 	owned := r.ownedPgids()
+	var notPods []liveRecordedGroup
 	for _, rec := range records {
 		g, alive := r.recordedGroupAlive(rec, owned[rec.Pgid])
 		if !alive {
+			if len(g.notPods) > 0 {
+				notPods = append(notPods, g)
+			}
 			continue
 		}
 		r.log.Warn("not creating a pod while a recorded process group of it is still alive (not signalled)",
 			"pod", podID, "container", g.container, "pgid", g.pgid, "survivors", g.survivors, "why", g.why, "recordDir", dir)
 		return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+	}
+	// Logged only now, when no other record refuses the create.
+	for _, g := range notPods {
+		r.log.Warn("creating a pod beside a recorded process group that is not the pod's (not signalled)",
+			"pod", podID, "container", g.container, "pgid", g.pgid,
+			"reason", notPodsReason, "members", loggedMembers(g.notPods), "memberCount", len(g.notPods), "recordDir", dir)
 	}
 	return nil
 }
@@ -361,7 +376,7 @@ func (r *Runtime) recordedGroupAlive(rec podProcRecord, owned bool) (liveRecorde
 	leader, found := leaderMember(members, rec.Pgid)
 	switch {
 	case !found && r.leaderlessGroupNotPods(rec, members):
-		g.why = "recorded survivors alive"
+		g.why, g.notPods = "recorded survivors alive", members
 		return g, len(g.survivors) > 0
 	case !found:
 		g.why = "leader gone, group not empty"
