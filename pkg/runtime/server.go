@@ -59,6 +59,22 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		r.mu.Unlock()
 		return nil, fmt.Errorf("create pod %s: %w", box.GetPodId(), errPodDirRemoving)
 	}
+	// One create per pod id at a time (see ErrPodCreateInFlight). It is an RPC
+	// error rather than a create failure, so nothing the first create built is
+	// torn down.
+	if r.createClaims[box.GetPodId()] {
+		r.mu.Unlock()
+		r.log.Warn("not creating a pod while another create of it is in flight", "pod", box.GetPodId())
+		return nil, &podCreateInFlightError{podID: box.GetPodId()}
+	}
+	r.createClaims[box.GetPodId()] = true
+	// Deferred first so it runs last, after a failed create has removed its pod
+	// dir: the next create of the id never starts while that removal runs.
+	defer func() {
+		r.mu.Lock()
+		delete(r.createClaims, box.GetPodId())
+		r.mu.Unlock()
+	}()
 	// Mark the create in flight until the pod is registered or has failed, so
 	// the image GC never reads its half-built dir as an untracked one
 	// (podUntracked).
@@ -79,6 +95,13 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 	// so nothing about the pod is torn down; the next daemon start decides the
 	// helper (see ErrVMHelperUnadoptable).
 	if err := r.refuseBesideUnadoptedHelper(box); err != nil {
+		return nil, err
+	}
+	// The native counterpart: a recorded process group of this id that no
+	// registered pod owns may still use the rootfs createPod writes into.
+	// Refused here, as an RPC error, because a create failure below removes the
+	// pod dir (see ErrPodGroupStillAlive).
+	if err := r.refuseBesideLiveNativeGroup(box.GetPodId()); err != nil {
 		return nil, err
 	}
 
