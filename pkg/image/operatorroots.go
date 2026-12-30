@@ -49,6 +49,18 @@ const OperatorReferencesName = "images.json"
 // "nothing is rooted" would let a prune delete every operator-pinned image.
 const operatorSchema = 1
 
+// maxOperatorReferencesBytes bounds the operator record, at its writer and its
+// reader. An entry is a reference, a platform and a handful of digests, so this
+// is orders of magnitude above any real record.
+const maxOperatorReferencesBytes = 8 << 20
+
+// ErrOperatorReferencesTooLarge reports that the operator record would serialize
+// to more than maxOperatorReferencesBytes or list more than maxRecordImages
+// images. writeOperatorRecord refuses to write it, because the reader refuses a
+// record that large and Roots would then fail closed for the whole node; the
+// existing record is left as it was.
+var ErrOperatorReferencesTooLarge = errors.New("image: operator reachability record is too large")
+
 // OperatorImageRoot is one operator-owned reachability root: the blobs one
 // (reference x platform) index entry names, pinned because an OPERATOR asked
 // for that image by name.
@@ -216,16 +228,19 @@ func (c *Cache) OperatorImageRoots() ([]OperatorImageRoot, error) {
 }
 
 // readOperatorRecord reads the record, failing CLOSED on anything it cannot
-// believe. The caller holds operatorMu.
+// believe. It reads through readAnchored below the cache root, so neither the
+// operator dir nor the record is followed as a symlink, a FIFO cannot block it,
+// and a record past maxOperatorReferencesBytes is refused rather than read
+// whole. The caller holds operatorMu.
 func (c *Cache) readOperatorRecord() ([]operatorRootEntry, error) {
 	path := c.operatorRecordPath()
-	buf, err := os.ReadFile(path)
+	buf, err := c.readOperatorRecordBytes()
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		// LOCAL-ONLY, no boundErr: an fs.PathError over the daemon's own store
-		// path plus an errno. No registry-supplied content reaches it.
+		// LOCAL-ONLY, no boundErr: the daemon's own store path plus an errno or
+		// readAnchored's own refusal. No registry-supplied content reaches it.
 		return nil, fmt.Errorf("%w: read operator image roots %s: %v", ErrRootsIncomplete, path, err)
 	}
 	var rec operatorRecord
@@ -237,6 +252,10 @@ func (c *Cache) readOperatorRecord() ([]operatorRootEntry, error) {
 	if rec.Schema != operatorSchema {
 		return nil, fmt.Errorf("%w: operator image roots were written under schema %d, this daemon speaks %d",
 			ErrRootsIncomplete, rec.Schema, operatorSchema)
+	}
+	if len(rec.Images) > maxRecordImages {
+		return nil, fmt.Errorf("%w: operator image roots list %d images, over the limit of %d",
+			ErrRootsIncomplete, len(rec.Images), maxRecordImages)
 	}
 	for _, e := range rec.Images {
 		for _, d := range (ImageRoot{Config: e.Config, Layers: e.Layers}).Digests() {
@@ -251,15 +270,27 @@ func (c *Cache) readOperatorRecord() ([]operatorRootEntry, error) {
 	return rec.Images, nil
 }
 
+// readOperatorRecordBytes reads the record file. An absent cache root, operator
+// dir or record satisfies fs.ErrNotExist.
+func (c *Cache) readOperatorRecordBytes() ([]byte, error) {
+	root, err := os.OpenRoot(c.root)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return readAnchored(root, filepath.Join(OperatorSubdir, OperatorReferencesName), maxOperatorReferencesBytes)
+}
+
 // writeOperatorRecord writes the record atomically (temp + fsync + rename), so a
 // crashed write leaves either the previous record or none — never a TRUNCATED
 // one, which would read back as "fewer images are pinned than are", the
-// corruption that loses data instead of merely refusing to reclaim it. The
-// caller holds operatorMu.
+// corruption that loses data instead of merely refusing to reclaim it. It
+// refuses, before touching disk, a record the reader would refuse for its size
+// or image count (ErrOperatorReferencesTooLarge). The caller holds operatorMu.
 func (c *Cache) writeOperatorRecord(entries []operatorRootEntry) error {
-	dir := c.OperatorRootDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create operator root dir %s: %w", dir, err)
+	if len(entries) > maxRecordImages {
+		return fmt.Errorf("write operator image roots: %w: %d images exceeds the limit of %d",
+			ErrOperatorReferencesTooLarge, len(entries), maxRecordImages)
 	}
 	if entries == nil {
 		entries = []operatorRootEntry{}
@@ -273,6 +304,14 @@ func (c *Cache) writeOperatorRecord(entries []operatorRootEntry) error {
 	buf, err := json.Marshal(operatorRecord{Schema: operatorSchema, Images: entries})
 	if err != nil {
 		return fmt.Errorf("encode operator image roots: %w", err)
+	}
+	if len(buf) > maxOperatorReferencesBytes {
+		return fmt.Errorf("write operator image roots: %w: %d bytes exceeds the %d-byte limit",
+			ErrOperatorReferencesTooLarge, len(buf), maxOperatorReferencesBytes)
+	}
+	dir := c.OperatorRootDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create operator root dir %s: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, ".images-*")
 	if err != nil {

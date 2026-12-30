@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -183,22 +184,74 @@ func TestOpenSubdirNamesTheSubdirectory(t *testing.T) {
 	}
 }
 
-// TestReadAnchoredLimitRefusesAnOversizedFile pins the bounded read the
-// released copies and a replaced record go through.
-func TestReadAnchoredLimitRefusesAnOversizedFile(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("12345"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-	if buf, err := readAnchoredLimit(root, "f", 5); err != nil || string(buf) != "12345" {
-		t.Fatalf("readAnchoredLimit at the limit = %q, %v", buf, err)
-	}
-	if _, err := readAnchoredLimit(root, "f", 4); !errors.Is(err, ErrArtifactRecordTooLarge) {
-		t.Fatalf("readAnchoredLimit over the limit = %v; want ErrArtifactRecordTooLarge", err)
+// TestKeepReplacedReadsOnlyARegularRecord pins that the read of a record about to
+// be replaced re-checks it on the descriptor: a link to another record in the
+// same directory, or a FIFO, swapped in after the caller's Lstat keeps no
+// released copy, and the FIFO does not block. A regular record keeps one.
+func TestKeepReplacedReadsOnlyARegularRecord(t *testing.T) {
+	const name = "old.json"
+	prev := fmt.Appendf(nil, `{"reference":"r","artifactType":%q,"configDigest":"sha256:%064x","layerDigests":[]}`, testModelType, 1)
+	for _, tc := range []struct {
+		name  string
+		plant func(t *testing.T, dir string)
+		want  int
+	}{
+		{
+			name: "regular record keeps a copy",
+			plant: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, name), prev, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: 1,
+		},
+		{
+			name: "link to a sibling record keeps none",
+			plant: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "sibling.json"), prev, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("sibling.json", filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "fifo keeps none",
+			plant: func(t *testing.T, dir string) {
+				if err := syscall.Mkfifo(filepath.Join(dir, name), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGCFixture(t)
+			x, err := NewFileIndex(f.cache)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := x.open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			sub, err := x.openArtifactRoot(root, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sub.Close()
+			tc.plant(t, filepath.Join(x.dir, ArtifactIndexSubdir))
+
+			// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
+			x.keepReplaced(root, sub, name, []byte(`{}`))
+			copies, err := x.releasedArtifacts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(copies) != tc.want {
+				t.Fatalf("released copies = %v, want %d", copies, tc.want)
+			}
+		})
 	}
 }

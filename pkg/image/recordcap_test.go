@@ -75,20 +75,22 @@ func TestRecordReadsEnforceTheirOwnCap(t *testing.T) {
 	t.Parallel()
 
 	t.Run("pod references at the cap", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), PodReferencesName)
-		if err := os.WriteFile(path, padJSON(t, `{}`, maxPodReferencesBytes), 0o600); err != nil {
+		cache, pid := cacheWithPodDir(t)
+		path := filepath.Join(cache.PodDir(pid), PodReferencesName)
+		if err := os.WriteFile(path, padJSON(t, `{"images":[]}`, maxPodReferencesBytes), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := checkPodReferences(path); err != nil {
+		if err := cache.checkPodReferences(pid); err != nil {
 			t.Fatalf("checkPodReferences at the cap = %v; want nil", err)
 		}
 	})
 	t.Run("pod references one byte over the cap", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), PodReferencesName)
-		if err := os.WriteFile(path, padJSON(t, `{}`, maxPodReferencesBytes+1), 0o600); err != nil {
+		cache, pid := cacheWithPodDir(t)
+		path := filepath.Join(cache.PodDir(pid), PodReferencesName)
+		if err := os.WriteFile(path, padJSON(t, `{"images":[]}`, maxPodReferencesBytes+1), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		err := checkPodReferences(path)
+		err := cache.checkPodReferences(pid)
 		want := fmt.Sprintf("exceeds %d bytes", maxPodReferencesBytes)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("checkPodReferences one over = %v; want a refusal containing %q", err, want)
