@@ -21,10 +21,8 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -43,19 +41,6 @@ func (b *scriptedStopVM) StopVM(ctx context.Context, podID string, grace time.Du
 		_ = b.fakeVMBackend.StopVM(ctx, podID, grace)
 	}
 	return b.err
-}
-
-// closeLivePipes closes the pipe ends the live groups hold, so no log pump is
-// blocked in a read. A synctest bubble's clock does not advance past one.
-func closeLivePipes(g *liveGroups) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for pid, fds := range g.pipes {
-		for _, fd := range fds {
-			_ = unix.Close(fd)
-		}
-		delete(g.pipes, pid)
-	}
 }
 
 // assertDeleteReply deletes podID with grace 0 and checks the reply: a plain
@@ -88,7 +73,12 @@ func assertDeleteReply(t *testing.T, rt *Runtime, podID, wantMsg string) {
 // TestStopWithSurvivorsIsNotPlainSuccess pins DeletePod's reply: a stop after
 // which a process or the guest of the pod may still run answers with a
 // structured error, and one after which nothing is left stays a plain success.
-// The host rows run on a synctest bubble's clock.
+//
+// No row depends on the clock: a process here stops at once or never, so the
+// stop's real bounds, shrunk below, only set how long a row takes. The host rows
+// cannot run in a synctest bubble. A tree sweep holds the tree's mutex while it
+// sleeps, the container's exit watcher waits for that mutex to read the
+// survivors, and a bubble's clock does not advance past a mutex wait.
 func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
 	const (
 		leader  = 3001 // liveGroups' first spawn
@@ -120,43 +110,41 @@ func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
 		{name: "a reparented process under the pod's policy survives", escapeeParent: 1, podPolicy: true, want: oneLeft},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				const podID = "pod-left"
-				g := newLiveGroups(t)
-				g.deaf = tc.deaf
-				if tc.escapeeParent != 0 {
-					g.escapees[escapee] = tc.escapeeParent
+			const podID = "pod-left"
+			g := newLiveGroups(t)
+			g.deaf = tc.deaf
+			if tc.escapeeParent != 0 {
+				g.escapees[escapee] = tc.escapeeParent
+			}
+			deps := Deps{
+				Spawner:     g,
+				Waiter:      g,
+				SignalGroup: g.signal,
+				ProcGroup:   g.procGroup,
+				KillProcess: g.killProcess,
+				Footprinter: runtimeFakeFootprinter{bytes: 1 << 20},
+			}
+			if !tc.untracked {
+				deps.ProcTable = g.procTable
+			}
+			if tc.unobserved {
+				deps.Waiter = newBlockingWaiter()
+			}
+			rt := newTestRuntime(t, deps)
+			rt.drainGrace = 50 * time.Millisecond
+			rt.exitObsGrace = 50 * time.Millisecond
+			// Registered after the runtime, so it runs before rt.Close.
+			t.Cleanup(g.exitAll)
+			mustCreatePod(t, rt, hostBinBox(rt, podID))
+			if tc.podPolicy {
+				id, ok := rt.podIdentityFor(podID)
+				if !ok {
+					t.Fatal("no policy identity for a created pod")
 				}
-				deps := Deps{
-					Spawner:     g,
-					Waiter:      g,
-					SignalGroup: g.signal,
-					ProcGroup:   g.procGroup,
-					KillProcess: g.killProcess,
-					Footprinter: runtimeFakeFootprinter{bytes: 1 << 20},
-				}
-				if !tc.untracked {
-					deps.ProcTable = g.procTable
-				}
-				if tc.unobserved {
-					deps.Waiter = newBlockingWaiter()
-				}
-				rt := newTestRuntime(t, deps)
-				mustCreatePod(t, rt, hostBinBox(rt, podID))
-				closeLivePipes(g)
-				// Longer than the tree sweep's budget (read at the create), so a
-				// sweep at the leader's exit ends before the stop gives up on it.
-				rt.exitObsGrace = 500 * time.Millisecond
-				if tc.podPolicy {
-					id, ok := rt.podIdentityFor(podID)
-					if !ok {
-						t.Fatal("no policy identity for a created pod")
-					}
-					rt.policyProbe = fakeProbe(id, map[int]policyAnswer{escapee: podPolicy})
-				}
+				rt.policyProbe = fakeProbe(id, map[int]policyAnswer{escapee: podPolicy})
+			}
 
-				assertDeleteReply(t, rt, podID, tc.want)
-			})
+			assertDeleteReply(t, rt, podID, tc.want)
 		})
 	}
 
