@@ -650,7 +650,7 @@ func (r *Runtime) sweepPodTrees(podID string, p *pod) map[int]keptSurvivors {
 				return
 			}
 			mu.Lock()
-			keep[cp.proc.PID()] = keptSurvivors{container: cp.name, survivors: reapSurvivors(res.Survivors)}
+			keep[cp.proc.PID()] = keptSurvivors{container: cp.name, leaderStart: cp.leaderStart, survivors: reapSurvivors(res.Survivors)}
 			mu.Unlock()
 		}(cp)
 	}

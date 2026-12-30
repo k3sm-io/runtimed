@@ -390,6 +390,13 @@ type containerProc struct {
 	// re-enter the same confinement domain and re-spawn from the same spec.
 	spec *runtimev1.Container
 	proc *supervisor.Process
+	// leaderStart is the start time of proc's group leader exactly as its reap
+	// record carries it (PodReapRecord.StartUnixNano), kept here because the
+	// record may be gone by the time survivors have to be recorded under the
+	// same group (retainPodProcRecord). 0 when there is no process, or when the
+	// record has no leader start. Set before the entry is installed and never
+	// changed after.
+	leaderStart int64
 	// logw is the container's CRI log file writer — the ONE place this
 	// instance's output is retained, and on disk rather than in the daemon.
 	// nil for a container that never started (waitingContainerProc): there is
@@ -2256,6 +2263,7 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	// reaper goroutine below exists, so cp is still owned solely by this
 	// goroutine and no lock is needed; every later reader takes pod.mu.
 	cp.state.ContainerId = rec.containerID()
+	cp.leaderStart = rec.StartUnixNano
 
 	// Reap-completion goroutine: when the container exits, record terminated
 	// state, clean up the staged profile, and publish a status update. Runs
@@ -2292,7 +2300,7 @@ func (r *Runtime) watchContainerExit(ctx context.Context, p *pod, cp *containerP
 	// group: an escapee is in no group of the pod's, and the record is the
 	// only thing left that names it for the next sweep.
 	if survivors := cp.proc.TreeSurvivors(); len(survivors) > 0 {
-		if err := r.retainPodProcRecord(p.box.GetPodId(), cp.name, cp.proc.PID(), reapSurvivors(survivors)); err != nil {
+		if err := r.retainPodProcRecord(p.box.GetPodId(), cp.name, cp.proc.PID(), cp.leaderStart, reapSurvivors(survivors)); err != nil {
 			r.log.Warn("record the survivors of a container's process tree", "pod", p.box.GetPodId(), "container", cp.name, "err", err)
 		}
 	} else if members, ok := r.procGroup(cp.proc.PID()); ok && len(members) == 0 {
