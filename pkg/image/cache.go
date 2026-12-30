@@ -98,7 +98,8 @@ type Cache struct {
 	operatorMu sync.Mutex
 
 	// skipMu guards skipReported: the record-less pod dirs the last reclaim pass
-	// skipped and has already named in its warning (newlySkipped).
+	// that was not a dry run skipped and has already named in its warning
+	// (newlySkipped).
 	skipMu       sync.Mutex
 	skipReported map[string]struct{}
 
