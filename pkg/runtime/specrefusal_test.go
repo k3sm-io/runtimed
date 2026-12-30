@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,6 +32,7 @@ import (
 	"k3sm.io/runtimed/pkg/hostshare"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/mount"
+	"k3sm.io/runtimed/pkg/pathsafe"
 	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/volume"
 
@@ -539,7 +541,12 @@ func TestBindHostFaultIsNotReportedAsASpecRefusal(t *testing.T) {
 			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox) {
 				box.Containers[0].VolumeMounts[0].MountPath = taken
 			},
-			reason: invalidBox, says: []string{volume.ErrInvalid.Error(), taken + " already exists"},
+			reason: invalidBox, says: []string{volume.ErrInvalid.Error()},
+		},
+		{
+			name: "no ExposeACL wired", expose: true,
+			setup:  func(_ *testing.T, rt *Runtime, _ *runtimev1.PodBox) { rt.exposeACL = nil },
+			reason: invalidBox, says: []string{hostshare.ErrNotExposed.Error(), volume.ErrNoExposeACL.Error()},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -571,8 +578,203 @@ func TestBindHostFaultIsNotReportedAsASpecRefusal(t *testing.T) {
 					t.Errorf("message %s does not say %q", msg, want)
 				}
 			}
-			if strings.Contains(msg, rt.cfg.Root) {
-				t.Errorf("message %s names the data root", msg)
+			if strings.Contains(msg, "/") {
+				t.Errorf("message %s names a path", msg)
+			}
+		})
+	}
+}
+
+// TestExposureNodeFaultBesideATakenMountPathStaysGeneric binds an exposure whose
+// directory an earlier pod left behind a linked parent, at a mount path that is
+// taken. The bind stops at the link, which is the node's fault, so the client
+// reads the fixed sentence alone although the spec has a fault too. The daemon
+// log keeps the cause.
+func TestExposureNodeFaultBesideATakenMountPathStaysGeneric(t *testing.T) {
+	const taken = "/" + podTmpDirName
+	for i, tc := range []struct {
+		name string
+		// link is the linked parent, relative to the exposures root, and left
+		// the leftover directory, relative to what the link points at.
+		link, left string
+	}{
+		{"exposures root is a link", ".", "default/p/sockets"},
+		{"namespace directory is a link", "default", "p/sockets"},
+		{"pod directory is a link", "default/p", "sockets"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := exposeRuntime(t, &recordingACL{}, nil, exposeGrant)
+			logs := &lockedBuffer{}
+			rt.log = slog.New(slog.NewTextHandler(logs, nil))
+			box := exposeBoxFor(rt, fmt.Sprintf("pod-leftover-%d", i))
+			box.Containers[0].VolumeMounts[0].MountPath = taken
+
+			target := filepath.Join(t.TempDir(), "MARKER")
+			if err := os.MkdirAll(filepath.Join(target, tc.left), 0o711); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(hostshare.ExposeRoot(rt.cfg.Root), tc.link)
+			if tc.link == "." {
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.MkdirAll(filepath.Dir(link), 0o711); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			if !isPlainDir(exposeLeaf(t, rt)) {
+				t.Fatal("the leftover directory is not reached through the link")
+			}
+
+			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := resp.GetFailureReason(), runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP; got != want {
+				t.Errorf("failure_reason = %v, want %v", got, want)
+			}
+			msg := resp.GetError().GetMessage()
+			if want := strconv.Quote(stageCreate.sentence()); msg != want {
+				t.Errorf("message = %s, want %s", msg, want)
+			}
+			// The fixed sentence has no digit, so any would be a uid or an id.
+			if strings.ContainsAny(msg, "/0123456789") || strings.Contains(msg, "MARKER") {
+				t.Errorf("message %s carries a path, a uid or the fixture marker", msg)
+			}
+			if got := logs.String(); !strings.Contains(got, link+" is a symlink or not a directory") {
+				t.Errorf("the daemon log does not name %s:\n%s", link, got)
+			}
+		})
+	}
+}
+
+// TestExposureBindFailurePublishesConstants pins what a client reads for a
+// bindExposures failure itself, past the checks CreatePod makes before it: a
+// refusal's constant text and nothing of its chain, or the fixed sentence alone
+// when the chain holds a host fault.
+func TestExposureBindFailurePublishesConstants(t *testing.T) {
+	const invalidBox = runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX
+	const rootfsSetup = runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP
+	const refused = "invalid pod box: the pod's exposures could not be bound; the daemon log has the cause: "
+	inRootfs := func(cause error) error {
+		return fmt.Errorf("%s: %w: %w: %w", unwrappedMarker, volume.ErrInvalid, volume.ErrMountPathNotPlain,
+			fmt.Errorf("%w: %w", pathsafe.ErrSymlinkedPath, cause))
+	}
+	rt := exposeRuntime(t, nil, nil, exposeGrant)
+	box := exposeBoxFor(rt, "pod-bind")
+	exps, err := rt.authorizeExposures(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootfs := t.TempDir()
+	_, noACL := rt.bindExposures(context.Background(), box, rootfs, exps)
+	if !errors.Is(noACL, volume.ErrNoExposeACL) {
+		t.Fatalf("bindExposures = %v, want %v", noACL, volume.ErrNoExposeACL)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		err    error
+		reason runtimev1.FailureReason
+		want   string
+	}{
+		{"no ExposeACL", noACL, invalidBox, refused + "hostshare: exposure is not admitted"},
+		{"not admitted, naming a path", fmt.Errorf("%w: %s", hostshare.ErrNotExposed, unwrappedMarker), invalidBox, refused + "hostshare: exposure is not admitted"},
+		{"file on the way to the mount path", inRootfs(syscall.ENOTDIR), invalidBox, refused + "mount path does not lead through plain directories"},
+		{"file on the way beside a system call error", errors.Join(inRootfs(syscall.ENOTDIR), syscall.EIO), rootfsSetup, stageCreate.sentence()},
+		{"not admitted beside a file error", withHostPath(hostshare.ErrNotExposed), rootfsSetup, stageCreate.sentence()},
+		{"directory of another uid", fmt.Errorf("%w: %s is owned by uid 4242, not this runtime", volume.ErrInvalid, unwrappedMarker), rootfsSetup, stageCreate.sentence()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, err := exposureBindFailure(box, rootfs, exps, tc.err)
+			if reason != tc.reason {
+				t.Errorf("reason = %v, want %v", reason, tc.reason)
+			}
+			if got, want := startErrorReply(stageCreate, err), strconv.Quote(tc.want); got != want {
+				t.Errorf("reply = %s, want %s", got, want)
+			}
+			if !errors.Is(err, tc.err) || !strings.Contains(err.Error(), tc.err.Error()) {
+				t.Errorf("err = %v, which dropped %v from the text the daemon logs", err, tc.err)
+			}
+		})
+	}
+}
+
+// TestExposureParentsUsable pins the ownership half of the check on the
+// directories above an exposure, which a test cannot stage without privilege.
+func TestExposureParentsUsable(t *testing.T) {
+	leaf := filepath.Join(t.TempDir(), "expose", "default", "p", "sockets")
+	if err := os.MkdirAll(filepath.Dir(leaf), 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if uid := os.Geteuid(); !exposureParentsUsable(leaf, uid) {
+		t.Errorf("directories owned by uid %d are not usable by it", uid)
+	} else if exposureParentsUsable(leaf, uid+1) {
+		t.Errorf("directories owned by uid %d are usable by uid %d", uid, uid+1)
+	}
+}
+
+// TestVMClaimProvisionHostFaultIsNotReportedAsASpecRefusal drives a vm pod's
+// claim failures through CreatePod: a fault of the node publishes the fixed
+// sentence alone, a refusal adds its constant text.
+func TestVMClaimProvisionHostFaultIsNotReportedAsASpecRefusal(t *testing.T) {
+	for i, tc := range []struct {
+		name  string
+		setup func(t *testing.T, rt *Runtime)
+		// cause is the text after the fixed sentence, "" for none.
+		cause string
+	}{
+		{
+			name: "claim template is a file",
+			setup: func(t *testing.T, rt *Runtime) {
+				template := filepath.Join(rt.cfg.Root, "template")
+				if err := os.WriteFile(template, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				rt.binder = volume.NewBinder(rt.binder.Class(), image.ByteCopier{}, seedFrom(template), rt.log)
+			},
+		},
+		{
+			name: "claim template path empty",
+			setup: func(_ *testing.T, rt *Runtime) {
+				rt.binder = volume.NewBinder(rt.binder.Class(), image.ByteCopier{}, seedFrom(""), rt.log)
+			},
+		},
+		{
+			name: "claim dir is a file",
+			setup: func(t *testing.T, rt *Runtime) {
+				dir := filepath.Join(rt.binder.Class().BasePath, "default")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "pgdata"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			cause: ": " + volume.ErrClaimDirNotPlain.Error(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, d := vmPodConfig(t, Deps{VMBackend: &fakeVMBackend{available: true, bootOK: true}})
+			rt := newTestRuntimeCfg(t, cfg, d)
+			podID := fmt.Sprintf("pod-vm-claim-%d", i)
+			box := vmPodBox(rt, podID, 0)
+			box.Volumes = []*runtimev1.Volume{pvcVolume()}
+			box.Containers[0].VolumeMounts = []*runtimev1.VolumeMount{{Name: "data", MountPath: "/data"}}
+			tc.setup(t, rt)
+
+			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := resp.GetFailureReason(), runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP; got != want {
+				t.Errorf("failure_reason = %v, want %v", got, want)
+			}
+			want := strconv.Quote("pod " + podID + ": its persistent volumes could not be provisioned; the daemon log has the cause" + tc.cause)
+			if got := resp.GetError().GetMessage(); got != want {
+				t.Errorf("message = %s, want %s", got, want)
 			}
 		})
 	}

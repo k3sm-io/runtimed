@@ -741,16 +741,8 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	}()
 	exposeLeaves, err := r.bindExposures(ctx, box, rootfs, exposures)
 	if err != nil {
-		// errInvalidPodBox publishes the whole chain, so a host fault, whose
-		// text names the exposures root, must not carry it.
-		err = markExposureBind(box, rootfs, exposures, err)
-		var fault *hostFaultError
-		if !errors.As(err, &fault) && (errors.Is(err, volume.ErrInvalid) || errors.Is(err, hostshare.ErrNotExposed)) {
-			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
-				fmt.Errorf("%w: bind exposures for pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
-		}
-		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-			fmt.Errorf("bind exposures for pod %s: %w", box.GetPodId(), err)
+		reason, err := exposureBindFailure(box, rootfs, exposures, err)
+		return nil, reason, err
 	}
 
 	// Every container's resident-shim dir, before the profile is compiled: a
@@ -1407,7 +1399,7 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 		if _, berr := r.binder.Provision(ctx, box); berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
 				vmPodStartError(box.GetPodId(), "its persistent volumes could not be provisioned",
-					fmt.Errorf("provision persistent volumes for pod %s: %w", box.GetPodId(), berr))
+					fmt.Errorf("provision persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimProvision(box, berr)))
 		}
 	}
 	// Every container is resolved host-side: the four-quadrant merge of

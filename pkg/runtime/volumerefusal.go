@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -259,13 +260,48 @@ func (r *Runtime) markClaimBind(box *runtimev1.PodBox, rootfs string, err error)
 	})
 }
 
+// markClaimProvision is markClaimBind for a volume.Binder.Provision failure,
+// which links nothing: only a claim the plan refuses is the spec's.
+func (r *Runtime) markClaimProvision(box *runtimev1.PodBox, err error) error {
+	return markBind(err, func() bool {
+		_, perr := r.binder.Plan(box)
+		return perr != nil
+	})
+}
+
+// exposureBindFailure returns the create failure for err, a bindExposures
+// failure for box. A refusal of the spec is errInvalidPodBox, whose marking as
+// tenant text would publish the whole chain, host paths included, so it carries
+// a fixed sentence and the refusal's constant text instead. A host fault
+// carries neither. Error keeps the whole chain for the daemon log.
+func exposureBindFailure(box *runtimev1.PodBox, rootfs string, exps []hostshare.Exposure, err error) (runtimev1.FailureReason, error) {
+	err = markExposureBind(box, rootfs, exps, err)
+	var fault *hostFaultError
+	if errors.As(err, &fault) || (!errors.Is(err, volume.ErrInvalid) && !errors.Is(err, hostshare.ErrNotExposed)) {
+		return runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
+			fmt.Errorf("bind exposures for pod %s: %w", box.GetPodId(), err)
+	}
+	message := errInvalidPodBox.Error() + ": the pod's exposures could not be bound; the daemon log has the cause"
+	if listedCause(err) == nil {
+		// A listed cause is added to the sentence where it is published
+		// (quoteSentence); hostshare.ErrNotExposed is not on that list.
+		message += ": " + hostshare.ErrNotExposed.Error()
+	}
+	return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
+		withClientMessage(message, fmt.Errorf("%w: bind exposures for pod %s: %w", errInvalidPodBox, box.GetPodId(), err))
+}
+
 // markExposureBind is markClaimBind for a volume.BindExposures failure. An
 // exposure is linked as soon as its own directory is made, so only those with a
-// directory are judged.
+// directory are judged. A directory an earlier pod of the same name left says
+// nothing when the directories above it are at fault: the bind stopped there.
 func markExposureBind(box *runtimev1.PodBox, rootfs string, exps []hostshare.Exposure, err error) error {
 	return markBind(err, func() bool {
 		bound := map[string]bool{}
 		for _, x := range exps {
+			if !exposureParentsUsable(x.Dir, os.Geteuid()) {
+				return false
+			}
 			if isPlainDir(x.Dir) {
 				bound[x.Volume] = true
 			}
@@ -280,8 +316,9 @@ func markExposureBind(box *runtimev1.PodBox, rootfs string, exps []hostshare.Exp
 // by refused, which looks for one in the spec. Anything else fails closed.
 func markBind(err error, refused func() bool) error {
 	// The errno behind this pair only says what stands on the way to the mount
-	// path, inside the pod's own rootfs.
-	inRootfs := errors.Is(err, volume.ErrMountPathNotPlain) && errors.Is(err, pathsafe.ErrSymlinkedPath)
+	// path, inside the pod's own rootfs. Any other in the chain is the host's.
+	inRootfs := errors.Is(err, volume.ErrMountPathNotPlain) && errors.Is(err, pathsafe.ErrSymlinkedPath) &&
+		!holdsOtherHostFault(err)
 	switch {
 	case inRootfs:
 		return err
@@ -291,6 +328,23 @@ func markBind(err error, refused func() bool) error {
 		return err
 	}
 	return &hostFaultError{err: err}
+}
+
+// holdsOtherHostFault reports whether err's chain holds a file error, or a system
+// call error other than the two pathsafe.ErrSymlinkedPath wraps for a link and
+// for a file in a directory's place.
+func holdsOtherHostFault(err error) bool {
+	switch e := err.(type) {
+	case *fs.PathError:
+		return true
+	case syscall.Errno:
+		return e != syscall.ELOOP && e != syscall.ENOTDIR
+	case interface{ Unwrap() error }:
+		return holdsOtherHostFault(e.Unwrap())
+	case interface{ Unwrap() []error }:
+		return slices.ContainsFunc(e.Unwrap(), holdsOtherHostFault)
+	}
+	return false
 }
 
 // linkRefused reports whether a mount of one of the volumes in bound cannot be
@@ -317,6 +371,30 @@ func linkRefused(box *runtimev1.PodBox, rootfs string, bound map[string]bool) bo
 		}
 	}
 	return false
+}
+
+// exposureParentsUsable reports whether the directories above the exposure
+// directory leaf (hostshare.ExposeDir) are ones pkg/volume binds through: the
+// exposures root a plain directory, the namespace's and the pod's plain
+// directories uid owns. pkg/volume refuses any other with volume.ErrInvalid and
+// no system call error, so the error alone does not show the host's fault.
+func exposureParentsUsable(leaf string, uid int) bool {
+	podDir := filepath.Dir(leaf)
+	nsDir := filepath.Dir(podDir)
+	if !isPlainDir(filepath.Dir(nsDir)) {
+		return false
+	}
+	for _, dir := range []string{nsDir, podDir} {
+		fi, err := os.Lstat(dir)
+		if err != nil || !fi.IsDir() {
+			return false
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || int(st.Uid) != uid {
+			return false
+		}
+	}
+	return true
 }
 
 // isPlainDir reports whether path is a directory and not a link to one.
