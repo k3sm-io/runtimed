@@ -513,11 +513,16 @@ func (p *Puller) pull(ctx context.Context, ref string, cred *image.RegistryCrede
 		if err != nil {
 			return nil, err
 		}
-		err = p.fetchAll(ctx, ref, cred, missing, r)
+		err = p.fetchAll(ctx, ref, cred, missing, r, lease.Renew)
 		r.Release()
 		if err != nil {
 			return nil, err
 		}
+		// Committing the last blob re-hashes it without renewing; renew once
+		// more so the record is written under a fresh TTL. A lease that has
+		// already lapsed stays lapsed (image.Lease.Renew), and recheck below
+		// covers the blobs.
+		lease.Renew()
 		res.Fetched = true
 	}
 	if p.afterPresence != nil {
@@ -540,7 +545,7 @@ func (p *Puller) pull(ctx context.Context, ref string, cred *image.RegistryCrede
 	// reclaim's lease check and its unlink are not atomic with AcquireLease,
 	// so a pull that fits entirely between the two can still lose a blob
 	// after this re-check.
-	if err := p.recheck(ctx, ref, cred, need, res); err != nil {
+	if err := p.recheck(ctx, ref, cred, need, res, lease.Renew); err != nil {
 		return nil, err
 	}
 	p.log.Info("artifact pulled", "reference", ref, "digest", mdigest, "type", typ,
@@ -586,8 +591,9 @@ func RunHold(ctx context.Context, res *Result, opts ...PullOption) error {
 
 // recheck confirms every blob in need is still committed, and fetches the ones
 // a reclaim pass unlinked since the presence check. It refetches at most once:
-// a blob still absent after that fails the pull with ErrBlobReclaimed.
-func (p *Puller) recheck(ctx context.Context, ref string, cred *image.RegistryCredential, need []blob, res *Result) error {
+// a blob still absent after that fails the pull with ErrBlobReclaimed. It runs
+// under the pull's lease, and passes renew to that refetch (see fetchAll).
+func (p *Puller) recheck(ctx context.Context, ref string, cred *image.RegistryCredential, need []blob, res *Result, renew func()) error {
 	gone := p.absent(need)
 	if len(gone) == 0 {
 		return nil
@@ -598,7 +604,7 @@ func (p *Puller) recheck(ctx context.Context, ref string, cred *image.RegistryCr
 	if err != nil {
 		return err
 	}
-	err = p.fetchAll(ctx, ref, cred, gone, r)
+	err = p.fetchAll(ctx, ref, cred, gone, r, renew)
 	r.Release()
 	if err != nil {
 		return err

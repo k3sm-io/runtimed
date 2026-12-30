@@ -126,7 +126,8 @@ func AdHocSign(ctx context.Context, path string) error {
 }
 
 // ErrSignTarget reports that a binary to be ad-hoc signed does not resolve to a
-// regular file inside its root: the path is outside the root, its symlink chain
+// regular file inside its root: the root itself is a link or is not the directory
+// the image was materialized into, the path is outside the root, its symlink chain
 // leaves the root or dangles, or a component was swapped for a symlink between
 // the resolution and the open. A target that names nothing in the image also
 // carries ErrEntrypointNotInImage.
@@ -186,6 +187,13 @@ func (c *Cache) SignStagingDir() string {
 // end of the chain is the one signed. A chain that leaves root, or dangles, is
 // refused with ErrSignTarget.
 //
+// THE ROOT. root's own name is one a pod may be able to replace, so it is opened
+// without following a link (pathsafe.OpenRootNoFollow). want, when not nil, is
+// the directory MaterializeTree filled (MaterializeResult.Root): root must still
+// be that directory. Either failure is ErrSignTarget wrapping
+// pathsafe.ErrSymlinkedPath, before anything is resolved or copied. A nil want
+// means the caller does not know the directory and checks for a link only.
+//
 // THE WRITER IS NOT TRUSTED. Pods can write their own rootfs, and in the default
 // install they run as the same uid as this daemon (_k3sm), so file permissions do
 // not keep them out of it. Every step that touches the rootfs therefore acts on
@@ -218,8 +226,8 @@ func (c *Cache) SignStagingDir() string {
 // ctx included, the temp file and codesign's own temp beside it are removed
 // best effort (removeSignTemps, which states the limit) and the original is
 // left exactly as it was.
-func AdHocSignByReplace(ctx context.Context, staging, root, target string) error {
-	return signByReplace(ctx, staging, root, target, codesignAs, nil)
+func AdHocSignByReplace(ctx context.Context, staging, root string, want os.FileInfo, target string) error {
+	return signByReplace(ctx, staging, root, want, target, codesignAs, nil)
 }
 
 // codesignAs ad-hoc signs path under the code identifier ident, with the same
@@ -247,18 +255,26 @@ type signFunc func(ctx context.Context, path, ident string) error
 // signByReplace is AdHocSignByReplace with its signing step injected, plus a
 // hook run between the resolution and the first open (tests use it to swap a
 // component for a symlink in exactly that window).
-func signByReplace(ctx context.Context, staging, root, target string, sign signFunc, afterResolve func(resolved string)) (err error) {
+func signByReplace(ctx context.Context, staging, root string, want os.FileInfo, target string, sign signFunc, afterResolve func(resolved string)) (err error) {
 	root = filepath.Clean(root)
 	rel, rerr := filepath.Rel(root, filepath.Clean(target))
 	if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("%w: %s is not inside %s", ErrSignTarget, target, root)
 	}
 
-	r, err := os.OpenRoot(root)
+	r, err := pathsafe.OpenRootNoFollow(root)
 	if err != nil {
+		if errors.Is(err, pathsafe.ErrSymlinkedPath) {
+			err = fmt.Errorf("%w: %w", ErrSignTarget, err)
+		}
 		return fmt.Errorf("sign %s: open root: %w", target, err)
 	}
 	defer func() { _ = r.Close() }() // read-only handle
+	if want != nil {
+		if err := pathsafe.SameRoot(r, want); err != nil {
+			return fmt.Errorf("%w: sign %s: %w", ErrSignTarget, target, err)
+		}
+	}
 
 	resolved, _, exists, err := pathsafe.WalkInRoot(r, filepath.ToSlash(rel))
 	if err != nil {

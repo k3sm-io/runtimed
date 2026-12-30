@@ -150,7 +150,7 @@ func (s signRig) link(t *testing.T, target, rel string) string {
 
 func (s signRig) gate(t *testing.T, policy runtimev1.SignaturePolicy, path string) error {
 	t.Helper()
-	return s.rt.gateSignature(context.Background(), policy, s.rootfs, path, false)
+	return s.rt.gateSignature(context.Background(), policy, s.rootfs, nil, path, false)
 }
 
 const unsigned = "unsigned-mach-o-bytes"
