@@ -377,6 +377,11 @@ func resolveConfigured(r name.Reference, ref string, want []Platform, opts []rem
 	if err != nil {
 		return nil, fmt.Errorf("pull %q: %w", ref, err)
 	}
+	// The layer limit before the config GET: the manifest is already in hand,
+	// and an over-limit one is refused before this pull spends a request on it.
+	if err := refuseImageManifest(img); err != nil {
+		return nil, fmt.Errorf("pull %q: %w", ref, err)
+	}
 	// The child's own config is the authority — an index descriptor's platform
 	// is unsigned parent metadata (see VerifyConfigPlatform).
 	cfg, err := img.ConfigFile()
@@ -438,14 +443,18 @@ func (t *resolveTimer) finish() bool {
 func resolveImage(r name.Reference, desc *remote.Descriptor, want []Platform, opts []remote.Option) (ggcrv1.Image, error) {
 	switch {
 	case desc.MediaType.IsIndex():
+		// The byte cap before this decode: every child entry, however small its
+		// JSON, becomes a descriptor in memory.
+		if err := refuseManifestSize(desc.Manifest); err != nil {
+			return nil, fmt.Errorf("image index: %w", err)
+		}
 		var idx ggcrv1.IndexManifest
 		if err := json.Unmarshal(desc.Manifest, &idx); err != nil {
 			// An index whose bytes do not parse can never yield a runnable
 			// manifest, so the verdict is TERMINAL (ErrNoPlatformMatch) and the
 			// json/ggcr message is quoted as bounded DATA rather than adopted:
 			// v1.Hash's parser formats the whole offending digest string into
-			// its error, and the index body is capped only by ggcr's 100 MiB
-			// manifest limit.
+			// its error, and that string can be nearly as long as the byte cap.
 			return nil, fmt.Errorf("parse image index: %v: %w", boundErr(err), ErrNoPlatformMatch)
 		}
 		selected, err := SelectManifest(&idx, want)
@@ -912,11 +921,12 @@ func (p *Puller) Pull(ctx context.Context, ref string, cred *RegistryCredential,
 
 	if pull == runtimev1.ImagePullPolicy_IMAGE_PULL_POLICY_IF_NOT_PRESENT ||
 		pull == runtimev1.ImagePullPolicy_IMAGE_PULL_POLICY_NEVER {
-		entry, lease, present, err := p.presentAs(ctx, policy, flatRef, ref)
+		pr, err := p.presentAs(ctx, policy, flatRef, ref)
 		if err != nil {
 			return nil, err
 		}
-		if present {
+		entry, lease := pr.entry, pr.lease
+		if pr.ok {
 			// No blob was written and no registry was contacted. The lease comes
 			// back HELD — see PullResult.Lease. The manifest descriptor is the one
 			// the entry recorded, never one re-derived here: the store holds no
@@ -935,8 +945,18 @@ func (p *Puller) Pull(ctx context.Context, ref string, cred *RegistryCredential,
 			}, nil
 		}
 		if pull == runtimev1.ImagePullPolicy_IMAGE_PULL_POLICY_NEVER {
+			if pr.refused != nil {
+				// The stored entry is over the limit: both facts hold, so both
+				// sentinels match and the caller can type it either way.
+				return nil, fmt.Errorf("image %q: stored entry is over the manifest limit: %w: %w",
+					ref, ErrImageNotPresent, pr.refused)
+			}
 			return nil, fmt.Errorf("image %q: %w", ref, ErrImageNotPresent)
 		}
+		// IfNotPresent: a miss, including a stored entry over the limit, goes to
+		// the cold path, whose guards refuse the manifest again before the config
+		// fetch if the registry still serves it, or re-record the entry if the
+		// tag has moved.
 	}
 
 	// DISK-PRESSURE ADMISSION, at the one choke point every fetching path
@@ -1054,6 +1074,43 @@ func (p *Puller) ingest(ctx context.Context, ref string, img ggcrv1.Image, want 
 // layer then comes through the partial store (resumeBlob) rather than from
 // img, and a cut transfer is resumed by the next pull.
 func (p *Puller) ingestVia(ctx context.Context, ref string, img ggcrv1.Image, want []Platform, src *BlobSource) (_ *PullResult, retErr error) {
+	// The MANIFEST is resolved before any blob is written, because it — not the
+	// object that hands over the bytes — is where every claimed digest comes
+	// from. img.ConfigName() and layer.Digest() are not used as claimed values:
+	// go-containerregistry's partial helpers derive both by hashing the very
+	// content being checked when the implementation carries no descriptor, so
+	// comparing against them would prove self-consistency, not authenticity, and
+	// could never fail in exactly the seam-swap this check exists to catch. The
+	// manifest descriptors are additionally what the digest-pinned re-resolution
+	// in imageByDigest anchored.
+	//
+	// The manifest's OWN bytes and digest are captured here for the index to
+	// retain (see IndexEntry.ManifestRaw). They are read from the same resolved
+	// image the descriptors come from, so the retained bytes and the committed
+	// blobs describe one image by construction. The store commits no manifest
+	// blob, so this is the only place they can be captured at all. They come
+	// first, so bytes over the cap are refused before they are decoded here.
+	rawMfst, err := img.RawManifest()
+	if err != nil {
+		return nil, fmt.Errorf("raw manifest %q: %w", ref, boundErr(err))
+	}
+	if err := refuseManifestSize(rawMfst); err != nil {
+		return nil, fmt.Errorf("pull %q: %w", ref, err)
+	}
+	mfst, err := img.Manifest()
+	if err != nil {
+		return nil, fmt.Errorf("manifest %q: %w", ref, boundErr(err))
+	}
+	// The LAYER LIMIT, on the manifest just decoded and before the config fetch,
+	// the lease, the reservation and any layer: the manifest is the source's
+	// claim, and everything below does work linear in its layer count.
+	if err := refuseLayerCount(len(mfst.Layers), rawMfst); err != nil {
+		return nil, fmt.Errorf("pull %q: %w", ref, err)
+	}
+	if err := refuseConfigSize(mfst.Config.Size); err != nil {
+		return nil, fmt.Errorf("pull %q: %w", ref, err)
+	}
+
 	cfg, err := img.ConfigFile()
 	if err != nil {
 		return nil, fmt.Errorf("pull %q: image config: %w", ref, boundErr(err))
@@ -1069,28 +1126,6 @@ func (p *Puller) ingestVia(ctx context.Context, ref string, img ggcrv1.Image, wa
 
 	wroteAny := false
 
-	// The MANIFEST is resolved before any blob is written, because it — not the
-	// object that hands over the bytes — is where every claimed digest comes
-	// from. img.ConfigName() and layer.Digest() are not used as claimed values:
-	// go-containerregistry's partial helpers derive both by hashing the very
-	// content being checked when the implementation carries no descriptor, so
-	// comparing against them would prove self-consistency, not authenticity, and
-	// could never fail in exactly the seam-swap this check exists to catch. The
-	// manifest descriptors are additionally what the digest-pinned re-resolution
-	// in imageByDigest anchored.
-	mfst, err := img.Manifest()
-	if err != nil {
-		return nil, fmt.Errorf("manifest %q: %w", ref, boundErr(err))
-	}
-	// The manifest's OWN bytes and digest, captured here for the index to retain
-	// (see IndexEntry.ManifestRaw). They are read from the same resolved image
-	// the descriptors above came from, so the retained bytes and the committed
-	// blobs describe one image by construction. The store commits no manifest
-	// blob, so this is the only place they can be captured at all.
-	rawMfst, err := img.RawManifest()
-	if err != nil {
-		return nil, fmt.Errorf("raw manifest %q: %w", ref, boundErr(err))
-	}
 	mfstDigest, err := img.Digest()
 	if err != nil {
 		return nil, fmt.Errorf("manifest digest %q: %w", ref, boundErr(err))
@@ -1250,24 +1285,66 @@ func manifestDescriptorDigests(mfst *ggcrv1.Manifest) []string {
 	return out
 }
 
+// presence is the warm-serve verdict for a reference: entry and lease when ok;
+// refused carries a stored entry's manifest-limit refusal, which is a miss and
+// not an error, so Never can still say why the image is not served.
+type presence struct {
+	entry   IndexEntry
+	lease   *Lease
+	ok      bool
+	refused error
+}
+
 // presentAs is presentLocally over the spellings a reference may have been
 // recorded under, in order; an empty spelling is skipped. The first one present
 // wins, so the flat registry's name is preferred and an entry recorded under the
 // written spelling (before the flat mapping existed, or by an image load) still
-// serves.
-func (p *Puller) presentAs(ctx context.Context, policy PlatformPolicy, refs ...string) (IndexEntry, *Lease, bool, error) {
+// serves. When none serves, the result is a miss carrying the first spelling's
+// limit refusal, if any.
+func (p *Puller) presentAs(ctx context.Context, policy PlatformPolicy, refs ...string) (presence, error) {
 	seen := make(map[string]bool, len(refs))
+	var refused error
 	for _, r := range refs {
 		if r == "" || seen[r] {
 			continue
 		}
 		seen[r] = true
-		entry, lease, ok, err := p.presentLocally(ctx, r, policy)
-		if err != nil || ok {
-			return entry, lease, ok, err
+		pr, err := p.presentLocally(ctx, r, policy)
+		if err != nil {
+			return presence{}, err
+		}
+		if pr.ok {
+			return pr, nil
+		}
+		// One spelling's entry may be over the limit; another may serve.
+		if refused == nil {
+			refused = pr.refused
 		}
 	}
-	return IndexEntry{}, nil, false, nil
+	return presence{refused: refused}, nil
+}
+
+// refuseImageManifest is refuseLayerCount and refuseConfigSize over a resolved
+// image's manifest, with the byte cap applied before the manifest is decoded. It
+// cannot bound the registry read: go-containerregistry's remote.Get has already
+// read the body, up to its own 100 MiB limit, and decoded it once before it
+// returns.
+func refuseImageManifest(img ggcrv1.Image) error {
+	raw, err := img.RawManifest()
+	if err != nil {
+		return fmt.Errorf("raw manifest: %w", boundErr(err))
+	}
+	if err := refuseManifestSize(raw); err != nil {
+		return err
+	}
+	mfst, err := img.Manifest()
+	if err != nil {
+		return fmt.Errorf("manifest: %w", boundErr(err))
+	}
+	if err := refuseLayerCount(len(mfst.Layers), raw); err != nil {
+		return err
+	}
+	return refuseConfigSize(mfst.Config.Size)
 }
 
 // presentLocally reports whether ref is on this node for policy's platform: the
@@ -1281,14 +1358,26 @@ func (p *Puller) presentAs(ctx context.Context, policy PlatformPolicy, refs ...s
 // would otherwise start a container whose layers are gone — so a recorded
 // reference with missing blobs is a miss, which sends IfNotPresent back to the
 // registry and fails Never honestly.
-func (p *Puller) presentLocally(ctx context.Context, ref string, policy PlatformPolicy) (IndexEntry, *Lease, bool, error) {
+func (p *Puller) presentLocally(ctx context.Context, ref string, policy PlatformPolicy) (presence, error) {
 	entry, ok, err := p.index.Lookup(ctx, ref, policy)
 	if err != nil {
-		return IndexEntry{}, nil, false, fmt.Errorf("image index lookup %q: %w", ref, err)
+		return presence{}, fmt.Errorf("image index lookup %q: %w", ref, err)
 	}
 	mfst := entry.Manifest
 	if !ok || mfst == nil {
-		return IndexEntry{}, nil, false, nil
+		return presence{}, nil
+	}
+	// The layer limit before the lease: a recorded entry over it is a MISS
+	// carrying the refusal, never an error. An error here would refuse the
+	// entry forever, since nothing deletes an index entry; as a miss,
+	// IfNotPresent goes to the cold path (which refuses the manifest again if
+	// the registry still serves it, or re-records the entry if the tag has
+	// moved) and Never reports both "not present" and the refusal. No lease is
+	// taken and the entry is left in place.
+	if err := refuseLayerCount(len(mfst.GetLayers()), entry.ManifestRaw); err != nil {
+		p.logger().Warn("stored image entry is over the manifest limit; treating it as a miss",
+			slog.String("ref", ref), slog.Any("err", err))
+		return presence{refused: fmt.Errorf("image %q: %w", ref, err)}, nil
 	}
 	// LEASE before the presence check, not after it. This path writes nothing at
 	// all, so there is no commit to hang a pin on and no mtime change for a grace
@@ -1299,15 +1388,15 @@ func (p *Puller) presentLocally(ctx context.Context, ref string, policy Platform
 	lease := p.cache.AcquireLease(manifestDigests(mfst), 0)
 	if !p.cache.Has(mfst.GetConfig().GetDigest()) {
 		lease.Release()
-		return IndexEntry{}, nil, false, nil
+		return presence{}, nil
 	}
 	for _, l := range mfst.GetLayers() {
 		if !p.cache.Has(l.GetDigest()) {
 			lease.Release()
-			return IndexEntry{}, nil, false, nil
+			return presence{}, nil
 		}
 	}
-	return entry, lease, true, nil
+	return presence{entry: entry, lease: lease, ok: true}, nil
 }
 
 // manifestDigests is every blob digest a resolved manifest names — the config
