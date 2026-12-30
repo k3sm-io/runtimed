@@ -287,28 +287,9 @@ func TestLinuxDialectAbsoluteLinkIsNeverFollowedHostSide(t *testing.T) {
 
 	t.Run("sign", func(t *testing.T) {
 		s := &pathRecordingSigner{}
-		type result struct {
-			stats TreeSignStats
-			err   error
-		}
-		done := make(chan result, 1)
-		go func() {
-			stats, err := AdHocSignTree(context.Background(), s, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, tree.Rootfs)
-			done <- result{stats, err}
-		}()
-		var res result
-		select {
-		case res = <-done:
-		case <-time.After(20 * time.Second):
-			// An open for reading of the FIFO blocks until a writer appears.
-			// Be that writer, so the blocked reader sees EOF and returns.
-			if w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-				w.Close()
-			}
-			<-done
-			t.Fatalf("AdHocSignTree blocked: a reader opened the canary fifo through the tree's link")
-		}
-		stats, err := res.stats, res.err
+		// A walk that opens the canary fifo through the tree's link blocks here
+		// for good; the go test timeout is the guard, and its dump names the open.
+		stats, err := AdHocSignTree(context.Background(), s, runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK, tree.Rootfs)
 		if err != nil {
 			t.Fatalf("AdHocSignTree: %v", err)
 		}
