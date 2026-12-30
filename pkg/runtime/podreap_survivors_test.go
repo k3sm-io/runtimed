@@ -38,11 +38,11 @@ func TestPodReapRecordSurvivorsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []ReapSurvivor{{Pid: 5001, StartUnixNano: 11, Sid: 5001}, {Pid: 5002, StartUnixNano: 12, Sid: 4242}}
-	if err := rt.retainPodProcRecord("pod-a", "main", 4242, want); err != nil {
+	if err := rt.retainPodProcRecord("pod-a", "main", 4242, 77, want); err != nil {
 		t.Fatal(err)
 	}
 	// A pod with no record yet gets a minimal one naming the survivors.
-	if err := rt.retainPodProcRecord("pod-b", "side", 4343, want[:1]); err != nil {
+	if err := rt.retainPodProcRecord("pod-b", "side", 4343, 78, want[:1]); err != nil {
 		t.Fatal(err)
 	}
 	got, err := ReadPodReapRecords(rt.cfg.Root)
@@ -57,7 +57,7 @@ func TestPodReapRecordSurvivorsRoundTrip(t *testing.T) {
 	if a.StartUnixNano != 77 || a.RuntimeVersion != "test-build" || !reflect.DeepEqual(a.Survivors, want) {
 		t.Fatalf("pod-a record = %+v, want the original identity plus %+v", a, want)
 	}
-	if b := byPod["pod-b"]; b.Pgid != 4343 || b.Container != "side" || !reflect.DeepEqual(b.Survivors, want[:1]) {
+	if b := byPod["pod-b"]; b.Pgid != 4343 || b.StartUnixNano != 78 || b.Container != "side" || !reflect.DeepEqual(b.Survivors, want[:1]) {
 		t.Fatalf("pod-b record = %+v", b)
 	}
 
@@ -127,15 +127,15 @@ func TestReapOrphanedPodsKillsRecordedSurvivors(t *testing.T) {
 	} {
 		seedPodProcRecord(t, rt, rec)
 	}
-	if err := rt.retainPodProcRecord("gone", "c", 100, []ReapSurvivor{{Pid: 700, StartUnixNano: 7, Sid: 700}, {Pid: 701, StartUnixNano: 8, Sid: 701}}); err != nil {
+	if err := rt.retainPodProcRecord("gone", "c", 100, 5, []ReapSurvivor{{Pid: 700, StartUnixNano: 7, Sid: 700}, {Pid: 701, StartUnixNano: 8, Sid: 701}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := rt.retainPodProcRecord("stuck", "c", 200, []ReapSurvivor{{Pid: 800, StartUnixNano: 8, Sid: 800}}); err != nil {
+	if err := rt.retainPodProcRecord("stuck", "c", 200, 6, []ReapSurvivor{{Pid: 800, StartUnixNano: 8, Sid: 800}}); err != nil {
 		t.Fatal(err)
 	}
 	// The daemon's own pid, a live process in the daemon's own session (its
 	// recorded Sid even says so), and one whose session moved since.
-	if err := rt.retainPodProcRecord("forged", "c", 300, []ReapSurvivor{
+	if err := rt.retainPodProcRecord("forged", "c", 300, 7, []ReapSurvivor{
 		{Pid: self, StartUnixNano: 11, Sid: selfSid},
 		{Pid: 900, StartUnixNano: 9, Sid: selfSid},
 		{Pid: 901, StartUnixNano: 10, Sid: 901},
@@ -156,7 +156,7 @@ func TestReapOrphanedPodsKillsRecordedSurvivors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 1 || records[0].PodID != "stuck" || !reflect.DeepEqual(records[0].Survivors, []ReapSurvivor{{Pid: 800, StartUnixNano: 8, Sid: 800}}) {
-		t.Fatalf("records after reap = %+v, want only stuck, still naming 800", records)
+	if len(records) != 1 || records[0].PodID != "stuck" || records[0].StartUnixNano != 6 || !reflect.DeepEqual(records[0].Survivors, []ReapSurvivor{{Pid: 800, StartUnixNano: 8, Sid: 800}}) {
+		t.Fatalf("records after reap = %+v, want only stuck, with its leader start 6, still naming 800", records)
 	}
 }
