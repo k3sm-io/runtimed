@@ -408,35 +408,38 @@ func checkOwnedBy(fi os.FileInfo, uid uint32) error {
 	return nil
 }
 
-// fileChecker is the filesystem half of Authorize, a seam for tests.
-type fileChecker interface {
-	// resolve returns the path with every symlink resolved.
-	resolve(p string) (string, error)
-	// kind returns "dir", "socket" or "other" for an existing path.
-	kind(p string) (string, error)
-	// foldsCase reports whether the volume holding p compares names
+// FileChecker is the filesystem half of Authorize, a seam for tests.
+type FileChecker interface {
+	// Lstat describes p itself, without following a link p names.
+	Lstat(p string) (os.FileInfo, error)
+	// FoldsCase reports whether the volume holding p compares names
 	// without regard to case.
-	foldsCase(p string) bool
+	FoldsCase(p string) bool
 }
 
 type osChecker struct{}
 
-func (osChecker) resolve(p string) (string, error) { return filepath.EvalSymlinks(p) }
+func (osChecker) Lstat(p string) (os.FileInfo, error) { return os.Lstat(p) }
 
-func (osChecker) foldsCase(p string) bool { return FoldsCase(p) }
+func (osChecker) FoldsCase(p string) bool { return FoldsCase(p) }
 
-func (osChecker) kind(p string) (string, error) {
-	fi, err := os.Lstat(p)
-	if err != nil {
-		return "", err
+// lstatNoLinks describes the absolute, clean path p, looking up its components
+// from the root down. It stops at the first one that is a symlink and returns
+// it as link: neither the link's target nor anything past it is looked up, so
+// the answer does not depend on what the link points at.
+func lstatNoLinks(files FileChecker, p string) (fi os.FileInfo, link string, err error) {
+	for i := 1; i <= len(p); i++ {
+		if i < len(p) && p[i] != '/' {
+			continue
+		}
+		if fi, err = files.Lstat(p[:i]); err != nil {
+			return nil, "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil, p[:i], nil
+		}
 	}
-	switch {
-	case fi.IsDir():
-		return "dir", nil
-	case fi.Mode()&os.ModeSocket != 0:
-		return "socket", nil
-	}
-	return "other", nil
+	return fi, "", nil
 }
 
 // Authorize decides every hostPath volume box mounts against the entries
@@ -463,11 +466,22 @@ func (osChecker) kind(p string) (string, error) {
 //   - a read-only entry is mounted readOnly by every container, and no volume
 //     is mounted read-only by one container and read-write by another (the
 //     sandbox profile is per pod, so the stricter mount could not hold).
+//
+// The error's text is for the pod's owner. A path no entry covers and a path
+// with a symlink in it get the same text, whether or not anything exists there:
+// a pod can plant a link in a share it writes, and this process may look where
+// the pod may not. RefusalDetail tells the two apart for the node's log.
 func Authorize(entries []Entry, namespace string, box *runtimev1.PodBox) ([]Grant, error) {
 	return authorize(entries, namespace, box, osChecker{})
 }
 
-func authorize(entries []Entry, namespace string, box *runtimev1.PodBox, fs fileChecker) ([]Grant, error) {
+// AuthorizeFiles is Authorize over files instead of this node's filesystem, so
+// a test in another package can drive the real decision.
+func AuthorizeFiles(entries []Entry, namespace string, box *runtimev1.PodBox, files FileChecker) ([]Grant, error) {
+	return authorize(entries, namespace, box, files)
+}
+
+func authorize(entries []Entry, namespace string, box *runtimev1.PodBox, files FileChecker) ([]Grant, error) {
 	type use struct{ ro, rw bool }
 	uses := map[string]*use{}
 	var bad error
@@ -506,7 +520,7 @@ func authorize(entries []Entry, namespace string, box *runtimev1.PodBox, fs file
 		if v.GetHostPath() == nil || u == nil {
 			continue
 		}
-		g, err := authorizeOne(entries, namespace, v, u.ro, u.rw, fs)
+		g, err := authorizeOne(entries, namespace, v, u.ro, u.rw, files)
 		if err != nil {
 			return nil, err
 		}
@@ -515,7 +529,7 @@ func authorize(entries []Entry, namespace string, box *runtimev1.PodBox, fs file
 	return out, nil
 }
 
-func authorizeOne(entries []Entry, namespace string, v *runtimev1.Volume, ro, rw bool, fs fileChecker) (Grant, error) {
+func authorizeOne(entries []Entry, namespace string, v *runtimev1.Volume, ro, rw bool, files FileChecker) (Grant, error) {
 	name := v.GetName()
 	p := v.GetHostPath().GetPath()
 	typ := v.GetHostPath().GetType()
@@ -540,7 +554,7 @@ func authorizeOne(entries []Entry, namespace string, v *runtimev1.Volume, ro, rw
 	// entry for another namespace covers the path, nor which one.
 	entry, ok := match(entries, namespace, p, typ)
 	if !ok {
-		return Grant{}, notShared(name, fmt.Sprintf("no host share entry for namespace %q covers this path; the node admin adds one with `sudo k3sm share add`, or a delegated user with `k3sm share add`", namespace))
+		return Grant{}, outsideShares(name, namespace, "no entry covers "+p)
 	}
 	if typ == "" {
 		want = map[Mode]string{ModeSocket: "socket"}[entry.Mode]
@@ -548,18 +562,20 @@ func authorizeOne(entries []Entry, namespace string, v *runtimev1.Volume, ro, rw
 			want = "dir"
 		}
 	}
-	resolved, err := fs.resolve(p)
+	fi, link, err := lstatNoLinks(files, p)
+	if link != "" {
+		// Even a link that ends inside the share is not told apart: whether it
+		// gets there can depend on what exists outside.
+		return Grant{}, outsideShares(name, namespace, "symlink at "+link)
+	}
+	// No link was met, so the reasons below are about the entry's own tree.
 	if err != nil {
 		return Grant{}, notShared(name, "the path does not exist on this node")
 	}
-	if resolved != p {
-		return Grant{}, notShared(name, "the path contains a symlink; name the resolved path instead")
-	}
-	if !fs.foldsCase(p) {
+	if !files.FoldsCase(p) {
 		return Grant{}, notShared(name, "the path is on a case-sensitive volume, where the sandbox's case-insensitive match would also reach other names")
 	}
-	kind, err := fs.kind(p)
-	if err != nil || kind != want {
+	if (want == "dir" && !fi.IsDir()) || (want == "socket" && fi.Mode()&os.ModeSocket == 0) {
 		return Grant{}, notShared(name, fmt.Sprintf("the path is not a %s", map[string]string{"dir": "directory", "socket": "socket"}[want]))
 	}
 	g := Grant{Volume: name, Path: p, Entry: entry}
@@ -622,6 +638,36 @@ func match(entries []Entry, ns, p, typ string) (Entry, bool) {
 
 func notShared(volume, why string) error {
 	return fmt.Errorf("%w: volume %q: %s", ErrNotShared, volume, why)
+}
+
+// outsideError is the refusal of a path that is not in a share. Its text is the
+// same whatever the node found; detail is for the node's log only.
+type outsideError struct {
+	err    error
+	detail string
+}
+
+func (e *outsideError) Error() string { return e.err.Error() }
+func (e *outsideError) Unwrap() error { return e.err }
+
+// outsideShares refuses volume as naming a path that is not in a share for
+// namespace. detail never reaches the error's text.
+func outsideShares(volume, namespace, detail string) error {
+	why := fmt.Sprintf("no host share entry for namespace %q covers this path, or the path has a symlink in it; "+
+		"name a path with no symlink, and the node admin adds an entry with `sudo k3sm share add`, or a delegated user with `k3sm share add`", namespace)
+	return &outsideError{err: notShared(volume, why), detail: detail}
+}
+
+// RefusalDetail returns what Authorize's error err leaves out of its text: which
+// of the conditions that share one text was met, and where. It is for the
+// node's log and must not reach the pod's owner. It is empty when the text of
+// err is already the whole reason.
+func RefusalDetail(err error) string {
+	var out *outsideError
+	if errors.As(err, &out) {
+		return out.detail
+	}
+	return ""
 }
 
 func findVolume(box *runtimev1.PodBox, name string) *runtimev1.Volume {

@@ -490,6 +490,11 @@ type Runtime struct {
 	accountName  hostshare.AccountName
 	footprinter  supervisor.Footprinter
 	broker       *broker
+	// loadShares and shareFiles are test seams for hostShares: nil reads
+	// Config.HostSharesFile with hostshare.LoadEffective, and checks the
+	// paths on this node's filesystem.
+	loadShares func(file string) (hostshare.Effective, error)
+	shareFiles hostshare.FileChecker
 
 	// signalGroup signals a pod's process GROUP (supervisor.SignalGroup in
 	// production); it is a field so the graceful-stop and OOM-kill

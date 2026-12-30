@@ -173,31 +173,43 @@ func TestCheckOwnedByRoot(t *testing.T) {
 	}
 }
 
-// fakeFS is a fileChecker over a fixed table.
+// fakeFS is a FileChecker over a fixed table. An ancestor of a listed path is a
+// directory.
 type fakeFS struct {
 	kinds map[string]string
 	links map[string]string
 }
 
-func (f fakeFS) resolve(p string) (string, error) {
-	if r, ok := f.links[p]; ok {
-		return r, nil
-	}
-	if _, ok := f.kinds[p]; !ok {
-		return "", os.ErrNotExist
-	}
-	return p, nil
+// fakeFileInfo is an os.FileInfo that carries only a mode.
+type fakeFileInfo struct {
+	os.FileInfo
+	mode os.FileMode
 }
 
-func (f fakeFS) foldsCase(string) bool { return true }
+func (i fakeFileInfo) Mode() os.FileMode { return i.mode }
+func (i fakeFileInfo) IsDir() bool       { return i.mode.IsDir() }
 
-func (f fakeFS) kind(p string) (string, error) {
-	k, ok := f.kinds[p]
-	if !ok {
-		return "", os.ErrNotExist
+func (f fakeFS) Lstat(p string) (os.FileInfo, error) {
+	if _, ok := f.links[p]; ok {
+		return fakeFileInfo{mode: os.ModeSymlink}, nil
 	}
-	return k, nil
+	switch f.kinds[p] {
+	case "dir":
+		return fakeFileInfo{mode: os.ModeDir}, nil
+	case "socket":
+		return fakeFileInfo{mode: os.ModeSocket}, nil
+	case "other":
+		return fakeFileInfo{}, nil
+	}
+	for k := range f.kinds {
+		if p == "/" || strings.HasPrefix(k, p+"/") {
+			return fakeFileInfo{mode: os.ModeDir}, nil
+		}
+	}
+	return nil, os.ErrNotExist
 }
+
+func (f fakeFS) FoldsCase(string) bool { return true }
 
 func hostPathBox(path, typ, mountPath, subPath string, readOnly ...bool) *runtimev1.PodBox {
 	box := &runtimev1.PodBox{
