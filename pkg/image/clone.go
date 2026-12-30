@@ -440,34 +440,15 @@ func openNoFollowAt(dir *os.File, name string) (*os.File, error) {
 }
 
 // byteCopyAt copies src to name inside dir, preserving permission bits. name
-// must not exist; a link at name is refused, never followed.
+// must not exist; a link at name is refused, never followed. A copy that fails
+// leaves no partial file (byteCopyFrom).
 func byteCopyAt(src string, dir *os.File, name string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	var fd int
-	if err := withFD(dir, func(dfd int) error {
-		var oerr error
-		fd, oerr = unix.Openat(dfd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(info.Mode().Perm()))
-		if oerr != nil {
-			return &os.PathError{Op: "openat", Path: name, Err: oerr}
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	out := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	return byteCopyFrom(in, dir, name)
 }
 
 // byteCopyFile copies src to dst preserving permission bits. dst must not exist.
