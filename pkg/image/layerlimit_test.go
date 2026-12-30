@@ -794,6 +794,25 @@ func TestRefuseImageManifestCapsBytesBeforeDecoding(t *testing.T) {
 	}
 }
 
+// TestRemoteFetchRefusesAnOversizedIndex: a multi-platform index over the byte
+// cap is refused before it is decoded. The index is otherwise valid and names a
+// child this registry does not serve, so without the cap the error would be the
+// child's 404.
+func TestRemoteFetchRefusesAnOversizedIndex(t *testing.T) {
+	body := []byte(fmt.Sprintf(
+		`{"schemaVersion":2,"mediaType":%q,"annotations":{"k3sm.io/pad":%q},"manifests":[`+
+			`{"mediaType":%q,"size":2,"digest":%q,"platform":{"os":"darwin","architecture":"arm64"}}]}`,
+		types.OCIImageIndex, strings.Repeat("a", maxIndexManifestBytes),
+		types.OCIManifestSchema1, digestOf([]byte("{}"))))
+	host := rawRegistry(t, map[string]rawResponse{
+		"/v2/bigindex/manifests/v1": {mediaType: string(types.OCIImageIndex), body: body},
+	})
+	img, err := RemoteFetch(context.Background(), host+"/bigindex:v1", nil, nativePolicy())
+	if img != nil || !errors.Is(err, ErrManifestTooLarge) {
+		t.Fatalf("RemoteFetch = (%v, %v), want ErrManifestTooLarge", img, err)
+	}
+}
+
 // configCountingImage counts every read of the image config and every request
 // for the decoded manifest, so a row can prove a refusal came before either.
 type configCountingImage struct {

@@ -443,14 +443,18 @@ func (t *resolveTimer) finish() bool {
 func resolveImage(r name.Reference, desc *remote.Descriptor, want []Platform, opts []remote.Option) (ggcrv1.Image, error) {
 	switch {
 	case desc.MediaType.IsIndex():
+		// The byte cap before this decode: every child entry, however small its
+		// JSON, becomes a descriptor in memory.
+		if err := refuseManifestSize(desc.Manifest); err != nil {
+			return nil, fmt.Errorf("image index: %w", err)
+		}
 		var idx ggcrv1.IndexManifest
 		if err := json.Unmarshal(desc.Manifest, &idx); err != nil {
 			// An index whose bytes do not parse can never yield a runnable
 			// manifest, so the verdict is TERMINAL (ErrNoPlatformMatch) and the
 			// json/ggcr message is quoted as bounded DATA rather than adopted:
 			// v1.Hash's parser formats the whole offending digest string into
-			// its error, and the index body is capped only by ggcr's 100 MiB
-			// manifest limit.
+			// its error, and that string can be nearly as long as the byte cap.
 			return nil, fmt.Errorf("parse image index: %v: %w", boundErr(err), ErrNoPlatformMatch)
 		}
 		selected, err := SelectManifest(&idx, want)
