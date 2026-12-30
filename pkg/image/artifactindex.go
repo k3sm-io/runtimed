@@ -24,7 +24,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -106,9 +105,10 @@ func (x *FileIndex) PutArtifactRecord(ctx context.Context, key string, record []
 
 // keepReplaced keeps a released copy of the record under name in sub when it
 // differs from record, the bytes about to replace it. The caller has checked
-// the file is regular and within its cap.
+// the file is regular and within its cap; readAnchored checks both again on the
+// descriptor, so an entry swapped for a link or a FIFO since keeps no copy.
 func (x *FileIndex) keepReplaced(root, sub *os.Root, name string, record []byte) {
-	if prev, err := readAnchoredLimit(sub, name, MaxArtifactRecordBytes); err == nil && !bytes.Equal(prev, record) {
+	if prev, err := readAnchored(sub, name, MaxArtifactRecordBytes); err == nil && !bytes.Equal(prev, record) {
 		// A replaced record keeps its artifactType for the blobs only it named.
 		// The copy is an eviction-order hint and never a root, so failing to
 		// write it must not fail the put; the blobs it would describe are
@@ -545,7 +545,7 @@ func scanReleased(sub *os.Root, now time.Time, decode bool) (copies []scannedCop
 			copies = append(copies, scannedCopy{releasedArtifact{name: name, releasedAt: fi.ModTime()}, fi.Size(), fi})
 			continue
 		}
-		buf, err := readAnchoredLimit(sub, name, MaxArtifactRecordBytes)
+		buf, err := readAnchored(sub, name, MaxArtifactRecordBytes)
 		if err != nil {
 			continue
 		}
@@ -556,31 +556,6 @@ func scanReleased(sub *os.Root, now time.Time, decode bool) (copies []scannedCop
 		copies = append(copies, scannedCopy{releasedArtifact{name: name, root: r, releasedAt: fi.ModTime()}, fi.Size(), fi})
 	}
 	return copies, junk, nil
-}
-
-// readAnchoredLimit is readAnchored reading at most limit bytes: a file that
-// grew past limit since its Lstat is an error, never read in full.
-func readAnchoredLimit(root *os.Root, rel string, limit int64) ([]byte, error) {
-	f, err := root.Open(rel)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file (mode %v)", rel, fi.Mode().Type())
-	}
-	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(buf)) > limit {
-		return nil, fmt.Errorf("%s exceeds %d bytes: %w", rel, limit, ErrArtifactRecordTooLarge)
-	}
-	return buf, nil
 }
 
 // boundReleased removes from the released directory sub every file
