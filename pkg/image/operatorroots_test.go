@@ -191,7 +191,7 @@ func TestOperatorRootsFailClosed(t *testing.T) {
 	}{
 		{"undecodable", "{not json"},
 		{"unknown_schema", `{"schema":99,"images":[]}`},
-		{"unusable_digest", `{"schema":1,"images":[{"reference":"a:b","platform":{"os":"darwin","architecture":"arm64"},"config":"md5:zz"}]}`},
+		{"unusable_digest", `{"schema":1,"images":[{"reference":"a:b","platform":{"os":"darwin","architecture":"arm64"},"config":"md5:zz","layers":null}]}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

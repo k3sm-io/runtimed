@@ -439,10 +439,16 @@ func (c *Cache) ReclaimUnderPressure(ctx context.Context, cfg ReclaimConfig) (*R
 	if cfg.afterInventory != nil {
 		cfg.afterInventory()
 	}
-	// Fail-closed: an incomplete root set aborts the whole pass (see Roots).
+	// Fail-closed: an incomplete root set aborts the whole pass (see Roots). The
+	// refusal's text is path-free because it reaches clients, so the store it is
+	// about is logged here.
+	refused := func(err error) error {
+		log.Warn("image reclaim refused: the root set could not be read", "root", c.root, "err", err)
+		return err
+	}
 	roots, skipped, err := c.roots(cfg.UntrackedPod)
 	if err != nil {
-		return nil, err
+		return nil, refused(err)
 	}
 	// A dry pass names what a real pass would, but remembers nothing: it must
 	// not consume the warning the next real pass owes.
@@ -548,7 +554,13 @@ func (c *Cache) ReclaimUnderPressure(ctx context.Context, cfg ReclaimConfig) (*R
 	// target stops having given up the cheaper thing — and it can never orphan
 	// a tree, because a tree is only ever condemned in the same pass that
 	// condemns the blobs it was built from.
-	pinned := func() (map[string]PruneReason, error) { return c.pinnedNow(cfg.UntrackedPod) }
+	pinned := func() (map[string]PruneReason, error) {
+		pins, err := c.pinnedNow(cfg.UntrackedPod)
+		if err != nil {
+			return nil, refused(err)
+		}
+		return pins, nil
+	}
 	artExec, err := c.executePrune(&PrunePlan{Delete: artifactDels}, grace, now(), stop, pinned)
 	if err != nil {
 		return nil, err

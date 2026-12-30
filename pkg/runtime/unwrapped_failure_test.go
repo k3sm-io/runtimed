@@ -264,6 +264,44 @@ func TestMergeRunSpecUnknownErrorIsFixedSentence(t *testing.T) {
 	}
 }
 
+// TestVMMergeFailurePublishesOnlyRefusals pins the same rule on the vm path: a
+// merge refusal keeps its text and reason, and any other merge error renders the
+// create stage's fixed sentence while the error itself keeps the cause.
+func TestVMMergeFailurePublishesOnlyRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		reason runtimev1.FailureReason
+		// want is in the reply; empty means the fixed sentence.
+		want string
+	}{
+		{"no command", fmt.Errorf("%w: container main has no command", image.ErrRunSpecInvalid),
+			runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, "has no command"},
+		{"runAsNonRoot", fmt.Errorf("%w: image will run as root", image.ErrRunAsNonRoot),
+			runtimev1.FailureReason_FAILURE_REASON_CONTAINER_CONFIG, "container main: "},
+		{"unknown", fmt.Errorf("merge %s: %w", unwrappedMarker, errors.New("boom")),
+			runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, err := vmMergeFailure("main", tc.err)
+			if reason != tc.reason {
+				t.Errorf("reason = %v, want %v", reason, tc.reason)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Errorf("error %v lost its cause %v", err, tc.err)
+			}
+			reply := startErrorReply(stageCreate, err)
+			if tc.want == "" {
+				assertFixedSentence(t, "create reply", reply, stageCreate.sentence())
+				return
+			}
+			if !strings.Contains(reply, tc.want) {
+				t.Errorf("create reply %q lacks %q", reply, tc.want)
+			}
+		})
+	}
+}
+
 // TestUnwrappedErrorShapesCarryNoAbsolutePath holds the fail-closed rule for
 // every unwrapped error shape, not only the fixture path: neither renderer, at
 // either stage, matches any absolute host path, and both are the stage's fixed
