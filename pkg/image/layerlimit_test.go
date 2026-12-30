@@ -434,6 +434,27 @@ func TestPullRefusesAManifestOverTheLayerLimit(t *testing.T) {
 			}
 		})
 
+		t.Run("Never, stored bytes over the cap", func(t *testing.T) {
+			// Few layers, every blob present: only the stored bytes are over.
+			const ref = "example.com/big:v1"
+			cache, err := NewCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx := &fakeIndex{entries: map[string]*runtimev1.ImageManifest{}}
+			primeLocalImage(t, cache, idx, ref, layerLimitImage(t, 2), false)
+			obs := newAcquireObserver(cache)
+			off := &offlineFetch{}
+			p := mustPullerIndex(t, cache, off.fetch, rawBytesIndex{fakeIndex: idx, raw: make([]byte, maxIndexManifestBytes+1)})
+			_, err = p.Pull(context.Background(), ref, nil, nativePolicy(), runtimev1.ImagePullPolicy_IMAGE_PULL_POLICY_NEVER)
+			if !errors.Is(err, ErrManifestTooLarge) || !errors.Is(err, ErrImageNotPresent) {
+				t.Fatalf("Pull error = %v, want both ErrManifestTooLarge and ErrImageNotPresent", err)
+			}
+			if n := obs.leasesAcquired(); n != 0 || off.calls != 0 {
+				t.Errorf("%d leases and %d fetches, want 0 of each", n, off.calls)
+			}
+		})
+
 		t.Run("within the limit is still a warm hit", func(t *testing.T) {
 			const ref = "example.com/many:v1"
 			for _, pull := range []runtimev1.ImagePullPolicy{
@@ -528,6 +549,51 @@ func TestPullRefusesAManifestOverTheLayerLimit(t *testing.T) {
 	})
 }
 
+// rawBytesIndex is a fakeIndex whose entries carry raw as their manifest bytes.
+type rawBytesIndex struct {
+	*fakeIndex
+	raw []byte
+}
+
+func (r rawBytesIndex) Lookup(ctx context.Context, ref string, policy PlatformPolicy) (IndexEntry, bool, error) {
+	e, ok, err := r.fakeIndex.Lookup(ctx, ref, policy)
+	e.ManifestRaw = r.raw
+	return e, ok, err
+}
+
+// TestLoadRefusesASynthesizedManifestOverTheByteCap: a docker save's manifest is
+// built from the archive, so its size is known only after the parse, and Load's
+// own check is the one that caps it. One annotated layer source named many times
+// makes it large while manifest.json stays small.
+func TestLoadRefusesASynthesizedManifestOverTheByteCap(t *testing.T) {
+	const pad = 64 << 10
+	const layers = maxIndexManifestBytes/pad + 1
+	layer := []byte("k3sm-layer-limit")
+	archive := layerLimitDockerArchive(t, layers, layers, &ggcrv1.Descriptor{
+		MediaType:   types.DockerLayer,
+		Digest:      ggcrHash(t, layer),
+		Size:        int64(len(layer)),
+		Annotations: map[string]string{"k3sm.io/pad": strings.Repeat("a", pad)},
+	})
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := newRecordingIndex()
+	obs := newAcquireObserver(cache)
+	_, err = mustLoader(t, cache, idx).Load(context.Background(), LoadRequest{
+		Reference: "example.com/big:v1",
+		Format:    runtimev1.LoadImageFormat_LOAD_IMAGE_FORMAT_DOCKER_SAVE,
+	}, bytes.NewReader(archive))
+	if !errors.Is(err, ErrManifestTooLarge) {
+		t.Fatalf("Load error = %v, want ErrManifestTooLarge", err)
+	}
+	obs.requireNoneAcquired(t)
+	if n := storeBlobCount(t, cache); n != 0 || idx.records != 0 {
+		t.Errorf("%d blobs and %d records after the refusal, want 0 of each", n, idx.records)
+	}
+}
+
 // layerLimitOCIArchive is a tarred OCI layout whose manifest names ONE shared
 // tiny layer n times, written by hand so the tar holds one layer entry: a
 // per-entry fixture makes every blob open scan thousands of entries. With
@@ -606,8 +672,9 @@ func (o *countingOpener) open() (io.ReadCloser, error) {
 
 // layerLimitDockerArchive is a `docker save` tar holding ONE uncompressed layer
 // entry, which manifest.json names n times and whose diffID the config lists
-// diffIDs times.
-func layerLimitDockerArchive(t *testing.T, n, diffIDs int) []byte {
+// diffIDs times. A source, when not nil, is the descriptor manifest.json gives
+// for that layer, which the synthesized manifest then repeats per layer.
+func layerLimitDockerArchive(t *testing.T, n, diffIDs int, source *ggcrv1.Descriptor) []byte {
 	t.Helper()
 	layer := []byte("k3sm-layer-limit")
 	cf := ggcrv1.ConfigFile{OS: "darwin", Architecture: "arm64", RootFS: ggcrv1.RootFS{Type: "layers"}}
@@ -622,6 +689,9 @@ func layerLimitDockerArchive(t *testing.T, n, diffIDs int) []byte {
 	d := tarball.Descriptor{Config: "config.json", RepoTags: []string{"example.com/many:v1"}}
 	for range n {
 		d.Layers = append(d.Layers, "layer.tar")
+	}
+	if source != nil {
+		d.LayerSources = map[ggcrv1.Hash]ggcrv1.Descriptor{diff: *source}
 	}
 	rawMfst, err := json.Marshal(tarball.Manifest{d})
 	if err != nil {
@@ -676,7 +746,7 @@ func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
 		},
 		{
 			name:    "docker save, manifest.json over the limit",
-			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, over, over) },
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, over, over, nil) },
 			parse:   parseDockerSave,
 			opens:   1, // manifest.json
 			want:    ErrTooManyLayers,
@@ -685,7 +755,7 @@ func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
 			// An uncompressed archive's layer list is the config's diff_ids, so
 			// a short manifest.json must not hide a long one.
 			name:    "docker save, config diff_ids over the limit",
-			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 1, over) },
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 1, over, nil) },
 			parse:   parseDockerSave,
 			// manifest.json twice, the config, and tarball.Image's one peek at
 			// the first layer to see whether it is compressed.
@@ -694,14 +764,14 @@ func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
 		},
 		{
 			name:    "docker save, fewer layers than diff_ids",
-			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 1, 2) },
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 1, 2, nil) },
 			parse:   parseDockerSave,
 			opens:   4, // as above
 			want:    ErrManifestInconsistent,
 		},
 		{
 			name:    "docker save, more layers than diff_ids",
-			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 2, 1) },
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 2, 1, nil) },
 			parse:   parseDockerSave,
 			opens:   4, // as above
 			want:    ErrManifestInconsistent,
@@ -731,7 +801,7 @@ func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
 		if len(img.layers) != MaxManifestLayers || oci.opens != 3 {
 			t.Errorf("oci layout: %d layers over %d opens, want %d over 3", len(img.layers), oci.opens, MaxManifestLayers)
 		}
-		docker := &countingOpener{archive: layerLimitDockerArchive(t, 2, 2)}
+		docker := &countingOpener{archive: layerLimitDockerArchive(t, 2, 2, nil)}
 		img, err = parseDockerSave(docker.open)
 		if err != nil {
 			t.Fatalf("docker save: %v", err)
