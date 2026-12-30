@@ -66,6 +66,15 @@ var ErrTooManyLayers = errors.New("image: refusing the manifest, it names too ma
 // would be fetched and committed only to fail at the record.
 var ErrManifestTooLarge = errors.New("image: refusing the manifest, its bytes exceed the manifest size cap")
 
+// refuseManifestSize is the byte half of the manifest limit, on its own so a
+// path holding the raw bytes can refuse them before it decodes them.
+func refuseManifestSize(rawManifest []byte) error {
+	if len(rawManifest) > maxIndexManifestBytes {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrManifestTooLarge, len(rawManifest), maxIndexManifestBytes)
+	}
+	return nil
+}
+
 // refuseLayerCount is the one check every manifest-acting path runs before it
 // leases, reserves or fetches: n is the manifest's layer count and rawManifest,
 // when not nil, its exact bytes.
@@ -73,10 +82,7 @@ func refuseLayerCount(n int, rawManifest []byte) error {
 	if n > MaxManifestLayers {
 		return fmt.Errorf("%w: %d layers, limit %d", ErrTooManyLayers, n, MaxManifestLayers)
 	}
-	if rawManifest != nil && len(rawManifest) > maxIndexManifestBytes {
-		return fmt.Errorf("%w: %d bytes, limit %d", ErrManifestTooLarge, len(rawManifest), maxIndexManifestBytes)
-	}
-	return nil
+	return refuseManifestSize(rawManifest)
 }
 
 // SpaceLedger is the in-process ledger of the bytes in-flight pulls have

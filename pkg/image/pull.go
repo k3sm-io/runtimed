@@ -1079,20 +1079,25 @@ func (p *Puller) ingestVia(ctx context.Context, ref string, img ggcrv1.Image, wa
 	// could never fail in exactly the seam-swap this check exists to catch. The
 	// manifest descriptors are additionally what the digest-pinned re-resolution
 	// in imageByDigest anchored.
-	mfst, err := img.Manifest()
-	if err != nil {
-		return nil, fmt.Errorf("manifest %q: %w", ref, boundErr(err))
-	}
-	// The manifest's OWN bytes and digest, captured here for the index to retain
-	// (see IndexEntry.ManifestRaw). They are read from the same resolved image
-	// the descriptors above came from, so the retained bytes and the committed
+	//
+	// The manifest's OWN bytes and digest are captured here for the index to
+	// retain (see IndexEntry.ManifestRaw). They are read from the same resolved
+	// image the descriptors come from, so the retained bytes and the committed
 	// blobs describe one image by construction. The store commits no manifest
-	// blob, so this is the only place they can be captured at all.
+	// blob, so this is the only place they can be captured at all. They come
+	// first, so bytes over the cap are refused before they are decoded here.
 	rawMfst, err := img.RawManifest()
 	if err != nil {
 		return nil, fmt.Errorf("raw manifest %q: %w", ref, boundErr(err))
 	}
-	// The LAYER LIMIT, on the manifest just read and before the config fetch,
+	if err := refuseManifestSize(rawMfst); err != nil {
+		return nil, fmt.Errorf("pull %q: %w", ref, err)
+	}
+	mfst, err := img.Manifest()
+	if err != nil {
+		return nil, fmt.Errorf("manifest %q: %w", ref, boundErr(err))
+	}
+	// The LAYER LIMIT, on the manifest just decoded and before the config fetch,
 	// the lease, the reservation and any layer: the manifest is the source's
 	// claim, and everything below does work linear in its layer count.
 	if err := refuseLayerCount(len(mfst.Layers), rawMfst); err != nil {
@@ -1312,11 +1317,17 @@ func (p *Puller) presentAs(ctx context.Context, policy PlatformPolicy, refs ...s
 	return presence{refused: refused}, nil
 }
 
-// refuseImageManifest is refuseLayerCount over a resolved image's manifest.
+// refuseImageManifest is refuseLayerCount over a resolved image's manifest,
+// with the byte cap applied before the manifest is decoded. It cannot bound the
+// registry read: go-containerregistry's remote.Get has already read the body, up
+// to its own 100 MiB limit, and decoded it once before it returns.
 func refuseImageManifest(img ggcrv1.Image) error {
 	raw, err := img.RawManifest()
 	if err != nil {
 		return fmt.Errorf("raw manifest: %w", boundErr(err))
+	}
+	if err := refuseManifestSize(raw); err != nil {
+		return err
 	}
 	mfst, err := img.Manifest()
 	if err != nil {

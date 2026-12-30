@@ -240,7 +240,7 @@ func TestPullRefusesAManifestOverTheLayerLimit(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(fmt.Sprintf("in-process %d layers", tc.layers), func(t *testing.T) {
 				// Served by a static fetcher, so ingestVia is the only guard on
-				// the way: resolveRemote is not reached.
+				// the way: resolveConfigured is not reached.
 				img := &configCountingImage{Image: layerLimitImage(t, tc.layers)}
 				cache, err := NewCache(t.TempDir())
 				if err != nil {
@@ -258,6 +258,11 @@ func TestPullRefusesAManifestOverTheLayerLimit(t *testing.T) {
 						t.Fatalf("Pull: %v", err)
 					}
 					defer res.Lease.Release()
+					// Liveness of the decode counter, read before this test
+					// decodes the manifest itself.
+					if n := img.manifestReads.Load(); n == 0 {
+						t.Errorf("accepted pull decoded the manifest %d times, want > 0", n)
+					}
 					requireManifestOf(t, res.Manifest, img)
 					obs.requireAcquired(t)
 					// Liveness of the config counter: an accepted pull reads
@@ -282,12 +287,8 @@ func TestPullRefusesAManifestOverTheLayerLimit(t *testing.T) {
 	})
 
 	t.Run("oversized manifest bytes with few layers", func(t *testing.T) {
-		padded := func(t *testing.T) ggcrv1.Image {
-			return mutate.Annotations(layerLimitImage(t, 2),
-				map[string]string{"k3sm.io/pad": strings.Repeat("a", maxIndexManifestBytes)}).(ggcrv1.Image)
-		}
 		t.Run("in-process", func(t *testing.T) {
-			img := &configCountingImage{Image: padded(t)}
+			img := &configCountingImage{Image: oversizedManifestImage(t)}
 			cache, err := NewCache(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -302,13 +303,16 @@ func TestPullRefusesAManifestOverTheLayerLimit(t *testing.T) {
 			if !errors.Is(err, ErrManifestTooLarge) {
 				t.Fatalf("Pull error = %v, want ErrManifestTooLarge", err)
 			}
+			if n := img.manifestReads.Load(); n != 0 {
+				t.Errorf("manifest decoded %d times before the byte-cap refusal, want 0", n)
+			}
 			if n := img.configReads.Load(); n != 0 {
 				t.Errorf("image config read %d times before the refusal, want 0", n)
 			}
 			obs.requireNoneAcquired(t)
 		})
 		t.Run("registry", func(t *testing.T) {
-			pullThroughRegistry(t, padded(t), true, ErrManifestTooLarge)
+			pullThroughRegistry(t, oversizedManifestImage(t), true, ErrManifestTooLarge)
 		})
 	})
 
@@ -745,11 +749,62 @@ func TestRefuseLayerCount(t *testing.T) {
 	}
 }
 
-// configCountingImage counts every read of the image config, so a row can
-// prove a refusal came before the config was fetched.
+// oversizedManifestImage names two layers in a manifest whose bytes are over
+// the size cap.
+func oversizedManifestImage(t *testing.T) ggcrv1.Image {
+	t.Helper()
+	return mutate.Annotations(layerLimitImage(t, 2),
+		map[string]string{"k3sm.io/pad": strings.Repeat("a", maxIndexManifestBytes)}).(ggcrv1.Image)
+}
+
+// TestRefuseImageManifestCapsBytesBeforeDecoding: the resolve-phase check reads
+// the raw bytes first and never asks for the decoded manifest when they are over
+// the cap.
+func TestRefuseImageManifestCapsBytesBeforeDecoding(t *testing.T) {
+	cases := []struct {
+		name    string
+		img     func(t *testing.T) ggcrv1.Image
+		want    error
+		decodes int64
+	}{
+		{name: "bytes over the cap", img: oversizedManifestImage, want: ErrManifestTooLarge},
+		{
+			name:    "layers over the limit",
+			img:     func(t *testing.T) ggcrv1.Image { return layerLimitImage(t, MaxManifestLayers+1) },
+			want:    ErrTooManyLayers,
+			decodes: 1,
+		},
+		{
+			name:    "within both",
+			img:     func(t *testing.T) ggcrv1.Image { return layerLimitImage(t, 2) },
+			decodes: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			img := &configCountingImage{Image: tc.img(t)}
+			// errors.Is(err, nil) is true only for a nil err.
+			if err := refuseImageManifest(img); !errors.Is(err, tc.want) {
+				t.Fatalf("refuseImageManifest = %v, want %v", err, tc.want)
+			}
+			if n := img.manifestReads.Load(); n != tc.decodes {
+				t.Errorf("manifest decoded %d times, want %d", n, tc.decodes)
+			}
+		})
+	}
+}
+
+// configCountingImage counts every read of the image config and every request
+// for the decoded manifest, so a row can prove a refusal came before either.
 type configCountingImage struct {
 	ggcrv1.Image
-	configReads atomic.Int64
+	configReads   atomic.Int64
+	manifestReads atomic.Int64
+}
+
+func (c *configCountingImage) Manifest() (*ggcrv1.Manifest, error) {
+	c.manifestReads.Add(1)
+	return c.Image.Manifest()
 }
 
 func (c *configCountingImage) ConfigFile() (*ggcrv1.ConfigFile, error) {
@@ -825,7 +880,7 @@ func requireManifestOf(t *testing.T, got *runtimev1.ImageManifest, img ggcrv1.Im
 	}
 }
 
-// pullThroughRegistry pulls img from a counting registry, so resolveRemote's
+// pullThroughRegistry pulls img from a counting registry, so resolveConfigured's
 // guard is the first one reached. Accepted, the result must be img's
 // manifest; refused, the error must be want and no config GET, layer GET,
 // lease or reservation may have happened.
