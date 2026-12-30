@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -1290,7 +1291,7 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	// record would otherwise create it first at its own, wider mode.
 	if err := os.MkdirAll(podDir, 0o750); err != nil {
 		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-			fmt.Errorf("create pod dir %s: %w", podDir, err)
+			vmPodStartError(box.GetPodId(), "its directory could not be created", fmt.Errorf("create pod dir %s: %w", podDir, err))
 	}
 	// The pod dir's reachability record, at the same point in the sequence the
 	// host-process spine writes it: the moment the dir exists, and BEFORE any
@@ -1304,7 +1305,8 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	// consequence of a bad image reference, which is the property the GC's
 	// fail-closed reading depends on to be useful.
 	if err := r.recordPodReferences(box.GetPodId()); err != nil {
-		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP, err
+		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
+			vmPodStartError(box.GetPodId(), "its image references could not be recorded", err)
 	}
 	// Resolved once, and used three times: the guest's DNS/NAT configuration on
 	// the spec below, the status.podIP a downward-API projection resolves to, and
@@ -1338,7 +1340,8 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	// binder owns their dirs), and a bind's subPath is applied guest-side.
 	if err := mount.MaterializeShares(ctx, box, podDir, plan, podIP, r.resolver); err != nil {
 		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-			fmt.Errorf("materialize vm volume shares for pod %s: %w", box.GetPodId(), err)
+			vmPodStartError(box.GetPodId(), "its volume shares could not be prepared",
+				fmt.Errorf("materialize vm volume shares for pod %s: %w", box.GetPodId(), err))
 	}
 	// Provision each PVC's stable dir on the storage root. MaterializeShares
 	// deliberately skips these — pkg/volume owns a claim's lifecycle — and until
@@ -1359,7 +1362,8 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	if hasPersistentVolume(box) {
 		if _, berr := r.binder.Provision(ctx, box); berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-				fmt.Errorf("provision persistent volumes for pod %s: %w", box.GetPodId(), berr)
+				vmPodStartError(box.GetPodId(), "its persistent volumes could not be provisioned",
+					fmt.Errorf("provision persistent volumes for pod %s: %w", box.GetPodId(), berr))
 		}
 	}
 	// Every container is resolved host-side: the four-quadrant merge of
@@ -1408,9 +1412,10 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	if err := r.vmBackend.CreateVM(ctx, spec); err != nil {
 		// Every sub-cause is SANDBOX_SETUP at the enum level — the runtime/v1
 		// taxonomy has no finer bucket for "the guest did not come up" — the
-		// error's own message names which one and where the console log is.
+		// error's own message names which one and where the console log is,
+		// so it goes to the daemon log and the client reads a fixed sentence.
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP,
-			fmt.Errorf("create vm for pod %s: %w", box.GetPodId(), err)
+			vmPodStartError(box.GetPodId(), "its vm could not be created", fmt.Errorf("create vm for pod %s: %w", box.GetPodId(), err))
 	}
 
 	// The guest is up. Assemble the pod and start its two supervision goroutines.
@@ -2017,10 +2022,8 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	// signing, before exec. A host binary is never ad-hoc re-signed
 	// (hostBinary).
 	if err := r.gateSignature(ctx, p.box.GetSignaturePolicy(), rootfs, gatePath, rb.hostBinary); err != nil {
-		return nil, signatureFailureReason(err), &signatureGateError{
-			message: signatureGateMessage(ctx, err, rb.program, p.box.GetSignaturePolicy()),
-			err:     err,
-		}
+		return nil, signatureFailureReason(err), withClientMessage(
+			signatureGateMessage(ctx, err, rb.program, p.box.GetSignaturePolicy()), err)
 	}
 
 	// Resolve the container's securityContext identity plus the pod's rlimit plan
@@ -2040,8 +2043,9 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	}
 	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, profile, execArgv, resolveLaunchSpec(p.box, cred))
 	if err != nil {
+		// The backend's error names the profile staging dir and path.
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP,
-			fmt.Errorf("wrap command for %s: %w", c.GetName(), err)
+			wrapStartError(c.GetName(), err)
 	}
 
 	// The environment reads the box's annotations, which UpdatePod replaces
@@ -2095,7 +2099,8 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	if hostsResidentShim(r.backend) {
 		if shimDir, err = r.containerShimDir(p, c.GetName()); err != nil {
 			_ = cleanup()
-			return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP, err
+			// The error names the host shim directory.
+			return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP, shimDirStartError(c.GetName(), err)
 		}
 		proc, cleanup, logIdent, err = r.spawnBesideShim(shimLaunchPlan{
 			podID: p.box.GetPodId(), container: c.GetName(), profile: profile,
@@ -2104,8 +2109,9 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 		}, shimDir, cleanup)
 		if err != nil {
 			_ = cleanup()
+			// The error names the container log path, the shim argv and staging paths.
 			return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP,
-				fmt.Errorf("prepare the resident shim for %s: %w", c.GetName(), err)
+				shimStartError(c.GetName(), err)
 		}
 		// A shim that drops to the container's credential chowns the log to
 		// it (execshim dropShim), so that uid, the one this daemon resolved
@@ -2116,8 +2122,9 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	} else {
 		if logw, err = crilog.Open(logPath); err != nil {
 			_ = cleanup()
+			// The error names the host log path.
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-				fmt.Errorf("open container log for %s: %w", c.GetName(), err)
+				logOpenStartError(c.GetName(), err)
 		}
 		fanout = &logFanout{}
 		if isInit && !isSidecarSpec(c) {
@@ -2193,8 +2200,9 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	if err := proc.Start(ctx); err != nil {
 		_ = cleanup()
 		closeLog()
+		// The spawn's error names the exec-shim's host path and the cache root.
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SPAWN,
-			fmt.Errorf("spawn container %s: %w", c.GetName(), err)
+			spawnStartError(c.GetName(), err)
 	}
 	// Track the container's whole process tree from now on: on macOS there is
 	// no pid namespace whose end kills everything the container started, so
@@ -2214,7 +2222,7 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 		_ = cleanup()
 		closeLog()
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SPAWN,
-			fmt.Errorf("record container %s process group: %w", c.GetName(), err)
+			procRecordStartError(c.GetName(), err)
 	}
 	if shimDir != "" {
 		// Best-effort: the container's own identity, the one a group whose shim
@@ -2705,23 +2713,107 @@ func (r *Runtime) checkSignature(ctx context.Context, policy runtimev1.Signature
 // file. Its text keeps the gate's "ad-hoc sign <path>: <cause>" wording.
 var errAdHocSign = errors.New("ad-hoc sign")
 
-// signatureGateError is a start's signature-gate failure. Error is the gate's
-// full error, which names the host rootfs and, for a failed sign, the staging
-// copy and the tool's output: it is for the daemon's one Warn line, which every
-// caller of startContainer writes. message is the fixed sentence a client sees
-// (boundedFailureMessage), naming only the program as the pod wrote it.
-type signatureGateError struct {
+// clientMessageError is a start failure whose error names daemon detail a
+// client must not read: the host rootfs, the cache root, a sign staging copy,
+// a tool's output. Error is the full error, for the daemon's one log line,
+// which every caller of startContainer writes; message is the fixed sentence a
+// client sees (boundedFailureMessage, startErrorReply), naming only what the
+// pod wrote — its program, its image reference. Unwrap keeps the sentinels and
+// the resolveError reason visible to errors.Is / errors.As.
+type clientMessageError struct {
 	message string
 	err     error
 }
 
-func (e *signatureGateError) Error() string { return e.err.Error() }
-func (e *signatureGateError) Unwrap() error { return e.err }
+func (e *clientMessageError) Error() string { return e.err.Error() }
+func (e *clientMessageError) Unwrap() error { return e.err }
+
+// withClientMessage pairs err with the fixed sentence a client sees in its place.
+func withClientMessage(message string, err error) error {
+	return &clientMessageError{message: message, err: err}
+}
+
+// spawnStartError is the start failure for container name whose spawn failed
+// with err. The client sentence keeps the errno class when it is one a tenant
+// fixes in its image (spawnErrnoClass), never the error's free text.
+func spawnStartError(name string, err error) error {
+	full := fmt.Errorf("spawn container %s: %w", name, err)
+	if class := spawnErrnoClass(err); class != "" {
+		return withClientMessage(fmt.Sprintf("container %q could not be started (%s); the daemon log has the cause", name, class), full)
+	}
+	return withClientMessage(fmt.Sprintf("container %q could not be started; the daemon log has the cause", name), full)
+}
+
+// spawnErrnoClass names the closed set of spawn failure classes a client may
+// read, as the errno's own neutral words: the missing or denied file may be
+// the host exec-shim or the working directory rather than the tenant's
+// program, so no class claims which file. Any other cause is "", and the
+// client reads only that the start failed.
+func spawnErrnoClass(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "no such file or directory"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission denied"
+	case errors.Is(err, syscall.ENOEXEC):
+		return "exec format error"
+	default:
+		return ""
+	}
+}
+
+// wrapStartError is the start failure for container name whose sandbox wrap
+// failed with err, which names the profile staging dir and path.
+func wrapStartError(name string, err error) error {
+	return withClientMessage(fmt.Sprintf("container %q could not be sandboxed; the daemon log has the cause", name),
+		fmt.Errorf("wrap command for %s: %w", name, err))
+}
+
+// shimStartError is the start failure for container name whose resident shim
+// could not be prepared; err names the log path, the shim argv and staging paths.
+func shimStartError(name string, err error) error {
+	return withClientMessage(fmt.Sprintf("container %q could not be started: its shim could not be prepared; the daemon log has the cause", name),
+		fmt.Errorf("prepare the resident shim for %s: %w", name, err))
+}
+
+// shimDirStartError is the start failure for container name whose shim
+// directory could not be allocated; err, kept as is, names the host shim dir.
+func shimDirStartError(name string, err error) error {
+	return withClientMessage(fmt.Sprintf("container %q could not be started: its shim could not be prepared; the daemon log has the cause", name), err)
+}
+
+// procRecordStartError is the start failure for container name whose process
+// group could not be recorded; err names the reap-record path.
+func procRecordStartError(name string, err error) error {
+	return withClientMessage(fmt.Sprintf("container %q could not be started: its process record could not be written; the daemon log has the cause", name),
+		fmt.Errorf("record container %s process group: %w", name, err))
+}
+
+// imageRecordError is the start failure for a pod whose reference to image ref
+// could not be recorded; err, kept as is, names the image root's paths.
+func imageRecordError(ref string, err error) error {
+	return withClientMessage(fmt.Sprintf("image %q could not be recorded for the pod; the daemon log has the cause", ref), err)
+}
+
+// vmPodStartError is the pod-level failure of vm pod podID whose host-side step
+// failed with err, which names host paths (the pod dir, a share root, a claim
+// dir, the console log). what says which step, in the pod's own terms.
+func vmPodStartError(podID, what string, err error) error {
+	return withClientMessage(fmt.Sprintf("pod %s: %s; the daemon log has the cause", podID, what), err)
+}
+
+// logOpenStartError is the start failure for container name whose CRI log
+// file could not be opened; err names the host log path.
+func logOpenStartError(name string, err error) error {
+	return withClientMessage(fmt.Sprintf("container %q could not be started: its log could not be opened; the daemon log has the cause", name),
+		fmt.Errorf("open container log for %s: %w", name, err))
+}
 
 // signatureGateMessage is the client-visible sentence for a start whose gate
 // failed with err under ctx. It reuses the exec gate's classification, so the
 // two gates cannot disagree on what a timeout or a cancellation is, and splits
-// the exec gate's refusal into a failed ad-hoc sign and a policy rejection.
+// the exec gate's refusal into a program the image does not carry, a failed
+// ad-hoc sign and a policy rejection.
 // program is the container's program as the pod wrote it, never a host path.
 func signatureGateMessage(ctx context.Context, err error, program string, policy runtimev1.SignaturePolicy) string {
 	switch classifyExecGate(ctx, err) {
@@ -2729,6 +2821,11 @@ func signatureGateMessage(ctx context.Context, err error, program string, policy
 		return fmt.Sprintf("signature check of %q was cancelled before it gave a verdict", program)
 	case execGateTimedOut:
 		return fmt.Sprintf("signature check of %q timed out under %s; it gave no verdict and may be retried", program, policy)
+	}
+	if errors.Is(err, image.ErrEntrypointNotInImage) {
+		// The one sign failure the pod's owner fixes: the full error names the
+		// host path, this names the program.
+		return fmt.Sprintf("%q is not in the image", program)
 	}
 	if errors.Is(err, errAdHocSign) {
 		return fmt.Sprintf("ad-hoc sign of %q failed under %s; the daemon log has the cause", program, policy)
@@ -2877,10 +2974,12 @@ const maxWaitingMessageBytes = 256
 // image.QuoteBounded until the copy was collapsed, and a safety rule with two
 // implementations only has to be fixed in one of them to be wrong.
 //
-// A signature-gate failure publishes its fixed sentence instead of its error
-// (signatureGateError): the error names daemon paths and tool output.
+// A start failure carrying a fixed client sentence (clientMessageError: the
+// signature gate, an escaping image program, a failed materialization, a
+// failed wrap, shim preparation, log open or spawn)
+// publishes that sentence instead of its error, which names daemon paths.
 func boundedFailureMessage(err error) string {
-	var ge *signatureGateError
+	var ge *clientMessageError
 	if errors.As(err, &ge) {
 		return image.QuoteBounded(ge.message, maxWaitingMessageBytes)
 	}
@@ -3277,7 +3376,7 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 	res, err := r.puller.Pull(ctx, c.GetImage(), cred, pullPolicy(p.backend), c.GetImagePullPolicy())
 	if err != nil {
 		return resolvedBinary{}, resolveFailed(pullFailureReason(c, err),
-			fmt.Errorf("pull image %q: %w", c.GetImage(), err))
+			withClientMessage(fmt.Sprintf("image %q could not be pulled; the daemon log has the cause", c.GetImage()), fmt.Errorf("pull image %q: %w", c.GetImage(), err)))
 	}
 	// Record the root, then release the lease — in that order, never reversed.
 	// Pull returns with its blobs pinned by a lease precisely because they are
@@ -3287,7 +3386,8 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 	// lease is what covers the instant before it exists.
 	if err := r.recordPodImage(p.box.GetPodId(), res.Manifest); err != nil {
 		res.Lease.Release()
-		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL, err)
+		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
+			imageRecordError(c.GetImage(), err))
 	}
 	res.Lease.Release()
 
@@ -3314,8 +3414,11 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 	}
 	mat, err := r.unpacker.MaterializeTree(ctx, res.Manifest, policy, rootfs)
 	if err != nil {
+		// The unpacker's error names the pod rootfs and the tree cache; the
+		// client reads the fixed sentence, the daemon log the whole error.
 		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
-			fmt.Errorf("materialize image %q: %w", c.GetImage(), err))
+			withClientMessage(fmt.Sprintf("image %q could not be prepared; the daemon log has the cause", c.GetImage()),
+				fmt.Errorf("materialize image %q: %w", c.GetImage(), err)))
 	}
 	r.log.Debug("materialized image tree",
 		"pod", p.box.GetPodId(), "container", c.GetName(), "image", c.GetImage(),
@@ -3333,7 +3436,7 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 	runCfg, err := r.unpacker.ImageRunConfig(res.Manifest)
 	if err != nil {
 		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
-			fmt.Errorf("read image config for %q: %w", c.GetImage(), err))
+			withClientMessage(fmt.Sprintf("image %q could not be read; the daemon log has the cause", c.GetImage()), fmt.Errorf("read image config for %q: %w", c.GetImage(), err)))
 	}
 	run, err := image.MergeRunSpec(runCfg, runSpecRequest(p.box, c, int64(resolveCredential(p.box, c).UID)))
 	if err != nil {
@@ -3345,8 +3448,13 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 	// for why the leading slash carries no meaning on this route.
 	bin, err := resolveImageArgv0(rootfs, run.Argv[0])
 	if err != nil {
-		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_CONTAINER_CONFIG,
-			fmt.Errorf("container %s: %w", c.GetName(), err))
+		err = fmt.Errorf("container %s: %w", c.GetName(), err)
+		if errors.Is(err, ErrImageArgvEscapes) {
+			// The escape's error prints the resolved host path and the rootfs;
+			// the client reads the program as the pod's image or command wrote it.
+			err = withClientMessage(fmt.Sprintf("%q resolves outside the image's root filesystem", run.Argv[0]), err)
+		}
+		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_CONTAINER_CONFIG, err)
 	}
 	argv := append([]string{}, run.Argv...)
 	argv[0] = bin

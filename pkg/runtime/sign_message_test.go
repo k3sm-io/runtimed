@@ -107,6 +107,21 @@ func TestSignatureFailureMessageHidesHostPaths(t *testing.T) {
 			wantMsg:  "ad-hoc sign",
 			wantLogs: []string{staging, toolOut},
 		},
+		{
+			name:   "entrypoint-not-in-image",
+			policy: runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK,
+			signer: &scriptedSigner{
+				check: func(path string) error {
+					return fmt.Errorf("%w: %s is unsigned (adhoc-ok requires a signature)", image.ErrSignatureRejected, path)
+				},
+				sign: func(path string) error {
+					return fmt.Errorf("%w: %w: %s names nothing the image carries: %s", image.ErrSignTarget, image.ErrEntrypointNotInImage, path, toolOut)
+				},
+			},
+			reason:   runtimev1.FailureReason_FAILURE_REASON_SIGNATURE_REJECTED,
+			wantMsg:  "is not in the image",
+			wantLogs: []string{toolOut},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
