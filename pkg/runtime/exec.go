@@ -97,6 +97,9 @@ func (r *Runtime) Exec(stream runtimev1.Runtime_ExecServer) error {
 	if len(cmdv) == 0 {
 		return status.Error(codes.InvalidArgument, "exec: command is required")
 	}
+	// A failure reply names argv[0] as the client sent it: the resolved one is a
+	// host path under the pod rootfs.
+	sentArgv0 := cmdv[0]
 	// Before the route split: a shim-backed session is forked by the shim, which
 	// runs the command it is sent.
 	cmdv, err = r.resolveExecCommand(ctx, p, cp.spec, cmdv)
@@ -130,11 +133,12 @@ func (r *Runtime) Exec(stream runtimev1.Runtime_ExecServer) error {
 	// automatically covers exec too.
 	profile, err := r.containerProfile(p.box, p.profile, c)
 	if err != nil {
-		return status.Errorf(codes.Internal, "exec: %v", err)
+		// The error can name the pod rootfs and its credential mounts.
+		return r.execFailure(p, c.GetName(), codes.Internal, execSandboxSentence(sentArgv0), err)
 	}
 	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, profile, cmdv, resolveLaunchSpec(p.box, cred))
 	if err != nil {
-		return status.Errorf(codes.Internal, "exec: wrap command: %v", err)
+		return r.execFailure(p, c.GetName(), codes.Internal, execSandboxSentence(sentArgv0), err)
 	}
 	defer func() { _ = cleanup() }()
 
@@ -164,7 +168,7 @@ func (r *Runtime) Exec(stream runtimev1.Runtime_ExecServer) error {
 	if cmdEnv == nil {
 		cmdEnv, err = r.containerEnv(p.box, c, nil)
 		if err != nil {
-			return status.Errorf(codes.InvalidArgument, "exec: %v", err)
+			return r.execFailure(p, c.GetName(), codes.InvalidArgument, execPrepareSentence(sentArgv0), err)
 		}
 	} else if _, ok := r.podUserDirLinksReady(p.box); !ok {
 		// The stored env carries the suffix from the container's start. If
@@ -178,7 +182,7 @@ func (r *Runtime) Exec(stream runtimev1.Runtime_ExecServer) error {
 	// environment reaches it as the launch payload, never its own environ.
 	release, err := supervisor.AttachLaunchPayload(cmd, supervisor.LaunchPayload{Env: cmdEnv})
 	if err != nil {
-		return status.Errorf(codes.Internal, "exec: %v", err)
+		return r.execFailure(p, c.GetName(), codes.Internal, execPrepareSentence(sentArgv0), err)
 	}
 	defer release()
 	return execsession.Run(stream, cmd, first.GetTty(), first.GetStdin(), func(int) { release() })
@@ -247,7 +251,13 @@ func (r *Runtime) resolveExecCommand(ctx context.Context, p *pod, c *runtimev1.C
 	}
 	bin, inImage, err := resolveImageExecPath(rootfs, argv0)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "exec: %v", err)
+		// The error names the resolved host path and the pod rootfs; the
+		// reply names only the argv[0] the tenant sent.
+		sentence := fmt.Sprintf("exec: %s could not be resolved in the container image; the daemon log has the cause", quoteArgv0(argv0))
+		if errors.Is(err, ErrImageArgvEscapes) {
+			sentence = fmt.Sprintf("exec: %s resolves outside the container image and was refused", quoteArgv0(argv0))
+		}
+		return nil, r.execFailure(p, c.GetName(), codes.InvalidArgument, sentence, err)
 	}
 	if !inImage {
 		return cmdv, nil
@@ -377,6 +387,45 @@ func (f *execGateFlights) run(ctx context.Context, path string, call *execGateCa
 	call.err = gate(ctx)
 	call.abandoned = ctx.Err() != nil
 	return call.err
+}
+
+// execFailure logs err, whose text can name host paths (the pod rootfs, the
+// cache root, a sandbox staging file), once at Warn with the pod and container,
+// and returns a status carrying only sentence, which names what the client
+// sent and nothing of the host. err embeds the tenant's argv[0] and the path it
+// resolved to, so its text is cut to execFailureLogCap bytes and quoted by
+// image.QuoteBounded (which marks a cut with "..."): one megabyte-long argv[0]
+// is one bounded Warn line, not megabytes of daemon log.
+func (r *Runtime) execFailure(p *pod, container string, code codes.Code, sentence string, err error) error {
+	r.log.Warn("exec failed", "pod", p.box.GetPodId(), "container", container,
+		"err", image.QuoteBounded(err.Error(), execFailureLogCap))
+	return status.Error(code, sentence)
+}
+
+// execFailureLogCap bounds the error text execFailure logs. It is a few KB, not
+// the reply's cap: the log line is the operator's only copy of the host paths,
+// so it keeps room for the rootfs and the resolved path of a sane argv[0].
+const execFailureLogCap = 4096
+
+// quoteArgv0 quotes the tenant's argv[0] for an exec failure reply, cut to
+// maxWaitingMessageBytes (the cap the start path's boundedFailureMessage puts on
+// a reply-bound string) by image.QuoteBounded, so a megabyte-long argv[0] cannot
+// make a megabyte-long reply.
+func quoteArgv0(argv0 string) string {
+	return image.QuoteBounded(argv0, maxWaitingMessageBytes)
+}
+
+// execSandboxSentence is the reply for an exec whose command could not be
+// confined: its container's profile or the backend's wrap failed. argv0 is
+// argv[0] as the client sent it, never the resolved host path.
+func execSandboxSentence(argv0 string) string {
+	return fmt.Sprintf("exec: %s could not be sandboxed; the daemon log has the cause", quoteArgv0(argv0))
+}
+
+// execPrepareSentence is the reply for an exec whose session could not be set
+// up after its command was sandboxed: its environment or its launch payload.
+func execPrepareSentence(argv0 string) string {
+	return fmt.Sprintf("exec of %s could not be prepared; the daemon log has the cause", quoteArgv0(argv0))
 }
 
 // resolveImageExecPath resolves an exec session's absolute argv[0] in the pod
