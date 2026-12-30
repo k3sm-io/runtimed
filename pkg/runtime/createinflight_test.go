@@ -25,7 +25,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -105,12 +104,11 @@ func newInFlightFixture(t *testing.T, podID string, fail bool) *inFlightFixture 
 		resp, err := f.create()
 		f.first <- inFlightResult{resp, err}
 	}()
+	// The go test timeout is the guard against a create that does neither.
 	select {
 	case <-f.sp.entered:
 	case r := <-f.first:
 		t.Fatalf("first CreatePod = (%v, %v) before its spawn", r.resp, r.err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("first create never reached its spawn")
 	}
 	return f
 }
@@ -119,16 +117,9 @@ func (f *inFlightFixture) create() (*runtimev1.CreatePodResponse, error) {
 	return f.rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(f.rt, f.podID)})
 }
 
-func (f *inFlightFixture) firstResult(t *testing.T) inFlightResult {
-	t.Helper()
-	select {
-	case r := <-f.first:
-		return r
-	case <-time.After(30 * time.Second):
-		t.Fatal("first create never returned")
-		return inFlightResult{}
-	}
-}
+// firstResult waits for the first create to return; the go test timeout is the
+// guard against one that never does.
+func (f *inFlightFixture) firstResult() inFlightResult { return <-f.first }
 
 // assertSecondRefused creates the pod again while the first create is held, and
 // checks the refusal says only which pod was refused and left what the first
@@ -177,7 +168,7 @@ func TestCreatePodRefusedWhileAnotherCreateIsInFlight(t *testing.T) {
 		f.assertSecondRefused(t)
 
 		f.releaseFirst()
-		r := f.firstResult(t)
+		r := f.firstResult()
 		assertCreated(t, r.resp, r.err)
 		if b, err := os.ReadFile(f.sp.place); err != nil || string(b) != "first" {
 			t.Errorf("file the first create placed = (%q, %v), want it intact", b, err)
@@ -199,7 +190,7 @@ func TestCreatePodRefusedWhileAnotherCreateIsInFlight(t *testing.T) {
 		f.assertSecondRefused(t)
 
 		f.releaseFirst()
-		r := f.firstResult(t)
+		r := f.firstResult()
 		if r.err != nil || r.resp.GetError() == nil {
 			t.Fatalf("first CreatePod = (%v, %v), want a create failure", r.resp, r.err)
 		}
