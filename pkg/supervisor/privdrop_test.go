@@ -682,6 +682,58 @@ func TestChownForFSGroup(t *testing.T) {
 	}
 }
 
+// TestChownForFSGroupSkipsHardLinkedFiles pins, through the exported entry
+// point and its production bounds, that an inode with a name outside root is
+// never changed, whether the tree holds one of its names or several, while the
+// ordinary file beside it is still converted. The mode change (0600 to 0660)
+// shows a followed link even where the test process has only one group.
+func TestChownForFSGroupSkipsHardLinkedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		inTree []string // names in the tree linked to the outside file
+	}{
+		{"one in-tree name", []string{"linked"}},
+		{"two in-tree names", []string{"linked", "sub/linked2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			podsRoot := t.TempDir()
+			root := filepath.Join(podsRoot, "pod-a", "rootfs")
+			if err := os.MkdirAll(filepath.Join(root, "sub"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			outside := outsideFile(t)
+			for _, n := range tc.inTree {
+				if err := os.Link(outside, filepath.Join(root, n)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ordinary := filepath.Join(root, "ordinary")
+			if err := os.WriteFile(ordinary, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			gid := fsGroupTestGid(t, outside)
+			before := entryOf(t, outside)
+
+			rep, err := ChownForFSGroup(context.Background(), podsRoot, root, gid, testOwners, []int{gid})
+			if err != nil {
+				t.Fatalf("ChownForFSGroup: %v", err)
+			}
+
+			if got := entryOf(t, outside); got != before {
+				t.Errorf("the outside file changed through its hard link: %+v -> %+v", before, got)
+			}
+			if rep.MultiLink != len(tc.inTree) {
+				t.Errorf("report = %+v, want %d hard-linked names skipped", rep, len(tc.inTree))
+			}
+			// The control: the walk did run, on the file with one link.
+			got := entryOf(t, ordinary)
+			if got.Mode&0o777 != 0o660 || int(got.Gid) != gid {
+				t.Errorf("ordinary file = mode %o gid %d, want mode 660 gid %d", got.Mode&0o777, got.Gid, gid)
+			}
+		})
+	}
+}
+
 // TestChownForFSGroupRejectsRootGid rejects a non-positive fsGroup (0 = wheel is
 // never a valid target; negative is a bug).
 func TestChownForFSGroupRejectsRootGid(t *testing.T) {
