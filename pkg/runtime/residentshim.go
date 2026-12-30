@@ -314,10 +314,13 @@ const execSessionGrace = 2 * time.Second
 //
 // The session is listed on its pod while it runs, so a DeletePod that arrives
 // first ends it too (endExecSessions).
-func (r *Runtime) endSessionWithStream(p *pod, sc shimv1.ContainerShim_ExecClient) func() {
+//
+// started reports whether the shim named the session: false means it ended
+// before its command ran.
+func (r *Runtime) endSessionWithStream(p *pod, sc shimv1.ContainerShim_ExecClient) (end func(), started bool) {
 	pid, start, ok := supervisor.SessionIdentity(sc)
 	if !ok {
-		return func() {}
+		return func() {}, false
 	}
 	s := execSession{pid: pid, start: start}
 	p.mu.Lock()
@@ -331,7 +334,7 @@ func (r *Runtime) endSessionWithStream(p *pod, sc shimv1.ContainerShim_ExecClien
 		delete(p.execSessions, s)
 		p.mu.Unlock()
 		go supervisor.EndExecSession(pid, start, r.procStart, r.signalGroup, execSessionGrace)
-	}
+	}, true
 }
 
 // endExecSessions ends every exec session still listed on p (DeletePod), each
@@ -362,19 +365,40 @@ func (r *Runtime) endExecSessions(p *pod) {
 // is handed to the shim, the master stays here, and the session's bytes and
 // resizes move between the client and the master directly while the shim stream
 // carries the exit.
-func (r *Runtime) execViaShim(stream runtimev1.Runtime_ExecServer, p *pod, conn *supervisor.ShimConn, cp *containerProc, first *runtimev1.ExecRequest) error {
+//
+// A shim error names host paths (the shim's socket, the exec-shim binary), so
+// every failure goes through execFailure: the client reads a fixed sentence
+// about argv0, the command name it sent (first carries the resolved one), and
+// the daemon log has the cause.
+func (r *Runtime) execViaShim(stream runtimev1.Runtime_ExecServer, p *pod, conn *supervisor.ShimConn, cp *containerProc, first *runtimev1.ExecRequest, argv0 string) error {
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	req := cloneExecRequest(first, cp.name)
+	unprepared := func(code codes.Code, err error) error {
+		return r.execFailure(p, cp.name, code, execPrepareSentence(argv0), err)
+	}
+	// ended is the failure of a shim stream that closed with no exit frame.
+	ended := func(started bool, err error) error {
+		if cerr := stream.Context().Err(); cerr != nil {
+			// The client left; the shim did not fail.
+			return status.FromContextError(cerr).Err()
+		}
+		err = fmt.Errorf("the shim ended the session: %w", err)
+		if !started {
+			return unprepared(codes.Unavailable, err)
+		}
+		return r.execFailure(p, cp.name, codes.Unavailable, execLostSentence(argv0), err)
+	}
 	if !first.GetTty() {
 		sc, err := conn.Exec(ctx)
 		if err != nil {
-			return status.Errorf(codes.Unavailable, "exec: reach the container's shim: %v", err)
+			return unprepared(codes.Unavailable, fmt.Errorf("reach the container's shim: %w", err))
 		}
 		if err := sc.Send(req); err != nil {
-			return status.Errorf(codes.Unavailable, "exec: %v", err)
+			return unprepared(codes.Unavailable, fmt.Errorf("send the exec request to the shim: %w", err))
 		}
-		defer r.endSessionWithStream(p, sc)()
+		end, started := r.endSessionWithStream(p, sc)
+		defer end()
 		go func() {
 			for {
 				in, err := stream.Recv()
@@ -390,8 +414,9 @@ func (r *Runtime) execViaShim(stream runtimev1.Runtime_ExecServer, p *pod, conn 
 		for {
 			resp, err := sc.Recv()
 			if err != nil {
-				return status.Errorf(codes.Unavailable, "exec: the shim ended the session: %v", err)
+				return ended(started, err)
 			}
+			started = true // output proves it, whatever the header said
 			if err := stream.Send(resp); err != nil {
 				return err
 			}
@@ -403,18 +428,19 @@ func (r *Runtime) execViaShim(stream runtimev1.Runtime_ExecServer, p *pod, conn 
 
 	master, slave, err := execsession.OpenPTY()
 	if err != nil {
-		return status.Errorf(codes.Internal, "exec: allocate tty: %v", err)
+		return unprepared(codes.Internal, fmt.Errorf("allocate tty: %w", err))
 	}
 	defer func() { _ = master.Close() }()
 	sc, err := conn.ExecTTY(ctx, slave)
 	_ = slave.Close() // the shim holds its own copy now
 	if err != nil {
-		return status.Errorf(codes.Unavailable, "exec: reach the container's shim: %v", err)
+		return unprepared(codes.Unavailable, fmt.Errorf("reach the container's shim: %w", err))
 	}
 	if err := sc.Send(req); err != nil {
-		return status.Errorf(codes.Unavailable, "exec: %v", err)
+		return unprepared(codes.Unavailable, fmt.Errorf("send the exec request to the shim: %w", err))
 	}
-	defer r.endSessionWithStream(p, sc)()
+	end, started := r.endSessionWithStream(p, sc)
+	defer end()
 	var sendMu sync.Mutex
 	send := func(resp *runtimev1.ExecResponse) error {
 		sendMu.Lock()
@@ -446,7 +472,7 @@ func (r *Runtime) execViaShim(stream runtimev1.Runtime_ExecServer, p *pod, conn 
 	for {
 		resp, err := sc.Recv()
 		if errors.Is(err, io.EOF) || err != nil {
-			return status.Errorf(codes.Unavailable, "exec: the shim ended the session: %v", err)
+			return ended(started, err)
 		}
 		if resp.GetExit() == nil {
 			continue

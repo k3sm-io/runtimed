@@ -112,7 +112,7 @@ func (r *Runtime) Exec(stream runtimev1.Runtime_ExecServer) error {
 	r.ensurePodUserDirLinks(p.box)
 	if cp.proc != nil {
 		if conn := cp.proc.Shim(); conn != nil {
-			return r.execViaShim(stream, p, conn, cp, first)
+			return r.execViaShim(stream, p, conn, cp, first, sentArgv0)
 		}
 	}
 
@@ -426,6 +426,13 @@ func execSandboxSentence(argv0 string) string {
 // up after its command was sandboxed: its environment or its launch payload.
 func execPrepareSentence(argv0 string) string {
 	return fmt.Sprintf("exec of %s could not be prepared; the daemon log has the cause", quoteArgv0(argv0))
+}
+
+// execLostSentence is the reply for an exec whose session started and whose
+// resident shim then stopped answering for it before it reported an exit.
+// argv0 is the client's own.
+func execLostSentence(argv0 string) string {
+	return fmt.Sprintf("exec of %s ended before its exit status was reported; the daemon log has the cause", quoteArgv0(argv0))
 }
 
 // resolveImageExecPath resolves an exec session's absolute argv[0] in the pod
