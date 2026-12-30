@@ -373,7 +373,7 @@ func TestLoadEffectiveRefusesAnUnsafeUserFile(t *testing.T) {
 // caseSensitiveFS is fakeFS on a case-sensitive volume.
 type caseSensitiveFS struct{ fakeFS }
 
-func (caseSensitiveFS) foldsCase(string) bool { return false }
+func (caseSensitiveFS) FoldsCase(string) bool { return false }
 
 // TestCaseSensitiveVolumeIsRefused pins that a share on a case-sensitive
 // volume is refused: Seatbelt matches the granted path without regard to

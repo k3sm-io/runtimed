@@ -160,6 +160,8 @@ func TestRetainedReapRecordKeepsTheLeaderStart(t *testing.T) {
 			{"a record that does not parse", "{", 777, 777},
 			{"a record without a leader start", `{"podId":"pod-retain","container":"main","pgid":4242,"startUnixNano":0}`, 777, 777},
 			{"a record with a leader start", `{"podId":"pod-retain","container":"main","pgid":4242,"startUnixNano":555}`, 777, 555},
+			{"a record naming another container", `{"podId":"pod-retain","container":"other","pgid":4242,"startUnixNano":555}`, 777, 555},
+			{"a record naming no pod", `{"container":"main","pgid":4242,"startUnixNano":555}`, 777, 555},
 			{"no record and no known start", "", 0, 0},
 		}
 		for _, tc := range cases {

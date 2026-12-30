@@ -24,6 +24,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -85,10 +87,18 @@ func (e *podCreateInFlightError) GRPCStatus() *status.Status {
 // docs/runbook-leaked-process-groups.md).
 //
 // FAIL CLOSED per pod id: a record directory for this id that exists but
-// cannot be read, a record file in it that cannot be read, a recorded group
-// that cannot be inspected, or a live leader under a record with no leader
-// identity refuses too. A group with no record is invisible to this check by
-// construction.
+// cannot be read or holds anything the daemon does not write there
+// (readPodReapRecordsIn), a recorded group that cannot be inspected, or a live
+// leader under a record with no leader identity refuses too.
+//
+// A group with no record is invisible to this check by construction. Two
+// windows leave a recorded group in that state:
+//   - the startup reap and DeletePod remove a group's record once the group is
+//     signalled, without checking that it is empty, so a create can run beside
+//     processes that are still exiting;
+//   - the startup reap drops a record with no leader start unsignalled, because
+//     it can never prove the group is the pod's (startupPodReapDecision), and a
+//     group that is still alive then runs on with no record.
 //
 // The returned error carries the pod id and this sentinel only. A caller may
 // publish it in the pod's status, which anyone holding pods/get can read, so
@@ -124,7 +134,7 @@ func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
 	if err != nil {
 		return fmt.Errorf("create pod %s: reap record dir: %w", podID, err)
 	}
-	records, err := r.readPodReapRecordsIn(dir)
+	records, err := r.readPodReapRecordsIn(podID, dir)
 	if err != nil {
 		r.log.Warn("not creating a pod whose process-group records cannot be read: a recorded group may still be alive",
 			"pod", podID, "recordDir", dir, "err", err)
@@ -151,15 +161,57 @@ func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
 // for thousands of survivors.
 const maxPodReapRecordBytes = 1 << 20
 
-// readPodReapRecordFile reads one reap record file. It refuses anything but a
-// regular file of at most maxPodReapRecordBytes: a symlink in the final
-// component is not followed, a FIFO cannot block the open, and the type is
-// checked on the open descriptor.
-func readPodReapRecordFile(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
+// maxPodReapDirEntries bounds how many entries the create guard accepts in one
+// pod's reap record directory, of any kind. The daemon keeps one record for
+// each running container, and one for each stopped container whose tree left
+// survivors or whose process group was not seen empty at its exit, until
+// DeletePod or the next startup reap retires it. That is far fewer than this in
+// practice, so a directory over it is not one the guard can judge.
+const maxPodReapDirEntries = 256
+
+// openPodReapDir opens dir, one pod's reap record directory. It refuses
+// anything but a directory: a symlink in the final component is not followed.
+func openPodReapDir(dir string) (*os.File, error) {
+	return os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+}
+
+// readPodReapDirEntries lists the opened reap record directory d. More than
+// maxPodReapDirEntries entries is an error, and no more than one past that is
+// ever read.
+func readPodReapDirEntries(d *os.File) ([]fs.DirEntry, error) {
+	var entries []fs.DirEntry
+	for len(entries) <= maxPodReapDirEntries {
+		batch, err := d.ReadDir(maxPodReapDirEntries + 1 - len(entries))
+		entries = append(entries, batch...)
+		if errors.Is(err, io.EOF) {
+			return entries, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
+	return nil, fmt.Errorf("more than %d entries", maxPodReapDirEntries)
+}
+
+// readPodReapRecordFile reads the reap record file name in the opened
+// directory d, so the file comes from the directory that was checked. It
+// refuses anything but a regular file of at most maxPodReapRecordBytes: a
+// symlink is not followed, a FIFO cannot block the open, and the type is
+// checked on the open descriptor. name must be a single path component.
+func readPodReapRecordFile(d *os.File, name string) ([]byte, error) {
+	path := filepath.Join(d.Name(), name)
+	var fd int
+	for {
+		var err error
+		fd, err = unix.Openat(int(d.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EINTR) {
+			return nil, &fs.PathError{Op: "openat", Path: path, Err: err}
+		}
+	}
+	f := os.NewFile(uintptr(fd), path)
 	defer func() { _ = f.Close() }() // read only: nothing to lose on close
 	st, err := f.Stat()
 	if err != nil {
@@ -178,34 +230,72 @@ func readPodReapRecordFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// readPodReapRecordsIn returns the well-formed reap records in dir, one pod's
-// reap record directory (podReapDir). A missing directory is no record. A
-// directory, or a record file in it, that exists but cannot be read
-// (readPodReapRecordFile) is an error: the caller treats it as a doubt. A file
-// that does not parse, or names a pgid <= 1, identifies no group and is skipped
-// (the startup reap quarantines it).
-func (r *Runtime) readPodReapRecordsIn(dir string) ([]podProcRecord, error) {
+// checkPodReapRecordIdentity returns an error when rec, read from the file name
+// in podID's reap record directory, names a pgid <= 1, another group than its
+// file name does, or another pod. A record that names no pod is accepted: the
+// directory says whose it is. The error leaves the other pod's id out, because
+// the file is untrusted and the id may be of any length.
+func checkPodReapRecordIdentity(rec podProcRecord, podID, name string) error {
+	if rec.Pgid <= 1 || name != strconv.Itoa(rec.Pgid)+".json" {
+		return fmt.Errorf("reap record %q names process group %d", name, rec.Pgid)
+	}
+	if rec.PodID != "" && rec.PodID != podID {
+		return fmt.Errorf("reap record %q names another pod", name)
+	}
+	return nil
+}
+
+// readPodReapRecordsIn returns the reap records in dir, podID's reap record
+// directory (podReapDir). A missing directory is no record. The files are read
+// as untrusted input, and everything the daemon does not itself write there is
+// an error, which the caller treats as a doubt:
+//   - a directory that cannot be read, is not a directory (openPodReapDir) or
+//     holds too many entries (readPodReapDirEntries);
+//   - an entry that is neither a record nor the regular tmp file of an
+//     interrupted write, which is skipped;
+//   - a record file that cannot be read (readPodReapRecordFile), does not
+//     parse, or names a pgid <= 1, another group than its file name does or
+//     another pod (checkPodReapRecordIdentity). It cannot say which group to
+//     check. The next startup reap removes one that does not parse or names a
+//     pgid <= 1. No startup reap removes one that names another group or pod.
+//
+// A field this build does not know is not an error: a newer build may have
+// written the record.
+func (r *Runtime) readPodReapRecordsIn(podID, dir string) ([]podProcRecord, error) {
 	r.reapStoreMu.Lock()
 	defer r.reapStoreMu.Unlock()
-	entries, err := os.ReadDir(dir)
+	d, err := openPodReapDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("open reap record dir: %w", err)
+	}
+	defer func() { _ = d.Close() }() // read only: nothing to lose on close
+	entries, err := readPodReapDirEntries(d)
 	if err != nil {
 		return nil, fmt.Errorf("read reap record dir: %w", err)
 	}
 	var records []podProcRecord
 	for _, e := range entries {
-		if e.IsDir() || !isPodReapRecordName(e.Name()) {
-			continue
+		name := e.Name()
+		if !isPodReapRecordName(name) {
+			// Writers hold reapStoreMu, so a tmp file here is debris.
+			if e.Type().IsRegular() && strings.HasSuffix(name, podReapTmpSuffix) {
+				continue
+			}
+			return nil, fmt.Errorf("unrecognised entry %q in the reap record dir", name)
 		}
-		data, err := readPodReapRecordFile(filepath.Join(dir, e.Name()))
+		data, err := readPodReapRecordFile(d, name)
 		if err != nil {
-			return nil, fmt.Errorf("read reap record %s: %w", e.Name(), err)
+			return nil, fmt.Errorf("read reap record %q: %w", name, err)
 		}
 		var rec podProcRecord
-		if err := json.Unmarshal(data, &rec); err != nil || rec.Pgid <= 1 {
-			continue
+		if err := json.Unmarshal(data, &rec); err != nil {
+			return nil, fmt.Errorf("parse reap record %q: %w", name, err)
+		}
+		if err := checkPodReapRecordIdentity(rec, podID, name); err != nil {
+			return nil, err
 		}
 		records = append(records, rec)
 	}
