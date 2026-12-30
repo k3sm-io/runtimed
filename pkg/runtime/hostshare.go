@@ -21,6 +21,7 @@ import (
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	"k3sm.io/runtimed/pkg/hostshare"
+	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/sandbox"
 )
 
@@ -42,17 +43,24 @@ import (
 // longer passes its delegation's checks) is logged at Warn on each create
 // that reads it.
 //
-// A volume the shares do not admit is hostshare.ErrNotShared, worded from the
-// spec. A file that cannot be loaded is the node's fault: a hostFaultError,
-// whose text names the file, its owner and its entries for the daemon log only.
+// A volume the shares do not admit is hostshare.ErrNotShared, worded for the
+// pod's owner: one text for every path that is not in a share, so it does not
+// say what exists there. What the text leaves out (hostshare.RefusalDetail) is
+// logged here and goes nowhere else. A file that cannot be loaded is the node's
+// fault: a hostFaultError, whose text names the file, its owner and its entries
+// for the daemon log only.
 func (r *Runtime) hostShares(box *runtimev1.PodBox) ([]sandbox.HostShare, error) {
 	if !mountsHostPath(box) {
 		return nil, nil
 	}
 	var eff hostshare.Effective
 	if r.cfg.HostSharesFile != "" {
+		load := r.loadShares
+		if load == nil {
+			load = hostshare.LoadEffective
+		}
 		var err error
-		if eff, err = hostshare.LoadEffective(r.cfg.HostSharesFile); err != nil {
+		if eff, err = load(r.cfg.HostSharesFile); err != nil {
 			return nil, &hostFaultError{err: fmt.Errorf("read host shares from %s: %w", r.cfg.HostSharesFile, err)}
 		}
 	}
@@ -65,8 +73,19 @@ func (r *Runtime) hostShares(box *runtimev1.PodBox) ([]sandbox.HostShare, error)
 	}
 	// The namespace is the request's: this daemon cannot see the cluster,
 	// and a share line naming namespaces admits only a box in one of them.
-	grants, err := hostshare.Authorize(eff.Entries, box.GetNamespace(), box)
+	var grants []hostshare.Grant
+	var err error
+	if r.shareFiles != nil {
+		grants, err = hostshare.AuthorizeFiles(eff.Entries, box.GetNamespace(), box, r.shareFiles)
+	} else {
+		grants, err = hostshare.Authorize(eff.Entries, box.GetNamespace(), box)
+	}
 	if err != nil {
+		if detail := hostshare.RefusalDetail(err); detail != "" {
+			// Bounded: the path in it is the request's.
+			r.log.Warn("host share refused", "pod", box.GetPodId(), "namespace", box.GetNamespace(),
+				"name", box.GetName(), "detail", image.QuoteBounded(detail, maxReplyMessageBytes))
+		}
 		return nil, err
 	}
 	out := make([]sandbox.HostShare, 0, len(grants))
