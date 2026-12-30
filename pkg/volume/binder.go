@@ -18,12 +18,17 @@ package volume
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+
+	"golang.org/x/sys/unix"
 
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/pathsafe"
@@ -50,14 +55,21 @@ type TemplateResolver interface {
 // local-path class (its BasePath is the storage root), a Cloner used only to seed
 // from a template, an optional TemplateResolver, and a logger.
 //
-// A Binder is safe for concurrent use: it owns no mutable state (os.MkdirAll and
-// the seed clone are idempotent, and distinct pods bind distinct dirs; two pods
-// sharing one (ns,claim) RWX volume share the dir by design).
+// A Binder is safe for concurrent use: os.MkdirAll is idempotent, distinct claims
+// bind distinct dirs, and seedMu serializes template seeds, because two pods
+// sharing one (ns,claim) RWX volume share the dir by design and must not seed it
+// twice. seedMu is in-process only; a dir created outside it during a seed is
+// handled at seed's final rename, which never replaces what it finds.
 type Binder struct {
 	class    storagev1.LocalPathClass
 	cloner   image.Cloner
 	template TemplateResolver
 	log      *slog.Logger
+	seedMu   sync.Mutex
+
+	// copyTree copies a seed template into the staging dir. It is
+	// image.MaterializeTree; a test wraps it to act in the middle of a seed.
+	copyTree func(c image.Cloner, src, dst string) (int, error)
 }
 
 // Binding is one PVC bound for a pod.
@@ -111,6 +123,9 @@ func NewBinder(class storagev1.LocalPathClass, cloner image.Cloner, template Tem
 		cloner:   cloner,
 		template: template,
 		log:      log,
+		copyTree: func(c image.Cloner, src, dst string) (int, error) {
+			return image.MaterializeTree(c, src, dst)
+		},
 	}
 }
 
@@ -273,15 +288,7 @@ func (b *Binder) materialize(ctx context.Context, namespace, claimName, dataDir 
 			return false, fmt.Errorf("resolve seed template for %s/%s: %w", namespace, claimName, terr)
 		}
 		if ok {
-			if err := os.MkdirAll(dataDir, 0o755); err != nil {
-				return false, fmt.Errorf("create pv dir %s: %w", dataDir, err)
-			}
-			if _, err := image.MaterializeTree(b.cloner, src, dataDir); err != nil {
-				return false, fmt.Errorf("seed pv %s/%s from %s: %w", namespace, claimName, src, err)
-			}
-			b.log.Info("seeded persistent volume from template",
-				"namespace", namespace, "claim", claimName, "template", src, "dir", dataDir)
-			return true, nil
+			return b.seed(namespace, claimName, src, dataDir)
 		}
 	}
 
@@ -290,6 +297,152 @@ func (b *Binder) materialize(ctx context.Context, namespace, claimName, dataDir 
 	}
 	b.log.Info("created empty persistent volume", "namespace", namespace, "claim", claimName, "dir", dataDir)
 	return false, nil
+}
+
+// stagingRemoveBounds bounds the removal of a staging dir. Unlock is set because
+// a clone carries its source's mode and file flags, so a template may hold
+// directories and files that are read-only or immutable.
+var stagingRemoveBounds = pathsafe.TreeBounds{Depth: 1024, Unlock: true}
+
+// seed creates dataDir as a whole copy of the template src, or not at all. src
+// must be a directory; anything else, a link to one included, is ErrInvalid.
+//
+// A tree copy is not all-or-nothing, and a dataDir that exists is reused without
+// re-seeding, so a copy straight into dataDir that failed partway would be
+// reported as a bound volume on the retry. The tree is copied into a staging dir
+// beside dataDir instead, and renamed onto it only once complete. The staging
+// name is fixed per claim: one left by a crash is removed before the copy.
+//
+// A dataDir that another creator makes during the copy is reused (seeded is
+// false) and left untouched, even when it is empty: a pod may already hold it.
+//
+// The staging dir is removed, created and renamed relative to a descriptor for
+// dataDir's parent (openClaimParent), never through a link. The copy itself
+// addresses the staging dir by path. That is safe because no pod can write the
+// parent: a pod is granted its claim's dataDir, never a directory above it.
+func (b *Binder) seed(namespace, claimName, src, dataDir string) (seeded bool, err error) {
+	b.seedMu.Lock()
+	defer b.seedMu.Unlock()
+
+	parent, err := b.openClaimParent(dataDir)
+	if err != nil {
+		return false, fmt.Errorf("open parent of pv dir %s: %w", dataDir, err)
+	}
+	defer unix.Close(parent)
+
+	leaf := filepath.Base(dataDir)
+	exists, err := claimDirAt(parent, leaf)
+	if err != nil {
+		return false, fmt.Errorf("inspect pv dir %s: %w", dataDir, err)
+	}
+	if exists {
+		return false, nil // a concurrent bind of the same claim created it first
+	}
+
+	name := stagingName(leaf)
+	staging := filepath.Join(filepath.Dir(dataDir), name)
+	if err := pathsafe.RemoveTreeAt(parent, name, stagingRemoveBounds); err != nil {
+		return false, fmt.Errorf("remove stale pv staging dir %s: %w", staging, err)
+	}
+	if err := checkTemplateRoot(src); err != nil {
+		return false, fmt.Errorf("seed pv %s/%s: %w", namespace, claimName, err)
+	}
+	if err := unix.Mkdirat(parent, name, 0o755); err != nil {
+		return false, fmt.Errorf("create pv staging dir %s: %w", staging, err)
+	}
+	defer func() {
+		if seeded {
+			return // renamed into place
+		}
+		rmErr := pathsafe.RemoveTreeAt(parent, name, stagingRemoveBounds)
+		if rmErr == nil {
+			return
+		}
+		if err != nil {
+			err = errors.Join(err, fmt.Errorf("remove pv staging dir %s: %w", staging, rmErr))
+			return
+		}
+		// Another creator's dir is being reused, so the bind must not fail.
+		b.log.Warn("remove leftover pv staging dir", "dir", staging, "error", rmErr)
+	}()
+
+	if _, err := b.copyTree(b.cloner, src, staging); err != nil {
+		return false, fmt.Errorf("seed pv %s/%s from %s: %w", namespace, claimName, src, err)
+	}
+	if err := renameExclusive(parent, name, leaf); err != nil {
+		exists, serr := claimDirAt(parent, leaf)
+		if exists {
+			return false, nil // another creator won: reuse its dir, never re-seed
+		}
+		return false, fmt.Errorf("move seeded pv into place at %s: %w", dataDir, errors.Join(err, serr))
+	}
+	b.log.Info("seeded persistent volume from template",
+		"namespace", namespace, "claim", claimName, "template", src, "dir", dataDir)
+	return true, nil
+}
+
+// checkTemplateRoot returns ErrInvalid unless src is a directory itself, not a
+// link to one: a seeded volume is never re-seeded, so a template the copy cannot
+// walk must fail the bind rather than leave an empty volume behind.
+func checkTemplateRoot(src string) error {
+	if src == "" {
+		return fmt.Errorf("%w: empty seed template path", ErrInvalid)
+	}
+	// Clean drops a trailing slash, which would make lstat follow a link.
+	info, err := os.Lstat(filepath.Clean(src))
+	if err != nil {
+		return fmt.Errorf("%w: seed template: %w", ErrInvalid, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: seed template %s is not a directory (%s)", ErrInvalid, src, info.Mode().Type())
+	}
+	return nil
+}
+
+// openClaimParent opens the directory that holds dataDir, creating it when it is
+// missing, and returns its descriptor for the caller to close. The storage root
+// is the daemon's own configuration and is opened by path; every component below
+// it is opened relative to the one above and refused when it is a link.
+func (b *Binder) openClaimParent(dataDir string) (int, error) {
+	base := b.class.BasePath
+	rel, err := filepath.Rel(base, filepath.Dir(dataDir))
+	if err != nil {
+		return -1, err
+	}
+	if err := os.MkdirAll(base, 0o755); err != nil {
+		return -1, err
+	}
+	root, err := os.Open(base)
+	if err != nil {
+		return -1, err
+	}
+	defer root.Close()
+	return pathsafe.OpenDirFrom(int(root.Fd()), base, rel, true, 0o755)
+}
+
+// claimDirAt reports whether name in the open directory dirfd is a directory. A
+// missing name is false; anything else there, a link included, is ErrInvalid.
+func claimDirAt(dirfd int, name string) (bool, error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	if uint32(st.Mode)&unix.S_IFMT != unix.S_IFDIR {
+		return false, fmt.Errorf("%w: %q exists and is not a directory", ErrInvalid, name)
+	}
+	return true, nil
+}
+
+// stagingName is the name, beside the claim dir leaf, that a fresh volume is
+// seeded under. The leading dot keeps it apart from every claim (a claim name
+// starts with an alphanumeric), and the digest keeps it within the file name
+// limit, which a suffix on the longest claim name would pass.
+func stagingName(leaf string) string {
+	sum := sha256.Sum256([]byte(leaf))
+	return ".seeding-" + hex.EncodeToString(sum[:16])
 }
 
 // linkInto creates a symlink at the pod's (rebased) mount path that points to

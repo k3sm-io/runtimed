@@ -61,6 +61,34 @@ limitations under the License.
 // class of binary: xcrun ignores DIRHELPER_USER_DIR_SUFFIX and would
 // otherwise try the shared, denied /var/folders tree.
 //
+// Vision text recognition (VNRecognizeTextRequest) does not work in a pod
+// without allow_gpu, at either recognition level. Measured with
+// hack/spikes/vision-ocr on macOS 27.2.1 and an M1-family Mac:
+//
+//   - The fast level fails at once with "Failed to create CVPixelBuffer". Vision
+//     asks for an IOSurface-backed buffer, and IOSurfaceRootUserClient is opened
+//     only under the Metal grant (metal.go). No model and no Neural Engine call
+//     is involved.
+//   - The accurate level fails after about three seconds, with an error that
+//     carries no message. The system ships its recognition model uncompiled,
+//     E5RT compiles it on first use for the host's Neural Engine, and that
+//     compile needs the com.apple.appleneuralengine service, whose lookup the
+//     profile refuses. Choosing the CPU compute device does not skip the
+//     compile.
+//   - The "sandbox_extension_issue_file failed" lines E5RT prints belong to that
+//     same handoff and are a symptom of it, not its cause: with the call made to
+//     return a token, the compile fails the same way on the refused lookup. The
+//     errno tells the two path forms apart. It is ENOENT for a model cache under
+//     a mount-path HOME, which exists through the path-rebase shim and not for
+//     the kernel, and EPERM for a real path, because no profile grants
+//     file-issue-extension.
+//
+// No profile carries a rule for the Neural Engine
+// (TestPodProfileCarriesNoNeuralEngineGrant), and none is added before it is
+// measured under the generated profile. Whether the Metal grant alone carries
+// the fast level is not measured. Both failures make perform return an error,
+// so a caller can tell "not read" from "no text on the page" and should.
+//
 // The cgo libsandbox SPI is private and deprecated. sandbox_compile_string /
 // sandbox_apply are called by the exec-shim (internal/execshim/execshim_darwin.go);
 // this package only compiles, never applies, through the same SPI resolved by

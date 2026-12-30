@@ -129,6 +129,10 @@ type destDir struct {
 // asserts the file does not carry the com.apple.quarantine xattr. It returns the
 // number of files that were materialized as real APFS clones.
 //
+// srcDir must be a directory: a link to one, or any other file type, fails with
+// ENOTDIR before dstDir is created. The walk does not descend through a linked
+// root, so accepting one would report an empty copy as a success.
+//
 // dstDir itself is the caller's anchor, opened by path, and refused with
 // ErrDestinationLink when it is a link: a pod can write its own rootfs, the
 // directory included. Beneath it no link is followed out of dstDir: every
@@ -177,9 +181,15 @@ func materializeTree(c Cloner, srcDir, dstDir string, mounted []string) (cloned 
 	for _, m := range mounted {
 		shadowable[strings.ToLower(strings.TrimPrefix(filepath.Clean("/"+m), "/"))] = true
 	}
-	srcInfo, err := os.Stat(srcDir)
+	if srcDir != "" {
+		srcDir = filepath.Clean(srcDir) // lstat follows a link spelled with a trailing slash
+	}
+	srcInfo, err := os.Lstat(srcDir)
 	if err != nil {
 		return 0, nil, err
+	}
+	if !srcInfo.IsDir() {
+		return 0, nil, &os.PathError{Op: "materialize", Path: srcDir, Err: syscall.ENOTDIR}
 	}
 	if err := os.MkdirAll(dstDir, srcInfo.Mode().Perm()|0o100); err != nil {
 		return 0, nil, fmt.Errorf("mkdir %s: %w", dstDir, err)
@@ -440,34 +450,15 @@ func openNoFollowAt(dir *os.File, name string) (*os.File, error) {
 }
 
 // byteCopyAt copies src to name inside dir, preserving permission bits. name
-// must not exist; a link at name is refused, never followed.
+// must not exist; a link at name is refused, never followed. A copy that fails
+// leaves no partial file (byteCopyFrom).
 func byteCopyAt(src string, dir *os.File, name string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	var fd int
-	if err := withFD(dir, func(dfd int) error {
-		var oerr error
-		fd, oerr = unix.Openat(dfd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(info.Mode().Perm()))
-		if oerr != nil {
-			return &os.PathError{Op: "openat", Path: name, Err: oerr}
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-	out := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	return byteCopyFrom(in, dir, name)
 }
 
 // byteCopyFile copies src to dst preserving permission bits. dst must not exist.
@@ -477,20 +468,20 @@ func byteCopyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	info, err := in.Stat()
+	parent := filepath.Dir(dst)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	// The create and the removal of a failed copy both go through this one
+	// descriptor, so they act in the same directory whatever parent names later.
+	dir, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	defer dir.Close()
+	return byteCopyFrom(in, dir, filepath.Base(dst))
 }
+
+// copyContent copies a source file's bytes into a new destination. It is
+// io.Copy; a test substitutes a copy that fails partway.
+var copyContent = io.Copy
