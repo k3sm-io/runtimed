@@ -766,7 +766,11 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// get the read-only sub-scope and the PV mount roots get the read/write scope.
 	profile, err := r.compileProfile(box, rootfs, ip, roScope, pvWritePaths, pvReadPaths, viewPaths, exposeLeaves)
 	if err != nil {
-		if errors.Is(err, errInvalidPodBox) {
+		var fault *hostFaultError
+		switch {
+		case errors.As(err, &fault):
+			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP, err
+		case errors.Is(err, errInvalidPodBox):
 			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, err
 		}
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP, err
@@ -960,8 +964,9 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 // (volume.PlanExposures), each granted read+write after the exposures-root
 // deny.
 //
-// An underived data volume is errInvalidPodBox (wrapped); any other failure is
-// the generator's.
+// An underived data volume and a hostPath volume the node does not share are
+// errInvalidPodBox (wrapped); host shares the node cannot load are a
+// hostFaultError; any other failure is the generator's.
 func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roScope mount.ReadOnlyScope, pvWrite, pvRead, views, exposes []string) (string, error) {
 	// The data volume the profile is about to re-allow read+write must be one this
 	// runtime derived for this pod. Checked here, immediately before the
@@ -984,7 +989,12 @@ func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roSco
 	sp.DataVolumePath = rootfs
 
 	shares, err := r.hostShares(box)
-	if err != nil {
+	var fault *hostFaultError
+	switch {
+	case errors.As(err, &fault):
+		// Never errInvalidPodBox, which would publish the file's name and text.
+		return "", fmt.Errorf("pod %s: %w", box.GetPodId(), err)
+	case err != nil:
 		return "", fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
 	}
 

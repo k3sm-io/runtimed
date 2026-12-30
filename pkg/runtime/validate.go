@@ -30,7 +30,10 @@ import (
 // errInvalidPodBox is the sentinel for PodBox validation failures (mapped to
 // codes.InvalidArgument + FailureReason_INVALID_POD_BOX). It is marked
 // tenantText: a refusal of the PodBox is worded for the pod's owner, so the
-// reply and the Waiting message carry its text, not a fixed sentence.
+// reply and the Waiting message carry its text, not a fixed sentence. So wrap in
+// it only text built from the pod's own spec and constants: a fault of the node
+// is a hostFaultError without it, and a refusal whose error names a host path
+// carries a fixed sentence (withClientMessage).
 var errInvalidPodBox = tenantText(errors.New("invalid pod box"))
 
 // validatePodBox checks the minimum a PodBox needs to be instantiable. It returns
@@ -97,8 +100,12 @@ func (r *Runtime) validatePodBox(box *runtimev1.PodBox) (runtimev1.FailureReason
 		return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
 			fmt.Errorf("%w: log_directory is required (the node owns the container log tree and must name it)", errInvalidPodBox)
 	} else if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
-		return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
-			fmt.Errorf("%w: log_directory %q must be an absolute, clean path", errInvalidPodBox, dir)
+		// The node chose the value, not the pod's owner: the reply says which
+		// rule it broke, and the daemon log here has the path.
+		refusal := withClientMessage(fmt.Sprintf("%v: log_directory must be an absolute, clean path", errInvalidPodBox),
+			fmt.Errorf("%w: log_directory %q must be an absolute, clean path", errInvalidPodBox, dir))
+		r.log.Warn("refused pod box log directory", "pod", box.GetPodId(), "err", failureLogText(refusal))
+		return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, refusal
 	}
 	if len(box.GetContainers()) == 0 && len(box.GetInitContainers()) == 0 {
 		return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,

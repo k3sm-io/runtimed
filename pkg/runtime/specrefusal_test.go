@@ -29,6 +29,8 @@ import (
 	"syscall"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+
 	"k3sm.io/runtimed/pkg/hostshare"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/mount"
@@ -666,6 +668,13 @@ func TestExposureGrantsLoadFaultStaysGeneric(t *testing.T) {
 		}
 	}
 	fromFile := func(rt *Runtime) { rt.exposeGrants = nil }
+	// addLate adds a second exposure, "late", to a system account.
+	addLate := func(box *runtimev1.PodBox) {
+		box.Volumes = append(box.Volumes, &runtimev1.Volume{
+			Name: "late", Expose: &runtimev1.ExposeVolumeSource{User: "jane", Uid: 200, ReadWrite: true},
+		})
+		box.Containers[0].VolumeMounts = append(box.Containers[0].VolumeMounts, &runtimev1.VolumeMount{Name: "late", MountPath: "/var/run/late"})
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -751,6 +760,28 @@ func TestExposureGrantsLoadFaultStaysGeneric(t *testing.T) {
 			reason: invalidBox, want: refused + `"jane" is not the account name of a user on this node`,
 			logged: "(uid 200) is not a user account",
 		},
+		{
+			// The decision stops at the first exposure, so the fault of the
+			// second is not what refused the pod.
+			name: "no grant beside a later system account",
+			setup: func(_ *testing.T, rt *Runtime, box *runtimev1.PodBox, _ string) {
+				rt.exposeGrants = func() ([]hostshare.ExposeGrant, error) { return nil, nil }
+				addLate(box)
+			},
+			reason: invalidBox,
+			want: refused + "no exposure grant lets namespace default expose to jane; " +
+				"the node admin adds one with `sudo k3sm expose allow --user jane --namespace default`",
+			logged: "no exposure grant lets namespace default expose to jane",
+		},
+		{
+			name: "system account after an admitted exposure",
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox, _ string) {
+				addLate(box)
+			},
+			reason: invalidBox,
+			want:   strings.Replace(refused, "sockets", "late", 1) + `"jane" is not the account name of a user on this node`,
+			logged: "(uid 200) is not a user account",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := exposeRuntime(t, &recordingACL{}, nil, exposeGrant)
@@ -779,6 +810,148 @@ func TestExposureGrantsLoadFaultStaysGeneric(t *testing.T) {
 				t.Errorf("the daemon log does not name %s:\n%s", file, got)
 			}
 		})
+	}
+}
+
+// TestNodeFaultsAreNeverPublishedAsInvalidPodBox drives CreatePod into each fault
+// of the node met while it decides what the spec asks for. errInvalidPodBox
+// publishes the whole text of what it wraps, so such a fault must not be one: the
+// client reads the fixed sentence alone, and the daemon log has the cause.
+func TestNodeFaultsAreNeverPublishedAsInvalidPodBox(t *testing.T) {
+	writeShares := func(t *testing.T, rt *Runtime, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(rt.cfg.HostSharesFile, []byte("rw /Users/bob/.keys\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Not left to the umask.
+		if err := os.Chmod(rt.cfg.HostSharesFile, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hostPath := func(rt *Runtime) *runtimev1.PodBox {
+		const path = "/Users/dev/Code/app"
+		box := hostBinBox(rt, "pod-node-fault")
+		box.Volumes = []*runtimev1.Volume{{Name: "code", HostPath: &runtimev1.HostPathVolumeSource{Path: path}}}
+		box.Containers[0].VolumeMounts = []*runtimev1.VolumeMount{{Name: "code", MountPath: path}}
+		return box
+	}
+	expose := func(rt *Runtime) *runtimev1.PodBox { return exposeBoxFor(rt, "pod-node-fault") }
+
+	for _, tc := range []struct {
+		name string
+		box  func(rt *Runtime) *runtimev1.PodBox
+		// setup stages the fault. Config.HostSharesFile names an absent file.
+		setup func(t *testing.T, rt *Runtime)
+		// logged is the cause in the daemon log.
+		logged string
+		// noFile is set when the fault is not of Config.HostSharesFile, which
+		// the daemon log otherwise names.
+		noFile bool
+	}{
+		{
+			name:   "host shares writable by others",
+			box:    hostPath,
+			setup:  func(t *testing.T, rt *Runtime) { writeShares(t, rt, 0o666) },
+			logged: "is group- or other-writable",
+		},
+		{
+			name: "host shares of another uid",
+			box:  hostPath,
+			setup: func(t *testing.T, rt *Runtime) {
+				if os.Geteuid() == 0 {
+					t.Skip("running as root: the test's own file is root-owned")
+				}
+				writeShares(t, rt, 0o600)
+			},
+			logged: fmt.Sprintf("owned by uid %d, not 0", os.Geteuid()),
+		},
+		{
+			name: "host shares are a link",
+			box:  hostPath,
+			setup: func(t *testing.T, rt *Runtime) {
+				if err := os.Symlink(t.TempDir(), rt.cfg.HostSharesFile); err != nil {
+					t.Fatal(err)
+				}
+			},
+			logged: hostshare.ErrUnsafeFile.Error(),
+		},
+		{
+			// Only a root-owned file is parsed, and a test cannot make one, so
+			// this reads a system file that is no list of shares.
+			name: "host shares malformed",
+			box:  hostPath,
+			setup: func(t *testing.T, rt *Runtime) {
+				const file = "/etc/shells"
+				if _, err := hostshare.LoadEffective(file); !errors.Is(err, hostshare.ErrInvalidEntry) {
+					t.Skipf("%s is not a root-owned file with a malformed entry here: %v", file, err)
+				}
+				rt.cfg.HostSharesFile = file
+			},
+			logged: hostshare.ErrInvalidEntry.Error(),
+		},
+		{
+			name: "exposure grants writable by others",
+			box:  expose,
+			setup: func(t *testing.T, rt *Runtime) {
+				rt.exposeGrants = nil
+				writeShares(t, rt, 0o666)
+			},
+			logged: "is group- or other-writable",
+		},
+		{
+			name:   "exposures data root not absolute",
+			box:    expose,
+			setup:  func(_ *testing.T, rt *Runtime) { rt.cfg.DataRoot = "node-root/data" },
+			logged: "node-root/data", noFile: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := exposeRuntime(t, &recordingACL{}, nil, exposeGrant)
+			logs := &lockedBuffer{}
+			rt.log = slog.New(slog.NewTextHandler(logs, nil))
+			rt.cfg.HostSharesFile = filepath.Join(t.TempDir(), "node-shares")
+			box := tc.box(rt)
+			tc.setup(t, rt)
+
+			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := resp.GetFailureReason(), runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP; got != want {
+				t.Errorf("failure_reason = %v, want %v", got, want)
+			}
+			if got := codes.Code(resp.GetError().GetCode()); got != codes.Internal {
+				t.Errorf("code = %v, want %v", got, codes.Internal)
+			}
+			if got, want := resp.GetError().GetMessage(), strconv.Quote(stageCreate.sentence()); got != want {
+				t.Errorf("message = %s, want %s", got, want)
+			}
+			got := logs.String()
+			if !strings.Contains(got, tc.logged) {
+				t.Errorf("the daemon log does not say %q:\n%s", tc.logged, got)
+			}
+			if !tc.noFile && !strings.Contains(got, rt.cfg.HostSharesFile) {
+				t.Errorf("the daemon log does not name %s:\n%s", rt.cfg.HostSharesFile, got)
+			}
+		})
+	}
+}
+
+// TestExposureRefusalNamingNoVolumeIsNotPublished pins that a refusal whose text
+// names none of the pod's exposures, so cannot be checked for the uid the node
+// resolved, publishes a constant instead of that text.
+func TestExposureRefusalNamingNoVolumeIsNotPublished(t *testing.T) {
+	box := &runtimev1.PodBox{PodId: "pod-unnamed", Volumes: []*runtimev1.Volume{
+		{Name: "sockets", Expose: &runtimev1.ExposeVolumeSource{User: "jane", Uid: 501}},
+	}}
+	refusal := fmt.Errorf("%w: uid 501 at %s", hostshare.ErrNotExposed, unwrappedMarker)
+	err := exposureRefusal(box, nil, refusal)
+	want := strconv.Quote("invalid pod box: pod pod-unnamed: hostshare: exposure is not admitted; the daemon log has the cause")
+	if got := startErrorReply(stageCreate, err); got != want {
+		t.Errorf("reply = %s, want %s", got, want)
+	}
+	if !errors.Is(err, errInvalidPodBox) || !errors.Is(err, refusal) || !strings.Contains(err.Error(), refusal.Error()) {
+		t.Errorf("err = %v, want errInvalidPodBox with the refusal %v in its text", err, refusal)
 	}
 }
 
@@ -833,6 +1006,13 @@ func TestExposureBindFailurePublishesConstants(t *testing.T) {
 			if tc.exps != nil {
 				if os.Geteuid() == 0 {
 					t.Skip("running as root: the system directories are this uid's own")
+				}
+				// A denied read reads as a fault too, which would pass this row
+				// without the ownership check it is about.
+				for _, dir := range []string{"/", "/usr", "/usr/bin"} {
+					if !isPlainDir(dir) {
+						t.Skipf("%s cannot be read as a directory here, so the ownership check is not reached", dir)
+					}
 				}
 				bound = tc.exps
 			}
