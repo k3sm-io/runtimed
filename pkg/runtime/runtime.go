@@ -596,6 +596,10 @@ type Runtime struct {
 	// the removal ends. CreatePod refuses a pod in it, so no create can build
 	// a dir that removal would then delete.
 	removingDir map[string]bool
+	// deleting names, under mu, the DeletePod teardown in flight per pod id,
+	// from the moment the pod leaves pods until its teardown ends. A DeletePod
+	// that finds its id here waits for that teardown (see podTeardown).
+	deleting map[string]*podTeardown
 
 	// podReapStarted is set, under mu, at the moment the startup pod reap
 	// snapshots the pods it must not touch. AttachPod registers an adopted pod
@@ -1363,6 +1367,7 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		pods:           make(map[string]*pod),
 		creating:       make(map[string]int),
 		removingDir:    make(map[string]bool),
+		deleting:       make(map[string]*podTeardown),
 		codeSignStatus: codeSignStatus,
 		fingerprint:    fingerprint,
 		adoptWaiter:    adoptWaiter,
