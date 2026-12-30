@@ -240,16 +240,43 @@ func pruneSkipReason(r image.PruneReason) runtimev1.PruneSkipReason {
 // could not enumerate, and the operator can act on that (find the pod dir the
 // message names).
 func imageStatusError(err error) error {
-	if errors.Is(err, image.ErrRootsIncomplete) {
-		return status.Error(codes.FailedPrecondition, err.Error())
+	if errors.Is(err, image.ErrRootsIncomplete) || errors.Is(err, image.ErrOperatorReferencesTooLarge) {
+		return status.Error(codes.FailedPrecondition, imageErrorText(err))
 	}
 	if errors.Is(err, image.ErrFreeSpaceUnknown) {
-		return status.Error(codes.Unavailable, err.Error())
+		return status.Error(codes.Unavailable, imageErrorText(err))
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return status.FromContextError(err).Err()
 	}
-	return status.Error(codes.Internal, fmt.Sprint(err))
+	return status.Error(codes.Internal, imageErrorText(err))
+}
+
+// operatorRecordError pairs a refusal of the operator pin record with the fixed
+// sentence a client reads in its place (clientMessageError): the refusal quotes
+// the record, its field names and the decoder's text. Any other error is
+// returned as it is. Whoever read the record logs the refusal itself
+// (image.Cache.ReclaimUnderPressure).
+func operatorRecordError(err error) error {
+	switch {
+	case errors.Is(err, image.ErrOperatorReferencesTooLarge):
+		return withClientMessage("the operator image pin record is over its limits; "+
+			"untag a pin it lists or move the record out of the image store; the daemon log has the cause", err)
+	case errors.Is(err, image.ErrOperatorReferencesUnreadable):
+		return withClientMessage("the operator image pin record cannot be read; the daemon log has the cause", err)
+	}
+	return err
+}
+
+// imageErrorText is the text of an image-store error a client reads: the fixed
+// sentence of one that carries it (clientMessageError, operatorRecordError),
+// the error's own text otherwise.
+func imageErrorText(err error) string {
+	var cm *clientMessageError
+	if errors.As(operatorRecordError(err), &cm) {
+		return cm.message
+	}
+	return err.Error()
 }
 
 // PullImage warms the local store for a reference, through the daemon's OWN
@@ -620,7 +647,8 @@ func pullStatusError(err error) error {
 		// round trip was made, so NOT_FOUND is a fact about this node.
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, image.ErrPullRefusedDiskPressure):
-		return status.Error(codes.ResourceExhausted, err.Error())
+		// The refusal can wrap why the reclaim pass before it refused.
+		return status.Error(codes.ResourceExhausted, imageErrorText(err))
 	case errors.Is(err, image.ErrSizeOverflow), errors.Is(err, image.ErrDeclaredSizeRejected):
 		// The serving registry's manifest declares sizes that wrap or exceed the
 		// volume's capacity: a verdict on the manifest, not on this node's free
@@ -757,7 +785,7 @@ const maxArtifactStatusBytes = 1024
 
 // artifactStatus renders err bounded and ASCII-quoted for a status message.
 func artifactStatus(c codes.Code, err error) error {
-	return status.Error(c, image.QuoteBounded(err.Error(), maxArtifactStatusBytes))
+	return status.Error(c, image.QuoteBounded(imageErrorText(err), maxArtifactStatusBytes))
 }
 
 // ArtifactView returns the read-only view of the recorded artifact
