@@ -582,6 +582,12 @@ func parseDockerSave(open tarball.Opener) (*archiveImage, error) {
 	if err := refuseLayerCount(len(cfg.RootFS.DiffIDs), nil); err != nil {
 		return nil, fmt.Errorf("image config diff_ids: %w", err)
 	}
+	// ggcr indexes one of these lists by a position in the other and panics when
+	// it runs past the end, so unequal lists are refused before Manifest().
+	if len(mf[0].Layers) != len(cfg.RootFS.DiffIDs) {
+		return nil, fmt.Errorf("manifest.json names %d layers but the image config lists %d diff_ids: %w",
+			len(mf[0].Layers), len(cfg.RootFS.DiffIDs), ErrManifestInconsistent)
+	}
 
 	mfst, err := img.Manifest()
 	if err != nil {

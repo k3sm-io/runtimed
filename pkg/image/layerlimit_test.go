@@ -653,8 +653,9 @@ func layerLimitDockerArchive(t *testing.T, n, diffIDs int) []byte {
 }
 
 // TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork: each archive parser
-// refuses an over-limit image itself, having opened the archive only for the
-// documents that carry the count. An exact open count is what fails when the
+// refuses an over-limit image itself, and the docker-save parser one whose two
+// layer lists differ in length, having opened the archive only for the documents
+// that carry the count. An exact open count is what fails when the
 // refusal is left to a later check: the OCI parser would also have read the
 // config, and the docker-save parser every layer.
 func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
@@ -664,18 +665,21 @@ func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
 		archive func(t *testing.T) []byte
 		parse   func(tarball.Opener) (*archiveImage, error)
 		opens   int
+		want    error
 	}{
 		{
 			name:    "oci layout",
 			archive: func(t *testing.T) []byte { return layerLimitOCIArchive(t, over, false) },
 			parse:   parseOCILayout,
 			opens:   2, // index.json, the image manifest
+			want:    ErrTooManyLayers,
 		},
 		{
 			name:    "docker save, manifest.json over the limit",
 			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, over, over) },
 			parse:   parseDockerSave,
 			opens:   1, // manifest.json
+			want:    ErrTooManyLayers,
 		},
 		{
 			// An uncompressed archive's layer list is the config's diff_ids, so
@@ -686,14 +690,29 @@ func TestArchiveParseRefusesOverTheLayerLimitBeforeLayerWork(t *testing.T) {
 			// manifest.json twice, the config, and tarball.Image's one peek at
 			// the first layer to see whether it is compressed.
 			opens: 4,
+			want:  ErrTooManyLayers,
+		},
+		{
+			name:    "docker save, fewer layers than diff_ids",
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 1, 2) },
+			parse:   parseDockerSave,
+			opens:   4, // as above
+			want:    ErrManifestInconsistent,
+		},
+		{
+			name:    "docker save, more layers than diff_ids",
+			archive: func(t *testing.T) []byte { return layerLimitDockerArchive(t, 2, 1) },
+			parse:   parseDockerSave,
+			opens:   4, // as above
+			want:    ErrManifestInconsistent,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			o := &countingOpener{archive: tc.archive(t)}
 			_, err := tc.parse(o.open)
-			if !errors.Is(err, ErrTooManyLayers) {
-				t.Fatalf("parse error = %v, want ErrTooManyLayers", err)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("parse error = %v, want %v", err, tc.want)
 			}
 			if o.opens != tc.opens {
 				t.Errorf("archive opened %d times before the refusal, want %d", o.opens, tc.opens)
