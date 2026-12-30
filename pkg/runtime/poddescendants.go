@@ -168,11 +168,6 @@ func (id podIdentity) classify(probe podPolicyProbe, pid int) podProbeVerdict {
 	return probeMember
 }
 
-// holds reports whether pid's policy is this pod's.
-func (id podIdentity) holds(probe podPolicyProbe, pid int) bool {
-	return id.classify(probe, pid) == probeMember
-}
-
 // podIdentityFor derives podID's identity, or ok=false when it cannot be probed:
 // an id that is not a legal pod id, or a node that is not a real directory.
 func (r *Runtime) podIdentityFor(podID string) (podIdentity, bool) {

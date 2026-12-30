@@ -98,8 +98,8 @@ func TestPodIdentityHolds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probe := fakeProbe(id, map[int]policyAnswer{tc.pid: tc.a})
-			if got := id.holds(probe, tc.pid); got != tc.want {
-				t.Errorf("holds = %v, want %v", got, tc.want)
+			if got := id.classify(probe, tc.pid); (got == probeMember) != tc.want {
+				t.Errorf("classify = %d, want the pod's (probeMember): %v", got, tc.want)
 			}
 		})
 	}
@@ -115,12 +115,12 @@ func TestPodIdentityHolds(t *testing.T) {
 			{anchor: "/x", statCanary: "/y", writeCanary: "/x"},
 			{anchor: "/x", statCanary: "/y", writeCanary: "/y"},
 		} {
-			if bad.holds(probe, 10) {
-				t.Errorf("%+v holds", bad)
+			if got := bad.classify(probe, 10); got == probeMember {
+				t.Errorf("%+v took a process for the pod's", bad)
 			}
 		}
-		if id.holds(nil, 10) {
-			t.Error("a nil probe holds")
+		if got := id.classify(nil, 10); got == probeMember {
+			t.Error("a nil probe took a process for the pod's")
 		}
 	})
 }
