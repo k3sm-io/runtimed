@@ -138,20 +138,20 @@ func byteCopyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	info, err := in.Stat()
+	parent := filepath.Dir(dst)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	// The create and the removal of a failed copy both go through this one
+	// descriptor, so they act in the same directory whatever parent names later.
+	dir, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	defer dir.Close()
+	return byteCopyFrom(in, dir, filepath.Base(dst))
 }
+
+// copyContent copies a source file's bytes into a new destination. It is
+// io.Copy; a test substitutes a copy that fails partway.
+var copyContent = io.Copy
