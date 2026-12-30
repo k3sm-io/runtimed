@@ -51,6 +51,12 @@ It keeps the record and warns instead.
   processes keep running exactly as they were.
 - **Did not remove anything.** Whatever the surviving descendant(s) hold —
   memory, open ports, `lo0` bindings — stays held until someone acts.
+- **Refuses `CreatePod` for that pod id** with the error "a recorded process
+  group of the pod is still alive". The error names the record directory and,
+  unless the records could not be read, the process group and why it counts as
+  alive. The same refusal appears after a delete left survivors, while another
+  create of the same pod is still in progress, and when the pod's records
+  cannot be read. See "If a create is refused" below.
 
 ## Triage
 
@@ -110,6 +116,27 @@ refuses to guess. Cross-check by hand:
 
 If any of these disagree with "this is the pod's own leftover work," treat it
 as pgid reuse and use recovery branch (b).
+
+## If a create is refused
+
+The daemon checks again on every create, so a refusal clears by itself once
+the processes are gone. If it does not clear, go by the reason in the error:
+
+- **`recorded survivors alive`**: the group itself may be empty, but a process
+  of the pod that outlived its container is still running. The record's
+  `survivors` list gives each one's `pid` and `startUnixNano`. Look at it with
+  `ps -o pid,lstart,command -p <pid>`. The next daemon start kills each one
+  that still matches its record. Do not remove the record while one is alive.
+- **The records cannot be read** (the error gives the file error, not a process
+  group): fix the permissions of the record directory so the daemon can read
+  it, then retry.
+- **Any other reason**: run `sudo ps -g <pgid>` with the group id from the
+  error. If it prints members, follow the triage above. Remove the record only
+  when the triage says the group is not the pod's (recovery branch (b)). If it
+  prints nothing, retry the create.
+
+Never remove a record while its group or a survivor is still the pod's. See
+"What NOT to do" below for why.
 
 ## Recovery
 
