@@ -188,9 +188,21 @@ func readCheckedRecord(f *os.File, name string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("read %s: %v", name, unwrapPath(err))
 	}
 	if int64(len(buf)) > limit {
-		return nil, fmt.Errorf("%s exceeds %d bytes", name, limit)
+		return nil, &recordTooLargeError{name: name, limit: limit}
 	}
 	return buf, nil
+}
+
+// recordTooLargeError is readCheckedRecord's refusal of a record past its bound,
+// a type so a caller with a recovery to offer can tell it from other failures.
+type recordTooLargeError struct {
+	name  string
+	limit int64
+}
+
+// Error names the record and its bound, never a host path.
+func (e *recordTooLargeError) Error() string {
+	return fmt.Sprintf("%s exceeds %d bytes", e.name, e.limit)
 }
 
 // readPodRecord reads podID's record through readAnchored below the pods root,

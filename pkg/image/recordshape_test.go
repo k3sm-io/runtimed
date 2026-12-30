@@ -367,6 +367,28 @@ func TestOperatorRecordReadIsBounded(t *testing.T) {
 			wantCause: pathsafe.ErrSymlinkedPath.Error(),
 		},
 		{
+			// Followed, this one reads as an absent record: no images.
+			name: "record is a dangling link",
+			plant: func(t *testing.T, dir string) {
+				if err := os.Symlink("gone.json", filepath.Join(dir, OperatorReferencesName)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCause: syscall.ELOOP.Error(),
+		},
+		{
+			name: "directory is a dangling link",
+			plant: func(t *testing.T, dir string) {
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("gone", dir); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantCause: pathsafe.ErrSymlinkedPath.Error(),
+		},
+		{
 			// Read directly below: a regression that blocks is caught by the go test timeout.
 			name: "fifo",
 			plant: func(t *testing.T, dir string) {
@@ -399,6 +421,9 @@ func TestOperatorRecordReadIsBounded(t *testing.T) {
 				}
 				if !errors.Is(err, ErrRootsIncomplete) || !strings.Contains(err.Error(), tc.wantCause) {
 					t.Errorf("%s = %v, want ErrRootsIncomplete carrying %q", reader, err, tc.wantCause)
+				}
+				if err != nil && strings.Contains(err.Error(), cache.Root()) {
+					t.Errorf("%s = %q, which names a host path", reader, err)
 				}
 			}
 		})
@@ -436,7 +461,7 @@ func TestOperatorRecordWriterRefusesAnOversizedRecord(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := cache.writeOperatorRecord(tc.entries); !errors.Is(err, ErrOperatorReferencesTooLarge) {
+			if err := cache.writeOperatorRecord(tc.entries, operatorLimits); !errors.Is(err, ErrOperatorReferencesTooLarge) {
 				t.Fatalf("writeOperatorRecord = %v, want ErrOperatorReferencesTooLarge", err)
 			}
 			after, err := os.ReadFile(cache.operatorRecordPath())
