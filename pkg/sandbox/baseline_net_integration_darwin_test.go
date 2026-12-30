@@ -61,8 +61,8 @@ const (
 )
 
 // systemProfileMachNames are the global names the vendor's system.sb lists in its
-// look-up rules. The rows over them measure what a look-up of each returns; under
-// the pod profile that outcome is recorded, not expected.
+// look-up rules. The pod profile imports that file and narrows none of them, so a
+// look-up of each must succeed under it.
 var systemProfileMachNames = []string{
 	"com.apple.analyticsd",
 	"com.apple.analyticsd.messagetracer",
@@ -102,10 +102,10 @@ const (
 // and unix sockets, and whether the resident shim serves exec and logs without
 // the network stanza. Each target is tried under the profile, through the real
 // exec-shim, and unconfined as the same user; the pair gives the outcome. The
-// table pins it, except in a baselineRecorded row, which logs the outcome as a
-// measurement and passes whichever it is. Nothing is skipped: an absent or
-// unprobeable target is an outcome of its own, and a missing tool, address or
-// answer fails.
+// table pins it. Nothing is skipped: an absent or unprobeable target is an
+// outcome of its own, and a missing tool, address or answer fails. A row that
+// can assert only its control is informational, and the test's last log line
+// names every such row.
 //
 // Mach probes look a name up and send it nothing. Network probes reach only
 // listeners this test owns, plus a connect with no payload to the two system
@@ -115,17 +115,22 @@ const (
 // (a node has one per pod address) and an IPv4 LAN address.
 func TestClassBaselineReachNet(t *testing.T) {
 	e := newBaselineEnv(t)
+	t.Cleanup(func() { e.logInformational(t) })
 	probe := e.buildBaselineProbe(t, "./testdata/baselineprobe")
 	profile := e.profile(t, false)
 
 	t.Run("mach", func(t *testing.T) {
+		// Allowed here and denied under filtered-denies: the pair ties each
+		// denial to the added lines, on the same base profile.
 		for _, name := range systemProfileMachNames {
-			t.Run(name, func(t *testing.T) { e.measure(t, probe, profile, machProbe(name, baselineRecorded)) })
+			t.Run(name, func(t *testing.T) { e.measure(t, probe, profile, machProbe(name, baselineAllowed)) })
 		}
 		for _, p := range []baselineProbe{
 			// Granted by the network stanza only.
 			machProbe("com.apple.dnssd.service", baselineDenied),
-			// Named by the network stanza.
+			// Named by the network stanza, but no launchd job registers it.
+			// Informational: a name that does not exist shows nothing about
+			// the profile, so only the control's code is asserted.
 			machProbe("com.apple.mDNSResponder", baselineAbsent),
 			// Granted nowhere.
 			machProbe("com.apple.SecurityServer", baselineDenied),
@@ -137,12 +142,16 @@ func TestClassBaselineReachNet(t *testing.T) {
 		}
 		// A bootstrap look-up asks for a global name only. What the control
 		// answers shows why each of these two says nothing about its rule.
+		// The first is informational: launchd decides whether a name that is
+		// not registered answers as refused or as unknown, and that order can
+		// change with the macOS version. The second is the same call as the
+		// global-name row above, so it must succeed too.
 		t.Run("xpc-service-name com.apple.MTLCompilerService", func(t *testing.T) {
-			e.notProbeable(t, probe, profile, "com.apple.MTLCompilerService", bootstrapUnknownService,
+			e.notProbeable(t, probe, profile, "com.apple.MTLCompilerService", bootstrapUnknownService, confinedInformational,
 				"a bundled XPC service has no global registration to look up")
 		})
 		t.Run("local-name com.apple.cfprefsd.agent", func(t *testing.T) {
-			e.notProbeable(t, probe, profile, "com.apple.cfprefsd.agent", 0,
+			e.notProbeable(t, probe, profile, "com.apple.cfprefsd.agent", 0, 0,
 				"the look-up is answered through the global-name grant of the same name")
 		})
 	})
@@ -163,7 +172,8 @@ func TestClassBaselineReachNet(t *testing.T) {
 		for _, name := range systemProfileMachNames {
 			want := baselineDenied
 			if name == notificationCenter {
-				want = baselineRecorded
+				// The one re-allow after the Mach deny must re-open it.
+				want = baselineAllowed
 			}
 			t.Run(name, func(t *testing.T) { e.measure(t, probe, filtered, machProbe(name, want)) })
 		}
@@ -197,10 +207,14 @@ func eperm(name string, want baselineOutcome, args ...string) baselineProbe {
 	return baselineProbe{name: name, args: args, deniedCode: int(unix.EPERM), want: want}
 }
 
+// confinedInformational, as notProbeable's confinedCode, leaves the confined
+// answer unasserted and marks the row informational. It is no bootstrap code.
+const confinedInformational = -1
+
 // notProbeable records a target a bootstrap look-up cannot address. It holds
 // only while the unconfined control answers controlCode, the fact reason rests
-// on; any other answer fails.
-func (e *baselineEnv) notProbeable(t *testing.T, probe, profile, name string, controlCode int, reason string) {
+// on, and the confined run answers confinedCode; any other answer fails.
+func (e *baselineEnv) notProbeable(t *testing.T, probe, profile, name string, controlCode, confinedCode int, reason string) {
 	t.Helper()
 	control := e.control(t, name, probe, "mach", name)
 	confined := e.confined(t, profile, name, probe, "mach", name)
@@ -208,6 +222,13 @@ func (e *baselineEnv) notProbeable(t *testing.T, probe, profile, name string, co
 		t.Fatalf("%s: the control answered %s, want code %d: it may be probeable here (%s)", name, control, controlCode, e.where())
 	}
 	t.Logf("%s: %s, %s (control %s, confined %s; %s)", name, baselineNotProbeable, reason, control, confined, e.where())
+	if confinedCode == confinedInformational {
+		e.informational = append(e.informational, name)
+		return
+	}
+	if confined.code != confinedCode {
+		t.Errorf("%s: the confined run answered %s, want code %d", name, confined, confinedCode)
+	}
 }
 
 // vendorProfile is the vendor's system.sb under a default deny, with only the two
@@ -279,7 +300,8 @@ func networkProbes(t *testing.T) []baselineProbe {
 	}
 	raw4 := eperm("raw4-socket", baselineAbsent, "socket", "raw4")
 	raw6 := eperm("raw6-socket", baselineAbsent, "socket", "raw6")
-	// The kernel keeps raw sockets for root, whatever the profile says.
+	// The kernel keeps raw sockets for root, whatever the profile says. These
+	// two are informational: only the control's code is asserted.
 	raw4.absentCode, raw6.absentCode = int(unix.EPERM), int(unix.EPERM)
 	return append(probes,
 		// listen(2) without a bind reaches the inbound check on its own.
@@ -303,13 +325,13 @@ func unixProbes(t *testing.T, e *baselineEnv) []baselineProbe {
 		t.Cleanup(func() { _ = conn.Close() })
 	}
 	// Each system socket has one type; a connect of the other type fails in
-	// the control.
+	// the control. These two are informational: only that code is asserted.
 	syslogStream := eperm("syslog-stream", baselineAbsent, "unixconnect", "stream", syslogSocket)
 	mdnsDgram := eperm("mdnsresponder-dgram", baselineAbsent, "unixconnect", "dgram", mdnsSocket)
 	syslogStream.absentCode, mdnsDgram.absentCode = int(unix.EPROTOTYPE), int(unix.EPROTOTYPE)
 	return []baselineProbe{
-		// Named in the vendor's system.sb; the outcome is recorded.
-		eperm("syslog-dgram", baselineRecorded, "unixconnect", "dgram", syslogSocket),
+		// Allowed by name in the vendor's system.sb, which the profile imports.
+		eperm("syslog-dgram", baselineAllowed, "unixconnect", "dgram", syslogSocket),
 		syslogStream,
 		eperm("mdnsresponder-stream", baselineDenied, "unixconnect", "stream", mdnsSocket),
 		mdnsDgram,
@@ -575,7 +597,10 @@ func (e *baselineEnv) runShimLegs(t *testing.T, shim, id string, network bool, d
 
 // startResidentShim starts a container beside a resident shim, as the runtime
 // does, and returns the process and the container's log. The container prints
-// one line once the file release exists.
+// one line once the file release exists. It gives up after about two minutes,
+// longer than the legs may take, so a test process that was killed before its
+// cleanup leaves no endless loop. The bound is a count, not a check that the test
+// is alive: the profile refuses the container a signal to a process outside it.
 func (e *baselineEnv) startResidentShim(t *testing.T, shim, id string, network bool, release string) (*supervisor.Process, string, error) {
 	t.Helper()
 	podText := e.profile(t, network)
@@ -598,7 +623,7 @@ func (e *baselineEnv) startResidentShim(t *testing.T, shim, id string, network b
 			t.Fatal(err)
 		}
 	}
-	const script = `while [ ! -e "$1" ]; do /bin/sleep 0.1; done; echo after-confinement; exec /bin/sleep 120`
+	const script = `n=0; while [ ! -e "$1" ]; do n=$((n+1)); [ "$n" -le 1200 ] || exit 1; /bin/sleep 0.1; done; echo after-confinement; exec /bin/sleep 120`
 	proc := supervisor.NewShimProcess(supervisor.PosixSpawner{PressureKill: true}, supervisor.KqueueReaper{},
 		supervisor.SpawnSpec{Path: shim, Argv: []string{shim, supervisor.ShimModeServe}, Env: []string{}, Dir: e.dataVol},
 		supervisor.ShimLaunch{
