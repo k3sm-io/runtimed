@@ -7,10 +7,15 @@
 #
 # It is a measurement, so it exits 0 whenever it could measure, whether or not
 # recognition worked; the last line says which. Exit 2 means it could not build.
-# Nothing is written into the repo tree except the optional report file, and the
-# temp dir and the probe's own cache dir are removed on exit. It installs and
-# downloads nothing: with no developer directory selected it stops before the
-# compiler stubs in /usr/bin could offer to install one.
+#
+# What it writes: a temp dir (the probes, the Swift module cache, the logs), the
+# probe's cache dir Library/Caches/ocrprobe under the home directory, and the
+# optional report file. The first two are removed on exit. Apple's tools may also
+# update caches of their own, such as xcrun's lookup database in the user temp
+# dir; those are left alone.
+#
+# It installs and downloads nothing: with no developer directory selected it
+# stops before the compiler stubs in /usr/bin could offer to install one.
 set -u
 
 if ! xcode-select -p >/dev/null 2>&1; then
@@ -41,7 +46,7 @@ say "== sdk: $(xcrun --sdk "$sdk" --show-sdk-version 2>/dev/null || echo unknown
 say "== home as CoreFoundation sees it: $home"
 
 build() {
-	swiftc -O -o "$work/ocrprobe" "$here/ocrprobe.swift" &&
+	swiftc -O -module-cache-path "$work/module-cache" -o "$work/ocrprobe" "$here/ocrprobe.swift" &&
 		clang -O -o "$work/sbcheck" "$here/sbcheck.c" \
 			-framework IOKit -framework IOSurface -framework CoreVideo -framework CoreFoundation &&
 		clang -O -dynamiclib -fobjc-arc -o "$work/libtrace.dylib" "$here/trace.m" \

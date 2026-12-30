@@ -22,6 +22,9 @@
     const void *o;                                                             \
   } _ip_##old __attribute__((section("__DATA,__interpose"))) = {(const void *)&new, (const void *)&old};
 
+// sandbox_check and sandbox_extension_issue_file are libsandbox SPI with no
+// public header, so they are declared here. A spike may use them; shipped code
+// keeps private SPI behind internal/spicanary.
 enum sandbox_filter_type { SB_NONE, SB_PATH, SB_GLOBAL_NAME };
 extern const enum sandbox_filter_type SANDBOX_CHECK_NO_REPORT;
 extern int sandbox_check(pid_t, const char *, enum sandbox_filter_type, ...);

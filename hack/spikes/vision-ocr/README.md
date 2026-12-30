@@ -25,9 +25,14 @@ hack/spikes/vision-ocr/run.sh [report-file]
 ```
 
 The last line is `SUMMARY vision-ocr=available` or `SUMMARY vision-ocr=unavailable`. The exit status
-is 0 whenever the measurement ran, and 2 when the probes did not build. The temp dir and the probe's
-own cache dir are removed on exit. The script installs and downloads nothing. Its report prints local
-paths (the SDK and the home directory), so read it before sharing it.
+is 0 whenever the measurement ran, and 2 when the probes did not build. The script installs and
+downloads nothing.
+
+It writes a temp dir (the probes, the Swift module cache and the logs), the probe's cache dir
+`Library/Caches/ocrprobe` under the home directory, and the report file if you name one. The first two
+are removed on exit. Apple's tools may also update caches of their own, such as `xcrun`'s lookup
+database in the user temp dir; the script leaves those alone. The report prints local paths (the SDK
+and the home directory), so read it before sharing it.
 
 A nested sandbox is refused inside a pod, so the spike cannot try a wider profile from there. To
 measure a candidate grant, run it under that profile from an unconfined shell on a lab node.
