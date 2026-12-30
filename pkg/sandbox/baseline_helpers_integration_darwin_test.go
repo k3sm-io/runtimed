@@ -53,10 +53,6 @@ const (
 	// baselineNotProbeable: the probe's call cannot address the target's
 	// namespace, so neither run says anything about it.
 	baselineNotProbeable baselineOutcome = "not-probeable"
-	// baselineRecorded is an expectation, never an outcome: the row logs what it
-	// measured and passes whether that is allowed or denied. It fails only when
-	// the probe gives no usable answer or its unconfined control fails.
-	baselineRecorded baselineOutcome = "recorded"
 )
 
 // baselineRun is one probe run: the call that failed and its code, or
@@ -100,6 +96,33 @@ type baselineEnv struct {
 	// is the pod's data volume under it and podLogs the container-log root.
 	workDir, dataVol, podLogs string
 	podUID                    string
+	// informational names the rows run so far that assert their control but not
+	// their confined answer. logInformational reports them.
+	informational []string
+}
+
+// logInformational logs, in one line, every row whose confined answer was not
+// asserted, so a passing run says what it does not prove.
+func (e *baselineEnv) logInformational(t *testing.T) {
+	t.Helper()
+	t.Logf("informational rows (control asserted, confined answer not asserted): %d [%s]",
+		len(e.informational), strings.Join(e.informational, ", "))
+}
+
+// macOSBuild returns the macOS version and build (sw_vers' ProductVersion and
+// BuildVersion). It reads them by sysctl in the test process, which no profile
+// confines, and starts no other program.
+func macOSBuild(t *testing.T) string {
+	t.Helper()
+	version, err := unix.Sysctl("kern.osproductversion")
+	if err != nil {
+		t.Fatalf("read the macOS version: %v", err)
+	}
+	build, err := unix.Sysctl("kern.osversion")
+	if err != nil {
+		t.Fatalf("read the macOS build: %v", err)
+	}
+	return version + " " + build
 }
 
 // newBaselineEnv builds the exec-shim and lays out one pod. It fails, never
@@ -114,14 +137,7 @@ func newBaselineEnv(t *testing.T) *baselineEnv {
 	if uid == 0 {
 		t.Fatal("this measurement must not run as root: its unconfined controls stand for the pod's user")
 	}
-	version, err := unix.Sysctl("kern.osproductversion")
-	if err != nil {
-		t.Fatalf("read the macOS version: %v", err)
-	}
-	build, err := unix.Sysctl("kern.osversion")
-	if err != nil {
-		t.Fatalf("read the macOS build: %v", err)
-	}
+	build := macOSBuild(t)
 	domain, err := exec.Command("/bin/launchctl", "managername").Output()
 	if err != nil {
 		t.Fatalf("read the launchd session type: %v", err)
@@ -136,7 +152,7 @@ func newBaselineEnv(t *testing.T) *baselineEnv {
 	e := &baselineEnv{
 		uid:     uid,
 		domain:  strings.TrimSpace(string(domain)),
-		build:   version + " " + build,
+		build:   build,
 		shim:    buildExecShim(t),
 		workDir: workDir,
 		dataVol: filepath.Join(workDir, "pods", podUID, "rootfs"),
@@ -281,7 +297,7 @@ type baselineProbe struct {
 	deniedCode int
 	// deniedStage is the call that must return deniedCode; empty is any call.
 	deniedStage string
-	// want is the pinned outcome, or baselineRecorded.
+	// want is the pinned outcome.
 	want baselineOutcome
 	// absentCode is the code the control must fail with when want is
 	// baselineAbsent, so a broken probe does not pass as an absent target.
@@ -289,8 +305,8 @@ type baselineProbe struct {
 }
 
 // measure runs p unconfined and under profile, logs the evidence, and fails
-// the test when the outcome is not the pinned one. A baselineRecorded row pins
-// none and fails here only when its control did.
+// the test when the outcome is not the pinned one. A row pinned to
+// baselineAbsent asserts its control's code only, so it is informational.
 func (e *baselineEnv) measure(t *testing.T, probe, profile string, p baselineProbe) {
 	t.Helper()
 	argv := append([]string{probe}, p.args...)
@@ -301,16 +317,13 @@ func (e *baselineEnv) measure(t *testing.T, probe, profile string, p baselinePro
 		t.Fatalf("%s: %v (control %s; %s)", p.name, err, control, e.where())
 	}
 	t.Logf("%s: %s (control %s, confined %s; %s)", p.name, got, control, confined, e.where())
-	if p.want == baselineRecorded {
-		if got == baselineAbsent {
-			t.Errorf("%s: the unconfined control failed with %s: nothing was measured", p.name, control)
-		}
-		return
-	}
 	if got != p.want {
 		t.Errorf("%s: outcome %s, want %s", p.name, got, p.want)
 	}
 	if got == baselineAbsent && control.code != p.absentCode {
 		t.Errorf("%s: the control failed with %s, want code %d", p.name, control, p.absentCode)
+	}
+	if p.want == baselineAbsent {
+		e.informational = append(e.informational, p.name)
 	}
 }

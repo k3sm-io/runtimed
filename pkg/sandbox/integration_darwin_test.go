@@ -445,7 +445,7 @@ func firstLANIPv4(t *testing.T) string {
 			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
 				continue
 			}
-			t.Logf("LAN address: %s on %s", ip, ifi.Name)
+			t.Logf("LAN address: IPv4 on %s (address not logged)", ifi.Name)
 			return ip.String()
 		}
 	}
