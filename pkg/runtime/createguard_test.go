@@ -503,7 +503,7 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 		// survivor lives, under its recorded start. It is filed under pgid,
 		// not the deleted container's own group, whose record that
 		// container's exit watcher may still be removing.
-		if err := f.rt.retainPodProcRecord(podID, "main", pgid, []ReapSurvivor{{Pid: survivor, StartUnixNano: 1, Sid: pgid}}); err != nil {
+		if err := f.rt.retainPodProcRecord(podID, "main", pgid, start, []ReapSurvivor{{Pid: survivor, StartUnixNano: 1, Sid: pgid}}); err != nil {
 			t.Fatal(err)
 		}
 		// DeletePod removed the pod dir, so there is no rootfs marker left,
