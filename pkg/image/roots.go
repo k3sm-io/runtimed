@@ -29,6 +29,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"k3sm.io/runtimed/pkg/pathsafe"
 )
 
 // PodReferencesName is the per-pod reachability record the daemon writes inside
@@ -342,7 +344,8 @@ func (c *Cache) PodImageRoots(podID PodID) ([]ImageRoot, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read pod references %s: %w", podID, err)
+		// Path-free: a container restart publishes this error in its reply.
+		return nil, fmt.Errorf("read pod references %s: %w", podID, unwrapPath(err))
 	}
 	defer f.Close()
 	buf, err := readCheckedRecord(f, PodReferencesName, maxPodReferencesBytes)
@@ -563,25 +566,35 @@ func operatorRootSet(roots []OperatorImageRoot) []ImageRoot {
 }
 
 // readAnchored reads rel through root with the same checked open and bound as
-// the ensure-time check (checkPodReferences): its directory is resolved inside
-// root, its final component is opened with recordOpenFlags (no symlink
+// the ensure-time check (checkPodReferences): its directory is opened below
+// root one component at a time (pathsafe.OpenDirFrom), each only if it is a real
+// directory, its final component is opened with recordOpenFlags (no symlink
 // followed, no block on a FIFO), and readCheckedRecord refuses anything that is
 // not a regular file or exceeds limit, which each caller sizes to its record
 // kind (maxPodReferencesBytes, MaxArtifactRecordBytes, MaxArtifactHoldBytes,
 // maxIndexEntryBytes for index entries, treeRecordLimit (maxTreeRecordBytes)
 // for tree records). It exists so the "absent" and "not a regular file" cases
 // both surface as errors here rather than as an empty record at the call site;
-// an absent file keeps its fs.ErrNotExist identity.
+// an absent file or directory keeps its fs.ErrNotExist identity.
+//
+// The directory is not opened through root itself: os.Root refuses a link that
+// leaves the root but follows one that stays inside it, whatever flags it is
+// given, so one pod's directory or record could stand in for another's.
 func readAnchored(root *os.Root, rel string, limit int64) ([]byte, error) {
-	dir, err := root.Open(filepath.Dir(rel))
+	top, err := root.Open(".")
 	if err != nil {
 		return nil, err
 	}
-	defer dir.Close()
+	defer top.Close()
+	dirfd, err := pathsafe.OpenDirFrom(int(top.Fd()), ".", filepath.Dir(rel), false, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirfd)
 	base := filepath.Base(rel)
 	var fd int
 	for {
-		fd, err = unix.Openat(int(dir.Fd()), base, recordOpenFlags, 0)
+		fd, err = unix.Openat(dirfd, base, recordOpenFlags, 0)
 		if err != unix.EINTR {
 			break
 		}

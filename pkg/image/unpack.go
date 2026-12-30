@@ -722,8 +722,8 @@ func (u *Unpacker) refuseCaseMerge(t *Tree, dstRootfs string) error {
 //
 // A directory with no record, an undecodable record, a record of an unknown
 // version, a record larger than treeRecordLimit, a record path that is a
-// symlink or not a regular file, a tree directory that resolves out of its
-// store, or a record whose key or policy disagrees with
+// symlink or not a regular file, a tree directory that is a symlink, or a
+// record whose key or policy disagrees with
 // the path is ErrTreeInconsistent — refused, not rebuilt over. Rebuilding over it would mean
 // writing into a directory whose provenance is unknown while another process may
 // still be cloning out of it.
@@ -731,7 +731,7 @@ func (u *Unpacker) openCommitted(loc treeLocation, policy UnpackPolicy) (*Tree, 
 	dir, key := loc.dir, loc.key
 	// The record is read the way readTreeRecord reads it: through readAnchored
 	// on an os.Root at the store, so neither the tree directory nor any
-	// component under the store is followed out of it, the final component is
+	// component under the store may be a symlink, the final component is
 	// opened with recordOpenFlags (no symlink followed, no block on a FIFO), and
 	// readCheckedRecord refuses anything not a regular file or larger than
 	// treeRecordLimit, the cap writeTreeRecord enforces. An over-cap record is

@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -179,7 +180,8 @@ func wantRootsIncomplete(t *testing.T, rt *Runtime) {
 // recordPodReferences before anything of the pod starts, and refuse with
 // image.ErrPodReferencesInvalid. A native container's restart does not repeat
 // that check: it reads the record only when the container's image is pulled,
-// through recordPodImage, whose refusal does not carry that sentinel. A
+// through recordPodImage, whose refusal does not carry that sentinel but, like
+// the creates', names no host path in the reply. A
 // host-binary container's restart and a vm container's restart (which happens
 // inside the guest) never read it, so they have no rows.
 //
@@ -303,6 +305,9 @@ func TestPodReachabilityRecordRefusesNonRegularEntry(t *testing.T) {
 			}
 			if got := resp.GetFailureReason(); got != runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL {
 				t.Errorf("reason = %v, want IMAGE_PULL, the reason a pull that cannot be recorded reports", got)
+			}
+			if msg := resp.GetError().GetMessage(); strings.Contains(msg, rt.cache.Root()) {
+				t.Errorf("restart failure %q names a host path", msg)
 			}
 			sp.mu.Lock()
 			spawns := len(sp.specs)

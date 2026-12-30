@@ -17,6 +17,7 @@ limitations under the License.
 package image
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -35,7 +36,9 @@ import (
 // symlink and FIFO rows prove openCommitted's open does not follow a final
 // symlink and does not block on a FIFO, and the symlinked-directory row proves
 // both readers, anchored at the store, refuse a tree directory that leads out
-// of it.
+// of it. The sibling rows link to another tree of the same store, whose record
+// is valid for this key: os.Root alone follows such a link, so only the
+// no-follow opens refuse it.
 func TestTreeRecordWriterRefusesWhatItsReaderRefuses(t *testing.T) {
 	key := treeDigest("a")
 	policy := NativeUnpackPolicy()
@@ -59,7 +62,9 @@ func TestTreeRecordWriterRefusesWhatItsReaderRefuses(t *testing.T) {
 		// place puts the record at path: "write" through writeTreeRecord,
 		// "plant" with os.WriteFile, "symlink" as a link to a valid record,
 		// "fifo" as a named pipe, "symlinkdir" as a valid record (and rootfs)
-		// in a directory outside the store, the tree directory a link to it.
+		// in a directory outside the store, the tree directory a link to it,
+		// "sibling" as a relative link to a sibling tree's valid record, and
+		// "siblingdir" as the tree directory a relative link to that sibling.
 		place string
 		// wantWriteErr is the sentinel writeTreeRecord must return ("write" rows).
 		wantWriteErr error
@@ -72,6 +77,8 @@ func TestTreeRecordWriterRefusesWhatItsReaderRefuses(t *testing.T) {
 		{name: "symlink at the record path is refused", limit: size, place: "symlink"},
 		{name: "fifo at the record path is refused without blocking", limit: size, place: "fifo"},
 		{name: "symlinked tree directory out of the store is refused", limit: size, place: "symlinkdir"},
+		{name: "symlink to a sibling tree's record is refused", limit: size, place: "sibling"},
+		{name: "symlinked tree directory to a sibling tree is refused", limit: size, place: "siblingdir"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,7 +89,20 @@ func TestTreeRecordWriterRefusesWhatItsReaderRefuses(t *testing.T) {
 			tmp := t.TempDir()
 			store := filepath.Join(tmp, "store")
 			dir := filepath.Join(store, "tree")
-			if tc.place == "symlinkdir" {
+			if tc.place == "sibling" || tc.place == "siblingdir" {
+				sibling := filepath.Join(store, "sibling")
+				if err := os.MkdirAll(filepath.Join(sibling, TreeRootfsName), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeTreeRecord(filepath.Join(sibling, TreeRecordName), rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.place == "siblingdir" {
+				if err := os.Symlink("sibling", dir); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.place == "symlinkdir" {
 				outside := filepath.Join(tmp, "outside")
 				if err := os.MkdirAll(filepath.Join(outside, TreeRootfsName), 0o755); err != nil {
 					t.Fatal(err)
@@ -128,9 +148,21 @@ func TestTreeRecordWriterRefusesWhatItsReaderRefuses(t *testing.T) {
 				if err := os.Symlink(target, path); err != nil {
 					t.Fatal(err)
 				}
+			case "sibling":
+				if err := os.Symlink(filepath.Join("..", "sibling", TreeRecordName), path); err != nil {
+					t.Fatal(err)
+				}
 			case "fifo":
 				if err := syscall.Mkfifo(path, 0o644); err != nil {
 					t.Fatal(err)
+				}
+			}
+
+			if tc.place == "sibling" || tc.place == "siblingdir" {
+				// The link resolves to a valid record, so only the refusal to
+				// follow it can fail the reads below.
+				if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, buf) {
+					t.Fatalf("read through the planted link = (%q, %v), want the sibling's record", b, err)
 				}
 			}
 

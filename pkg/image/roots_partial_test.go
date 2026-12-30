@@ -3,12 +3,15 @@ package image
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"k3sm.io/runtimed/pkg/pathsafe"
 )
 
 // TestRootsReturnsNothingOnABadDigest pins that one unusable digest anywhere in
@@ -346,67 +349,156 @@ func TestPodImageRootsRefusesAFIFOWithoutBlocking(t *testing.T) {
 // TestRecordReadsRefuseASymlink pins that a pod's record is opened without
 // following a symlink: with images.json replaced by a link to a regular file
 // holding a valid record, Roots reports the roots incomplete naming the pod and
-// returns none, and PodImageRoots returns an error and none. Following the link
-// would hand back the target's roots as if the pod had recorded them.
+// returns none, and PodImageRoots returns a path-free error and none. Following
+// the link would hand back the target's roots as if the pod had recorded them,
+// and the GC would read the pod's own images as unreferenced.
+//
+// The sibling-pod row is the one os.Root does not stop by itself: it refuses a
+// link that leaves the pods root and follows one that stays inside it.
 func TestRecordReadsRefuseASymlink(t *testing.T) {
 	t.Parallel()
 
-	// plant replaces the pod's record with a symlink to a valid record held
-	// outside the pod directory.
-	plant := func(t *testing.T, f *gcFixture, pid PodID) string {
-		t.Helper()
-		target := filepath.Join(t.TempDir(), "target.json")
-		body, err := json.Marshal(podReferences{Images: []ImageRoot{{
-			Reference: "linked:v1",
-			Config:    "sha256:" + strings.Repeat("a", 64),
-			Layers:    []string{"sha256:" + strings.Repeat("b", 64)},
-		}}})
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
-		}
-		if err := os.WriteFile(target, body, 0o644); err != nil {
-			t.Fatalf("write target: %v", err)
-		}
-		path := filepath.Join(f.cache.PodDir(pid), PodReferencesName)
-		if err := os.Remove(path); err != nil {
-			t.Fatalf("remove record: %v", err)
-		}
-		if err := os.Symlink(target, path); err != nil {
-			t.Fatalf("symlink: %v", err)
-		}
-		return path
+	linked := ImageRoot{
+		Reference: "linked:v1",
+		Config:    "sha256:" + strings.Repeat("a", 64),
+		Layers:    []string{"sha256:" + strings.Repeat("b", 64)},
 	}
+	links := []struct {
+		name string
+		// target makes a valid record and returns the link text that reaches it
+		// from pod-a's directory.
+		target func(t *testing.T, f *gcFixture) string
+	}{
+		{
+			name: "outside the pods root",
+			target: func(t *testing.T, _ *gcFixture) string {
+				target := filepath.Join(t.TempDir(), "target.json")
+				body, err := json.Marshal(podReferences{Images: []ImageRoot{linked}})
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				if err := os.WriteFile(target, body, 0o644); err != nil {
+					t.Fatalf("write target: %v", err)
+				}
+				return target
+			},
+		},
+		{
+			name: "a sibling pod's record",
+			target: func(_ *testing.T, f *gcFixture) string {
+				f.pod("pod-b", linked)
+				return filepath.Join("..", "pod-b", PodReferencesName)
+			},
+		},
+	}
+	reads := []struct {
+		name string
+		read func(t *testing.T, f *gcFixture, pid PodID) ([]ImageRoot, error)
+		// check inspects the refusal.
+		check func(t *testing.T, f *gcFixture, err error)
+	}{
+		{
+			name: "Roots",
+			read: func(_ *testing.T, f *gcFixture, _ PodID) ([]ImageRoot, error) { return f.cache.Roots() },
+			check: func(t *testing.T, _ *gcFixture, err error) {
+				if !errors.Is(err, ErrRootsIncomplete) {
+					t.Fatalf("Roots err = %v; want ErrRootsIncomplete", err)
+				}
+				if !strings.Contains(err.Error(), `pod "pod-a"`) {
+					t.Fatalf("Roots err = %q; want it to name pod \"pod-a\"", err)
+				}
+			},
+		},
+		{
+			name: "PodImageRoots",
+			read: func(_ *testing.T, f *gcFixture, pid PodID) ([]ImageRoot, error) { return f.cache.PodImageRoots(pid) },
+			check: func(t *testing.T, f *gcFixture, err error) {
+				if !errors.Is(err, unix.ELOOP) {
+					t.Errorf("PodImageRoots err = %v; want ELOOP, the refusal to follow a link", err)
+				}
+				if strings.Contains(err.Error(), f.cache.Root()) {
+					t.Errorf("PodImageRoots err = %q names a host path", err)
+				}
+			},
+		},
+	}
+	for _, l := range links {
+		for _, r := range reads {
+			t.Run(r.name+"/"+l.name, func(t *testing.T) {
+				t.Parallel()
+				f := newGCFixture(t)
+				pid := f.pod("pod-a")
+				path := filepath.Join(f.cache.PodDir(pid), PodReferencesName)
+				if err := os.Remove(path); err != nil {
+					t.Fatalf("remove record: %v", err)
+				}
+				if err := os.Symlink(l.target(t, f), path); err != nil {
+					t.Fatalf("symlink: %v", err)
+				}
+				// The link resolves to a valid record, so only the refusal to
+				// follow it can fail the read below.
+				if b, err := os.ReadFile(path); err != nil || !strings.Contains(string(b), linked.Reference) {
+					t.Fatalf("read through the planted link = (%q, %v); want the target's record", b, err)
+				}
 
-	t.Run("Roots", func(t *testing.T) {
-		t.Parallel()
-		f := newGCFixture(t)
-		pid := f.pod("pod-a")
-		plant(t, f, pid)
+				roots, err := r.read(t, f, pid)
+				if err == nil {
+					t.Fatalf("read through a link = %v, nil; want a refusal", roots)
+				}
+				if roots != nil {
+					t.Fatalf("read returned %v alongside the refusal; want nil", roots)
+				}
+				r.check(t, f, err)
+			})
+		}
+	}
+}
 
-		roots, err := f.cache.Roots()
-		if !errors.Is(err, ErrRootsIncomplete) {
-			t.Fatalf("Roots err = %v; want ErrRootsIncomplete", err)
-		}
-		if roots != nil {
-			t.Fatalf("Roots returned %v alongside the refusal; want nil", roots)
-		}
-		if !strings.Contains(err.Error(), `pod "pod-a"`) {
-			t.Fatalf("Roots err = %q; want it to name pod \"pod-a\"", err)
-		}
-	})
+// TestReadAnchoredRefusesANonDirectoryParent pins that the directory a record
+// sits in is opened as strictly as the record: a link to a sibling directory
+// under the same root, which os.Root would follow, and a FIFO, whose open could
+// block, are both refused, while an absent directory still reads as absent.
+func TestReadAnchoredRefusesANonDirectoryParent(t *testing.T) {
+	t.Parallel()
 
-	t.Run("PodImageRoots", func(t *testing.T) {
-		t.Parallel()
-		f := newGCFixture(t)
-		pid := f.pod("pod-a")
-		plant(t, f, pid)
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "real", "rec.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 
-		roots, err := f.cache.PodImageRoots(pid)
-		if err == nil {
-			t.Fatalf("PodImageRoots err = nil, roots = %v; want a refusal", roots)
+	for _, tc := range []struct {
+		parent string
+		want   error // nil wants the record's bytes
+	}{
+		{parent: "real"},
+		{parent: "link", want: pathsafe.ErrSymlinkedPath},
+		// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
+		{parent: "fifo", want: pathsafe.ErrSymlinkedPath},
+		{parent: "absent", want: fs.ErrNotExist},
+	} {
+		buf, err := readAnchored(root, filepath.Join(tc.parent, "rec.json"), 64)
+		if tc.want == nil {
+			if err != nil || string(buf) != "{}" {
+				t.Errorf("readAnchored under %s = (%q, %v), want the record", tc.parent, buf, err)
+			}
+			continue
 		}
-		if roots != nil {
-			t.Fatalf("PodImageRoots returned %v alongside the refusal; want nil", roots)
+		if !errors.Is(err, tc.want) || buf != nil {
+			t.Errorf("readAnchored under %s = (%q, %v), want %v", tc.parent, buf, err, tc.want)
 		}
-	})
+	}
 }
