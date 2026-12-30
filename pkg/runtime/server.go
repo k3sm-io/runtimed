@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,22 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		r.mu.Unlock()
 		return nil, fmt.Errorf("create pod %s: %w", box.GetPodId(), errPodDirRemoving)
 	}
+	// One create per pod id at a time (see ErrPodCreateInFlight). It is an RPC
+	// error rather than a create failure, so nothing the first create built is
+	// torn down.
+	if r.createClaims[box.GetPodId()] {
+		r.mu.Unlock()
+		r.log.Warn("not creating a pod while another create of it is in flight", "pod", box.GetPodId())
+		return nil, &podCreateInFlightError{podID: box.GetPodId()}
+	}
+	r.createClaims[box.GetPodId()] = true
+	// Deferred first so it runs last, after a failed create has removed its pod
+	// dir: the next create of the id never starts while that removal runs.
+	defer func() {
+		r.mu.Lock()
+		delete(r.createClaims, box.GetPodId())
+		r.mu.Unlock()
+	}()
 	// Mark the create in flight until the pod is registered or has failed, so
 	// the image GC never reads its half-built dir as an untracked one
 	// (podUntracked).
@@ -79,6 +96,13 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 	// so nothing about the pod is torn down; the next daemon start decides the
 	// helper (see ErrVMHelperUnadoptable).
 	if err := r.refuseBesideUnadoptedHelper(box); err != nil {
+		return nil, err
+	}
+	// The native counterpart: a recorded process group of this id that no
+	// registered pod owns may still use the rootfs createPod writes into.
+	// Refused here, as an RPC error, because a create failure below removes the
+	// pod dir (see ErrPodGroupStillAlive).
+	if err := r.refuseBesideLiveNativeGroup(box.GetPodId()); err != nil {
 		return nil, err
 	}
 
@@ -125,7 +149,10 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 // TWO-PHASE: the MAIN containers are stopped first (concurrently, as
 // before), then any native sidecars in REVERSE start order with whatever REMAINS
 // of the one pod-level grace budget (see resolveGrace / stopSidecars).
-// Idempotent: deleting an unknown pod succeeds.
+// Idempotent: deleting an unknown pod succeeds. A delete of a pod whose teardown
+// another DeletePod is still running waits for that teardown and returns its
+// result, or the request's ctx error if ctx ends first: never a success the
+// teardown has not earned yet. Its own grace period is not applied.
 func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
 	// Never let a reclaim request enter the normal live-pod teardown.
 	if token, ok := strings.CutPrefix(req.GetPodId(), files.ReclaimPrefix); ok {
@@ -135,24 +162,93 @@ func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest
 		}
 		return &runtimev1.DeletePodResponse{}, nil
 	}
+	podID := req.GetPodId()
 	r.mu.Lock()
-	p, ok := r.pods[req.GetPodId()]
+	p, ok := r.pods[podID]
+	td := r.deleting[podID]
 	if ok {
 		// Hold the UID until the last directory consumer has stopped.
-		r.removingDir[req.GetPodId()] = true
-		defer func() { r.mu.Lock(); delete(r.removingDir, req.GetPodId()); r.mu.Unlock() }()
-		delete(r.pods, req.GetPodId())
+		r.removingDir[podID] = true
+		td = &podTeardown{started: time.Now(), done: make(chan struct{})}
+		r.deleting[podID] = td
+		delete(r.pods, podID)
 	}
 	r.mu.Unlock()
+	if !ok && td != nil {
+		return td.wait(ctx, r.log, podID)
+	}
 	if !ok {
 		// Idempotent. A pod this daemon does not hold (one not re-attached
 		// after a restart) may still have an artifact hold; its delete ends it.
-		r.releaseArtifactHolds(context.WithoutCancel(ctx), req.GetPodId(), 0)
+		r.releaseArtifactHolds(context.WithoutCancel(ctx), podID, 0)
 		// It may still have its dir too, which nothing else would ever remove.
-		r.tryRemoveUntrackedPodDir(context.WithoutCancel(ctx), req.GetPodId(), "")
+		r.tryRemoveUntrackedPodDir(context.WithoutCancel(ctx), podID, "")
 		return &runtimev1.DeletePodResponse{}, nil
 	}
 
+	// Deferred with the incomplete result until the teardown returns, so a
+	// panic in it (not recovered here) still retires the marks and never hands
+	// a waiter a success.
+	var resp *runtimev1.DeletePodResponse
+	err := errTeardownIncomplete(podID)
+	defer func() { r.finishTeardown(podID, td, resp, err) }()
+	resp, err = r.teardownPod(ctx, p, req)
+	return resp, err
+}
+
+// podTeardown is one DeletePod teardown in flight, recorded in
+// Runtime.deleting.
+//
+// A teardown step that never returns keeps the record: every later DeletePod of
+// the id then ends with its own ctx error, never a false success, until the
+// daemon restarts. A first caller whose ctx ends does not abandon the teardown:
+// its graceful stops escalate to SIGKILL at once and every later step still
+// runs.
+//
+// The map entry is read and written only under Runtime.mu. resp and err are
+// written once, before done is closed, and read only after done is observed
+// closed. A waiter holds no lock.
+type podTeardown struct {
+	started time.Time
+	done    chan struct{}
+	resp    *runtimev1.DeletePodResponse
+	err     error
+}
+
+// wait returns the teardown's result once it has ended, or ctx's error as a
+// gRPC status (DeadlineExceeded or Canceled) if ctx ends first.
+func (td *podTeardown) wait(ctx context.Context, log *slog.Logger, podID string) (*runtimev1.DeletePodResponse, error) {
+	select {
+	case <-td.done:
+		return td.resp, td.err
+	case <-ctx.Done():
+		log.Warn("a repeated delete ended before the pod's teardown in flight did",
+			"pod", podID, "err", ctx.Err(),
+			"inflight_for", time.Since(td.started).Round(time.Millisecond))
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+// errTeardownIncomplete is what the waiters of a teardown get when it did not
+// return (it panicked).
+func errTeardownIncomplete(podID string) error {
+	return status.Errorf(codes.Internal, "teardown of pod %q did not complete", podID)
+}
+
+// finishTeardown retires td's marks and then releases its waiters with resp and
+// err. The order matters: a waiter that returns can create the pod again at
+// once, without being refused for a removal that has ended.
+func (r *Runtime) finishTeardown(podID string, td *podTeardown, resp *runtimev1.DeletePodResponse, err error) {
+	td.resp, td.err = resp, err
+	r.mu.Lock()
+	delete(r.removingDir, podID)
+	delete(r.deleting, podID)
+	r.mu.Unlock()
+	close(td.done)
+}
+
+// teardownPod is DeletePod's teardown of p, which has already left r.pods.
+func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
 	// Stop the memory sampler: the pod is going away. The read takes p.mu —
 	// memCancel is REPLACED at arbitrary runtime by armMemorySampler (a
 	// RestartContainer re-exec re-arms it), so an unsynchronized read here is a
@@ -391,8 +487,9 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 			if err != nil {
 				r.log.Warn("graceful stop pod group", "pod", podID, "pid", pid, "err", err)
 			}
-			// Diagnostic: escalated=true means the grace timer fired (SIGTERM did NOT
-			// cause an exit → SIGKILL); escalated=false means the process exited within
+			// Diagnostic: escalated=true means SIGKILL was sent, because the grace
+			// timer fired (SIGTERM did NOT cause an exit) or SIGTERM could not be sent
+			// (err above); escalated=false with no err means the process exited within
 			// grace (SIGTERM honored). Localizes a slow delete to runtimed vs the caller.
 			r.log.Info("pod container graceful-stop outcome",
 				"pod", podID, "pid", pid, "grace", s.grace.String(), "escalated", escalated)

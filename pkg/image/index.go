@@ -70,7 +70,8 @@ func (c *Cache) IndexRoot() string {
 
 // ErrIndexEntryCorrupt reports that an index entry exists but cannot be
 // believed: it does not decode, it was written under an unknown schema version,
-// or its recorded key does not match the key it was found under.
+// its recorded key does not match the key it was found under, or it names a blob
+// by a digest that is not in canonical form.
 //
 // It is an ERROR and never a miss, and the caller propagates it (Puller.Pull
 // does). A miss would fail `imagePullPolicy: Never` for an image that IS on the
@@ -460,6 +461,13 @@ func (x *FileIndex) record(ctx context.Context, e IndexEntry) (Platform, error) 
 	if p.OS == "" || p.Architecture == "" {
 		return Platform{}, fmt.Errorf("record image index %q: incomplete platform %s", ref, p)
 	}
+	// The rule decodeEntry applies on read, applied before anything is written:
+	// a record it would refuse must not replace a readable one. The refusal is
+	// about the caller's manifest, not a damaged entry, so it carries the digest
+	// sentinel and never ErrIndexEntryCorrupt.
+	if err := checkManifestBlobDigests(e.Manifest); err != nil {
+		return Platform{}, fmt.Errorf("record image index %s: %w", quoteBounded(ref, maxReferenceLen), err)
+	}
 	desc, err := recordedManifestDescriptor(ref, e)
 	if err != nil {
 		return Platform{}, err
@@ -825,6 +833,14 @@ func decodeEntry(what string, buf []byte) (IndexEntry, error) {
 		return IndexEntry{}, fmt.Errorf("%w: manifest for %q names %q",
 			ErrIndexEntryCorrupt, what, mfst.GetReference())
 	}
+	// The digest error is rendered (%v), not wrapped: a damaged entry must not
+	// match ErrInvalidDigest, which callers report as a bad request. The record's
+	// own key is named beside what because List knows a record only by its hashed
+	// file name. All of it is on-disk content, so all of it is bounded.
+	if err := checkManifestBlobDigests(mfst); err != nil {
+		return IndexEntry{}, fmt.Errorf("%w: %s (recorded as %s for %s): %v", ErrIndexEntryCorrupt,
+			quoteBounded(what, maxReferenceLen), quoteBounded(e.Reference, maxReferenceLen), e.Platform.platform(), err)
+	}
 	out := IndexEntry{
 		Reference:   e.Reference,
 		Platform:    e.Platform.platform(),
@@ -848,6 +864,35 @@ func decodeEntry(what string, buf []byte) (IndexEntry, error) {
 		return IndexEntry{}, err
 	}
 	return out, nil
+}
+
+// checkManifestBlobDigests requires the config and every layer mfst names to
+// carry a digest in the one canonical form parseBlobDigest accepts. Record
+// applies it on write and decodeEntry on read.
+//
+// These strings leave the index as lease keys (Puller.presentLocally passes
+// manifestDigests to Cache.AcquireLease), and leases and the prune compare
+// digests as plain strings. Another spelling of a digest would lease a key no
+// prune looks up, and so protect nothing.
+//
+// A manifest with no config descriptor at all is accepted: it names no blob,
+// and entries of that shape must stay readable. A descriptor that is present
+// with an empty digest is refused like any other malformed one.
+//
+// The error names the position and wraps ErrInvalidDigest or
+// ErrUnsupportedDigestAlgorithm.
+func checkManifestBlobDigests(mfst *runtimev1.ImageManifest) error {
+	if c := mfst.GetConfig(); c != nil {
+		if _, err := parseBlobDigest(c.GetDigest()); err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+	}
+	for i, l := range mfst.GetLayers() {
+		if _, err := parseBlobDigest(l.GetDigest()); err != nil {
+			return fmt.Errorf("layer %d: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // recordedManifestDescriptor validates the descriptor/bytes pair Record was

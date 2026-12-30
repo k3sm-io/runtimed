@@ -21,9 +21,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	artifactv1 "k3sm.io/apis/artifact/v1"
@@ -195,5 +198,151 @@ func TestPullArtifactFailsAStalledManifest(t *testing.T) {
 	fire()
 	if err := <-done; !errors.Is(err, ErrManifestStalled) || !errors.Is(err, ErrBlobTransfer) {
 		t.Fatalf("PullArtifact = %v, want a stalled, resumable manifest fetch", err)
+	}
+}
+
+// slowBody delivers one byte per read, each after waiting gap. It is used only
+// inside a synctest bubble, where the wait is virtual.
+type slowBody struct {
+	r   io.Reader
+	gap time.Duration
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	<-time.NewTimer(b.gap).C
+	return iotest.OneByteReader(b.r).Read(p)
+}
+
+func (b *slowBody) Close() error { return nil }
+
+// TestPullArtifactLeaseOutlivesSlowBlob pins lease renewal by progress: a blob
+// whose bytes arrive across more than two lease TTLs keeps the pull's lease,
+// so a reclaim pass between the last byte and the record finds the blob leased
+// rather than unreferenced. The bubble makes the lease's clock virtual.
+func TestPullArtifactLeaseOutlivesSlowBlob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const gap = image.DefaultLeaseTTL / 3
+		e := newEnv(t)
+		weights := []byte("weights") // 7 bytes, one per gap: over two TTLs
+		e.fetch.publishModel(testRef, modelLayer("w.safetensors", string(weights)))
+		f := &stallFetcher{fakeFetcher: e.fetch, body: func(_ context.Context, data []byte) io.ReadCloser {
+			return &slowBody{r: bytes.NewReader(data), gap: gap}
+		}}
+		p := stallPuller(t, e, f, &fakeIdle{})
+		victim := digestOfBytes(weights)
+		start := time.Now()
+		checked := false
+		p.afterPresence = func() {
+			checked = true
+			if took := time.Since(start); took <= 2*image.DefaultLeaseTTL {
+				t.Errorf("the transfer took %v, want more than two lease TTLs", took)
+			}
+			// The blob's mtime is real while the bubble's clock starts in 2000,
+			// so the planning clock is set far past both: the grace window
+			// cannot be what keeps the blob.
+			rep, err := e.cache.ReclaimUnderPressure(context.Background(), image.ReclaimConfig{
+				Force: true, DryRun: true,
+				Now:       func() time.Time { return time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC) },
+				FreeBytes: func(string) (uint64, error) { return 1 << 40, nil },
+			})
+			if err != nil {
+				t.Errorf("dry-run reclaim: %v", err)
+				return
+			}
+			if slices.Contains(rep.Removed, victim) {
+				t.Errorf("a reclaim pass would take %s: the lease lapsed while its bytes arrived", victim)
+			}
+			if !slices.ContainsFunc(rep.Kept, func(k image.KeptBlob) bool {
+				return k.Digest == victim && k.Reason == image.ReasonKeptLeased
+			}) {
+				t.Errorf("%s is not kept as leased after the transfer; kept: %+v", victim, rep.Kept)
+			}
+		}
+		res, err := p.PullArtifact(context.Background(), testRef, nil, volume, nil)
+		if err != nil {
+			t.Fatalf("PullArtifact: %v", err)
+		}
+		res.Lease.Release()
+		if !checked {
+			t.Fatal("the presence hook never ran")
+		}
+	})
+}
+
+// TestFetchWithoutProgressDoesNotRenew pins the other half: renewal follows
+// bytes, not time. A transfer whose body sends nothing until the stall timer
+// fires never calls renew.
+func TestFetchWithoutProgressDoesNotRenew(t *testing.T) {
+	e := newEnv(t)
+	e.fetch.publishModel(testRef, modelLayer("w.safetensors", "weights"))
+	reading := make(chan struct{}, 1)
+	f := &stallFetcher{fakeFetcher: e.fetch, body: func(ctx context.Context, _ []byte) io.ReadCloser {
+		return &silentBody{ctx: ctx, reading: reading}
+	}}
+	idle := &fakeIdle{}
+	p := stallPuller(t, e, f, idle)
+	missing := []blob{{digest: digestOfBytes([]byte("weights")), size: int64(len("weights"))}}
+	var renews atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		done <- p.fetchAll(context.Background(), testRef, nil, missing, nil, func() { renews.Add(1) })
+	}()
+	<-reading
+	idle.mu.Lock()
+	fire := idle.fire
+	idle.mu.Unlock()
+	fire()
+	if err := <-done; !errors.Is(err, ErrBlobStalled) {
+		t.Fatalf("fetchAll = %v, want a stalled transfer", err)
+	}
+	if n := renews.Load(); n != 0 {
+		t.Errorf("a transfer that moved no byte renewed the lease %d times, want 0", n)
+	}
+}
+
+// oneByteFetcher serves e's blobs one byte per read, so a transfer makes at
+// least as many non-empty reads as its blob has bytes.
+func oneByteFetcher(e *env) *stallFetcher {
+	return &stallFetcher{fakeFetcher: e.fetch, body: func(_ context.Context, data []byte) io.ReadCloser {
+		return io.NopCloser(iotest.OneByteReader(bytes.NewReader(data)))
+	}}
+}
+
+// TestFetchRenewsPerRead pins that every transfer of one fetchAll renews on
+// each read that returns bytes.
+func TestFetchRenewsPerRead(t *testing.T) {
+	e := newEnv(t)
+	e.fetch.publishModel(testRef, modelLayer("a.safetensors", "alpha"), modelLayer("b.safetensors", "bravo-two"))
+	p := stallPuller(t, e, oneByteFetcher(e), &fakeIdle{})
+	missing := []blob{
+		{digest: digestOfBytes([]byte("alpha")), size: int64(len("alpha"))},
+		{digest: digestOfBytes([]byte("bravo-two")), size: int64(len("bravo-two"))},
+	}
+	var renews atomic.Int32
+	if err := p.fetchAll(context.Background(), testRef, nil, missing, nil, func() { renews.Add(1) }); err != nil {
+		t.Fatalf("fetchAll: %v", err)
+	}
+	if got, want := int(renews.Load()), len("alpha")+len("bravo-two"); got != want {
+		t.Errorf("renew called %d times, want once per one-byte read (%d)", got, want)
+	}
+}
+
+// TestRecheckRefetchRenews pins that recheck passes renew to its refetch: a
+// blob absent at recheck is fetched again, and its bytes renew.
+func TestRecheckRefetchRenews(t *testing.T) {
+	e := newEnv(t)
+	e.fetch.publishModel(testRef, modelLayer("w.safetensors", "weights"))
+	p := stallPuller(t, e, oneByteFetcher(e), &fakeIdle{})
+	need := []blob{{digest: digestOfBytes([]byte("weights")), size: int64(len("weights"))}}
+	var res Result
+	var renews atomic.Int32
+	if err := p.recheck(context.Background(), testRef, nil, need, &res, func() { renews.Add(1) }); err != nil {
+		t.Fatalf("recheck: %v", err)
+	}
+	if !res.Fetched {
+		t.Fatal("recheck did not refetch the absent blob")
+	}
+	if got, want := int(renews.Load()), len("weights"); got != want {
+		t.Errorf("renew called %d times, want once per one-byte read (%d)", got, want)
 	}
 }

@@ -215,3 +215,53 @@ func TestRestartContainerDuringDeleteKillsTheLateSpawn(t *testing.T) {
 		t.Errorf("deleted pod still tracks %v", tracked)
 	}
 }
+
+// TestRestartContainerReaperStopsOnClose pins that a restarted process's
+// supervision ends with the pod's: Close cancels it, instead of waiting out its
+// whole grace and returning ErrSupervisionNotStopped. The replacement's exit is
+// never reported, so only that cancel can end its reaper.
+func TestRestartContainerReaperStopsOnClose(t *testing.T) {
+	w := newBlockingWaiter()
+	rt := newTestRuntime(t, Deps{Spawner: &fakeSpawner{}, Waiter: w})
+	// The restart SIGKILLs the old group; releasing its pid lets the restart
+	// observe that exit and re-spawn.
+	rec := &recordingSignalGroup{onKill: func(pid int) { w.release(pid) }}
+	rt.signalGroup = rec.signal
+	mustCreatePod(t, rt, hostBinBox(rt, "pod-rc"))
+
+	// The RPC's own ctx ends with it, and must not end the new supervision.
+	ctx, cancel := context.WithCancel(context.Background())
+	resp, err := rt.RestartContainer(ctx, &runtimev1.RestartContainerRequest{
+		PodId: "pod-rc", Container: "main", Reason: "liveness probe failed",
+	})
+	cancel()
+	if err != nil || resp.GetError() != nil {
+		t.Fatalf("RestartContainer = (%v, %v), want success", resp, err)
+	}
+
+	p, ok := rt.lookupPod("pod-rc")
+	if !ok {
+		t.Fatal("pod-rc is not registered after the restart")
+	}
+	p.mu.Lock()
+	proc := p.containers[0].proc
+	p.mu.Unlock()
+	if got := proc.PID(); got != 1002 {
+		t.Fatalf("tracked pid = %d, want the replacement's 1002", got)
+	}
+	select {
+	case <-proc.Done():
+		t.Fatal("the replacement's supervision ended before Close")
+	default:
+	}
+
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close after a restart: %v", err)
+	}
+	// Close returned nil only after seeing Done closed.
+	select {
+	case <-proc.Done():
+	default:
+		t.Error("the replacement's reaper is still running after Close")
+	}
+}

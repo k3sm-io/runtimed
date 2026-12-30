@@ -93,7 +93,11 @@ func (p *Puller) reserve(ctx context.Context, missing []blob) (*image.Reservatio
 // fetchAll transfers and commits every blob in missing, at most
 // MaxConcurrentLayers at a time across the whole process. The first failure
 // cancels the rest; partials of the cancelled transfers survive for a retry.
-func (p *Puller) fetchAll(ctx context.Context, ref string, cred *image.RegistryCredential, missing []blob, _ *image.Reservation) error {
+//
+// renew keeps the pull's lease alive while its bytes arrive. It is required,
+// and is called from every transfer, concurrently, on each read that returns
+// bytes.
+func (p *Puller) fetchAll(ctx context.Context, ref string, cred *image.RegistryCredential, missing []blob, _ *image.Reservation, renew func()) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
@@ -105,7 +109,7 @@ func (p *Puller) fetchAll(ctx context.Context, ref string, cred *image.RegistryC
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := p.fetchOne(ctx, ref, cred, b); err != nil {
+			if err := p.fetchOne(ctx, ref, cred, b, renew); err != nil {
 				errMu.Lock()
 				if first == nil {
 					first = err
@@ -147,8 +151,9 @@ func (p *Puller) claim(ctx context.Context, digest string) (func(), error) {
 }
 
 // fetchOne brings one blob into the cache: resume its partial with a Range
-// request, then commit it through CommitBlob, which re-hashes it.
-func (p *Puller) fetchOne(ctx context.Context, ref string, cred *image.RegistryCredential, b blob) error {
+// request, then commit it through CommitBlob, which re-hashes it. renew is
+// passed to transfer.
+func (p *Puller) fetchOne(ctx context.Context, ref string, cred *image.RegistryCredential, b blob, renew func()) error {
 	end, err := p.claim(ctx, b.digest)
 	if err != nil {
 		return err
@@ -168,7 +173,7 @@ func (p *Puller) fetchOne(ctx context.Context, ref string, cred *image.RegistryC
 		Digest: b.digest,
 		Size:   b.size,
 		Transfer: func(f *os.File, have int64) error {
-			return p.transfer(ctx, ref, cred, b, f, have)
+			return p.transfer(ctx, ref, cred, b, f, have, renew)
 		},
 		Commit: func(replay func(io.Writer) error) error {
 			_, err := p.deps.Blobs.CommitBlob(b.digest, b.size, replay)
@@ -186,7 +191,9 @@ func (p *Puller) fetchOne(ctx context.Context, ref string, cred *image.RegistryC
 // A watchdog cancels the transfer when no byte arrives for the stall timeout,
 // from the request through the last read of the body; every byte re-arms it.
 // There is no overall deadline: a transfer that keeps moving is never cut off.
-func (p *Puller) transfer(ctx context.Context, ref string, cred *image.RegistryCredential, b blob, f *os.File, have int64) error {
+// Every read that returns bytes also calls renew, so the pull's lease outlives a
+// slow transfer for as long as it keeps moving; a stalled one renews nothing.
+func (p *Puller) transfer(ctx context.Context, ref string, cred *image.RegistryCredential, b blob, f *os.File, have int64, renew func()) error {
 	tctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stall := p.cfg.StallTimeout
@@ -217,7 +224,10 @@ func (p *Puller) transfer(ctx context.Context, ref string, cred *image.RegistryC
 	if _, err := f.Seek(have, io.SeekStart); err != nil {
 		return fmt.Errorf("seek partial %s: %w", b.digest, err)
 	}
-	progress := &progressReader{r: body, moved: func() { timer.Reset(stall) }}
+	progress := &progressReader{r: body, moved: func() {
+		timer.Reset(stall)
+		renew()
+	}}
 	n, cerr := io.Copy(struct{ io.Writer }{f}, io.LimitReader(progress, b.size-have+1))
 	serr := f.Sync()
 	if have+n > b.size {
