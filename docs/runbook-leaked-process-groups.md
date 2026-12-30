@@ -1,10 +1,12 @@
 # Recovering a leaked pod process group (keep-and-warn)
 
 What to do when the daemon logs an "orphaned pod process group leaked" warning
-at startup and keeps warning on every subsequent restart. This is the
+at startup and repeats it on later restarts. This is the
 **keep-and-warn** outcome of the startup pod reap (`pkg/runtime/podreap.go`):
-a deliberate, bounded-safety trade, not a bug, and not something the daemon
-will resolve on its own.
+a deliberate, bounded-safety trade, not a bug. The daemon resolves it on its own
+in two cases only: the group is gone, or the daemon can prove that no process in
+it is the pod's (see "When the daemon drops the record by itself" below). It
+never kills the group.
 
 ## How you got here
 
@@ -25,22 +27,63 @@ spawn. Three outcomes follow from that:
 - leader present, start time differs (the kernel recycled the pgid to an
   unrelated process) → dropped, never signalled;
 - **leader absent, but the group is non-empty (a grandchild keeps it alive)**
-  → **keep-and-warn**.
+  → **keep-and-warn**, unless every member is proven not to be the pod's.
 
 The third case is what you're looking at. With the leader gone there is no
 start time left to compare, so the reap can no longer *prove* the surviving
-group is the one it recorded. It refuses to guess in either direction: it will
-not kill (a recycled pgid can belong to an unrelated leader's children, and that
-would be a wrong-target root `SIGKILL`), and it will not drop the record
-either (the leak is real and dropping the record would make it untraceable).
-It keeps the record and warns instead.
+group is the one it recorded. It will not kill (a recycled pgid can belong to an
+unrelated leader's children, and that would be a wrong-target root `SIGKILL`).
+It drops the record only on proof that the group is not the pod's. Without that
+proof the leak may be real, and dropping the record would make it untraceable,
+so it keeps the record and warns instead. The one exception to the kill rule is
+a container that ran under a resident shim: when that container is still alive
+under its own recorded start time, the group is proven to be the pod's and is
+killed.
+
+### When the daemon drops the record by itself
+
+Every process of a pod runs under a sandbox policy that it cannot drop. A group
+with no leader is therefore not the pod's when none of its members is sandboxed:
+the kernel gave the number to something else. The daemon accepts this only when
+all of these hold:
+
+- it could ask about every member, and none is sandboxed;
+- no member is a zombie, and a second listing of the group shows exactly the
+  same processes;
+- a container that ran under a resident shim was recorded, and is not a member.
+
+The next daemon start then removes the record, unless a recorded survivor of the
+pod is still alive outside the group. **Nothing is signalled**: the processes
+belong to something else and keep running. The start logs one line:
+
+```
+startup pod reap: dropping a record whose process group is not the pod's (nothing signalled)
+```
+
+with `pod`, `container`, `pgid`, `reason`, `members` (at most 16 pids) and
+`memberCount`. A record that disappeared with this line in the log was not
+tampered with. Before that start, a create for the pod is no longer refused over
+such a group. Each create that is let through logs one line for each such
+record, with the same fields and `recordDir`, and leaves the record in place:
+
+```
+creating a pod beside a recorded process group that is not the pod's (not signalled)
+```
+
+So a group that is still warned about has at least one member that is sandboxed
+or could not be checked, or a shim's container that was not recorded, or it
+changed while it was checked. A sandboxed member is not always the pod's: many
+applications of the host are sandboxed too, and so are other pods.
 
 ## What the daemon did, and did not do
 
-- **Kept** the on-disk record file. It is not removed.
+This is what happened when you see the warning, not when the record was dropped
+as above.
+
+- **Kept** the on-disk record file.
 - **Logged one line** the moment the decision was made, and will log the same
-  line again on every future daemon start for as long as the record and the
-  live group both persist:
+  line again on every future daemon start until the group is gone, or is proven
+  not to be the pod's:
 
   ```
   orphaned pod process group leaked: leader gone but group still alive via a descendant (kept, not killed; will re-warn each start)
@@ -50,8 +93,10 @@ It keeps the record and warns instead.
 - **Did not signal the group.** No `SIGTERM`, no `SIGKILL`, nothing. The
   processes keep running exactly as they were.
 - **Did not remove anything.** Whatever the surviving descendant(s) hold
-  (memory, open ports, `lo0` bindings) stays held until someone acts.
-- **Refuses `CreatePod` for that pod id** with the error "a recorded process
+  (memory, open ports, `lo0` bindings) stays held until they exit or someone
+  acts.
+- **Refuses `CreatePod` for that pod id**, until the group is gone or is proven
+  not to be the pod's, with the error "a recorded process
   group of the pod is still alive". The error names only the pod; the details
   are in the daemon log. The same refusal can appear after a delete left
   survivors, and when the pod's records cannot be read. A duplicate create in
@@ -132,16 +177,19 @@ sudo /bin/sh -c 'case "$1" in ""|0*|1|*[!0123456789]*|??????????*) echo "refused
     the pod then runs beside a group that may be the pod's. Inspect the group
     with the command above first and decide with step 3 whether it is the
     pod's. If it is, use recovery branch (a). If it is not, use branch (b).
-- **No `PID == PGID` member** (the expected keep-and-warn shape): every
-  surviving process is a descendant of the original leader, which has exited.
-  This is the group you're deciding about below.
+- **No `PID == PGID` member** (the expected keep-and-warn shape): the group's
+  leader has exited. The processes are descendants of the pod's leader, or of an
+  unrelated one that was given the same number later. The daemon could not prove
+  the second. This is the group you're deciding about below.
 
 **3. Distinguish a real leak from pgid reuse.** A pgid is a small, reused
 kernel identifier: after the original leader exits, nothing stops some
 unrelated later process from being assigned the same number as *its own*
 session leader, at which point the listing in step 2 would show a
 plausible-looking but entirely unrelated process tree. This is exactly why the
-reap itself refuses to guess. Cross-check by hand:
+reap itself refuses to guess. It has already ruled out a group in which it could
+see that no process is sandboxed, so expect a sandboxed member here, the pod's or
+another program's. Cross-check by hand:
 
 - Does the `command` column look like the container's actual entrypoint /
   image, or like something unrelated (a shell, an editor, a completely
@@ -176,11 +224,14 @@ one, or restart the daemon.
 
 If the processes are not gone, go by the reason in the log:
 
-- **`recorded survivors alive`**: the group itself may be empty, but a process
+- **`recorded survivors alive`**: the group itself may be empty, or may now hold
+  only processes that are not the pod's, but a process
   of the pod that outlived its container is still running. The record's
   `survivors` list gives each one's `pid` and `startUnixNano`. Look at it with
   the command below. The next daemon start kills each one that still matches
-  its record, so do not signal it by hand. Do not remove the record while one
+  its record, so do not signal it by hand. One that has moved to another session
+  since does not match, and is not signalled. While the group has members but no
+  leader, the record is kept for it. Do not remove the record while one
   is alive.
 
   ```
@@ -377,9 +428,11 @@ The next daemon start would remove it too.
   kill it," to force past keep-and-warn.** The refusal is not a privilege
   problem: the reap has the privilege to signal the group already. It
   refuses because it cannot *prove* the group is still the one it recorded,
-  and a recycled pgid can belong to an unrelated process tree. Loosening the
-  exact-identity check to make this case auto-resolve reopens the wrong-target
-  kill this design exists to prevent.
+  and a recycled pgid can belong to an unrelated process tree. What the daemon
+  does resolve by itself is the record of a group proven not to be the pod's,
+  and it signals nothing when it does. Loosening the
+  exact-identity check so that a start kills such a group reopens the
+  wrong-target kill this design exists to prevent.
 
 ## Beyond this runbook
 
