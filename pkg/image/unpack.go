@@ -565,6 +565,10 @@ func (u *Unpacker) Unpack(ctx context.Context, mfst *runtimev1.ImageManifest, po
 type treeLocation struct {
 	// dir is the absolute directory the committed tree lives at.
 	dir string
+	// storeRoot is the store dir lives under (Cache.UnpackedRoot or
+	// Cache.SnapshotsRoot). openCommitted reads the record through an os.Root
+	// opened here, so no component below the store can lead out of it.
+	storeRoot string
 	// key is the content-addressed identity dir is named by: TreeKey under the
 	// native dialect, the OCI chain id under Linux.
 	key string
@@ -635,8 +639,10 @@ func (u *Unpacker) locate(mfst *runtimev1.ImageManifest, policy UnpackPolicy) (t
 	}
 	if policy.Semantics == SemanticsLinux {
 		loc.dir = u.cache.snapshotDir(h.Algorithm, h.Hex)
+		loc.storeRoot = u.cache.SnapshotsRoot()
 	} else {
 		loc.dir = u.cache.treeDir(h.Algorithm, h.Hex)
+		loc.storeRoot = u.cache.UnpackedRoot()
 	}
 	return loc, nil
 }
@@ -727,13 +733,35 @@ func (u *Unpacker) refuseCaseMerge(t *Tree, dstRootfs string) error {
 // consistent one.
 //
 // A directory with no record, an undecodable record, a record of an unknown
-// version, or a record whose key or policy disagrees with the path is
-// ErrTreeInconsistent — refused, not rebuilt over. Rebuilding over it would mean
+// version, a record larger than treeRecordLimit, a record path that is a
+// symlink or not a regular file, a tree directory that is a symlink, or a
+// record whose key or policy disagrees with
+// the path is ErrTreeInconsistent — refused, not rebuilt over. Rebuilding over it would mean
 // writing into a directory whose provenance is unknown while another process may
 // still be cloning out of it.
 func (u *Unpacker) openCommitted(loc treeLocation, policy UnpackPolicy) (*Tree, bool, error) {
 	dir, key := loc.dir, loc.key
-	buf, err := os.ReadFile(filepath.Join(dir, loc.recordName))
+	// The record is read the way readTreeRecord reads it: through readAnchored
+	// on an os.Root at the store, so neither the tree directory nor any
+	// component under the store may be a symlink, the final component is
+	// opened with recordOpenFlags (no symlink followed, no block on a FIFO), and
+	// readCheckedRecord refuses anything not a regular file or larger than
+	// treeRecordLimit, the cap writeTreeRecord enforces. An over-cap record is
+	// refused like an undecodable one, never read whole and never rebuilt over.
+	// A missing store, tree directory or record is a miss.
+	rel, err := filepath.Rel(loc.storeRoot, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, false, fmt.Errorf("%w: tree %s is not under its store", ErrTreeInconsistent, quoteBounded(key, maxDigestLen))
+	}
+	root, err := os.OpenRoot(loc.storeRoot)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("%w: anchor store for %s: %v", ErrTreeInconsistent, quoteBounded(key, maxDigestLen), boundErr(unwrapPath(err)))
+	}
+	buf, err := readAnchored(root, filepath.Join(rel, loc.recordName), treeRecordLimit)
+	root.Close()
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -1149,6 +1177,39 @@ func ReadOwnershipSidecar(path string) ([]OwnershipEntry, error) {
 // constrain any entry this package writes.
 const maxOwnershipLineBytes = 64 << 10
 
+// maxTreeRecordBytes bounds one tree record (TreeRecordName or
+// SnapshotRecordName) at its writer, writeTreeRecord, and at both of its
+// readers, Unpacker.openCommitted and readTreeRecord, so the writer can never
+// commit a record its readers refuse.
+//
+// It is a SIZE FENCE, not a layer-count policy: it exists to stop an unbounded
+// write and an unbounded read, and it is sized so that every record the inputs'
+// own caps admit fits. A record is a small fixed envelope plus, per layer, one
+// quoted digest in Layers (about 74 bytes for sha256) natively, and on the
+// Linux path that digest plus one more in DiffIDs, about 148 bytes per layer in
+// total (74 for the layer digest, 74 for the diff id). The manifest that
+// supplies the layers is capped at 4 MiB when its index entry is recorded
+// (maxIndexManifestBytes, index.go) and the Linux path's config that supplies
+// the diffIDs at 4 MiB (maxArchiveMetadataBytes, load.go). A layer descriptor
+// the unpacker can apply costs at least about 147 bytes of manifest (it must
+// carry one of the closed set of layer media types), so a 4 MiB manifest names
+// at most about 28,500 layers (4 MiB / 147 bytes): times 74 bytes, about
+// 2.0 MiB of record natively, and times 148 bytes, about 4.0 MiB on the Linux
+// path. 5 MiB keeps headroom over both.
+const maxTreeRecordBytes = 5 << 20
+
+// ErrTreeRecordTooLarge reports that a serialized tree record is larger than
+// its readers will accept (maxTreeRecordBytes). writeTreeRecord refuses such a
+// record and writes nothing: committed, it would make the tree read back as
+// ErrTreeInconsistent on every later unpack of the same image.
+var ErrTreeRecordTooLarge = errors.New("image: tree record exceeds its size cap")
+
+// treeRecordLimit is the ceiling writeTreeRecord, openCommitted and
+// readTreeRecord all apply. It equals maxTreeRecordBytes; it is a variable only
+// so a test can lower it instead of building a 5 MiB record, and the readers
+// read it too so a lowered value moves all three together.
+var treeRecordLimit = int64(maxTreeRecordBytes)
+
 // writeTreeRecord writes the tree's record. It is written inside the staging
 // directory before the commit rename, so the record and the payload become
 // visible in the same atomic step — there is deliberately no window in which a
@@ -1158,6 +1219,12 @@ func writeTreeRecord(path string, rec treeRecord) error {
 	buf, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("encode tree record: %w", err)
+	}
+	// Refuse, before anything touches disk, a record the readers would refuse:
+	// committed, it would make the tree ErrTreeInconsistent for good. The error
+	// states the size and the limit only, none of the record's bytes.
+	if n := int64(len(buf)); n > treeRecordLimit {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrTreeRecordTooLarge, n, treeRecordLimit)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {

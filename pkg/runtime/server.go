@@ -109,7 +109,10 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 	p, reason, err := r.createPod(ctx, box)
 	if err != nil {
 		r.log.Error("create pod failed", "pod", box.GetPodId(), "reason", reason.String(), "err", err)
-		_ = r.removePodDir(box.GetPodId())
+		// This cleanup is also what clears an invalid reachability record the
+		// create refused (image.ErrPodReferencesInvalid), so a retry starts
+		// clean; a failure here leaves that record, so it is logged.
+		r.removePodDirOrWarn(box.GetPodId())
 		r.releasePodArtifacts(ctx, box, 1)
 		return createFailure(reason, err), nil
 	}
