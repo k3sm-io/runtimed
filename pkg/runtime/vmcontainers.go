@@ -294,6 +294,31 @@ func materializeStartError(name, ref string, err error) error {
 	return withClientMessage(fmt.Sprintf("container %s: image %q could not be materialized; the daemon log has the cause", name, ref), err)
 }
 
+// vmMergeFailure is the reason and error of a vm pod's container name whose
+// image.MergeRunSpec failed with err. Only the merge's own refusals publish
+// their text (mergeRunSpecError).
+func vmMergeFailure(name string, err error) (runtimev1.FailureReason, error) {
+	merged := mergeRunSpecError(err)
+	switch {
+	case errors.Is(err, image.ErrRunAsNonRoot):
+		// The kubelet's surface for this refusal is the CONTAINER waiting with
+		// CreateContainerConfigError and the pod Pending, not a dead pod.
+		// CONTAINER_CONFIG is container-class, which is what the provider
+		// parks as a waiting container on the vm spine (one guest per pod, so
+		// there is no partly started pod to hold the state). The message
+		// starts with "container <name>:" so the provider can attribute it,
+		// and the kubelet's refusal is its text (tenantText).
+		return runtimev1.FailureReason_FAILURE_REASON_CONTAINER_CONFIG, fmt.Errorf("container %s: %w", name, merged)
+	case errors.Is(err, image.ErrRunSpecInvalid):
+		// No command anywhere is a POD-SPEC verdict with nothing to retry.
+		return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, fmt.Errorf("%w: %w", errInvalidPodBox, merged)
+	default:
+		// Never errInvalidPodBox, which would publish the text of an error not
+		// worded for the pod's owner.
+		return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, fmt.Errorf("container %s: %w", name, merged)
+	}
+}
+
 // resolveVMContainer resolves one container: pull, read the image config, merge
 // it with the pod spec, and map the result onto the guest carrier — plus the
 // host-side record of what the image step did (vmImagePull).
@@ -420,21 +445,9 @@ func (r *Runtime) resolveVMContainer(ctx context.Context, box *runtimev1.PodBox,
 			withClientMessage(fmt.Sprintf("container %s: image %q could not be read; the daemon log has the cause", name, ref), fmt.Errorf("read image config for %q: %w", ref, err)))
 	}
 	run, err := image.MergeRunSpec(runCfg, runSpecRequest(box, c, int64(cred.UID)))
-	switch {
-	case errors.Is(err, image.ErrRunAsNonRoot):
-		// The kubelet's surface for this refusal is the CONTAINER waiting with
-		// CreateContainerConfigError and the pod Pending, not a dead pod.
-		// CONTAINER_CONFIG is container-class, which is what the provider
-		// parks as a waiting container on the vm spine (one guest per pod, so
-		// there is no partly started pod to hold the state). The message
-		// starts with "container <name>:" so the provider can attribute it,
-		// and the kubelet's refusal is its text (tenantText).
-		return failed(runtimev1.FailureReason_FAILURE_REASON_CONTAINER_CONFIG, tenantText(err))
-	case err != nil:
-		// Any other merge refusal (no command anywhere) is a POD-SPEC verdict
-		// with nothing to retry, as before.
-		return resolvedVMContainer{}, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
-			fmt.Errorf("%w: %w", errInvalidPodBox, err)
+	if err != nil {
+		reason, err := vmMergeFailure(name, err)
+		return resolvedVMContainer{}, reason, err
 	}
 	run.Env = withHostnameEnv(run.Env, box.GetHostname())
 	imageUser := vmImageUser(run, cred.GID)
