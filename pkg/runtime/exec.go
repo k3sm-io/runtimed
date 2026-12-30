@@ -264,8 +264,12 @@ func (r *Runtime) resolveExecCommand(ctx context.Context, p *pod, c *runtimev1.C
 		return cmdv, nil
 	}
 	policy := p.box.GetSignaturePolicy()
+	var rootfsDir os.FileInfo
+	if fi := p.rootfsDir.Load(); fi != nil {
+		rootfsDir = *fi
+	}
 	err = p.execGates.do(ctx, bin, func(ctx context.Context) error {
-		err := r.gateSignature(ctx, policy, rootfs, bin, false)
+		err := r.gateSignature(ctx, policy, rootfs, rootfsDir, bin, false)
 		switch classifyExecGate(ctx, err) {
 		case execGatePassed, execGateCancelled:
 		case execGateTimedOut:
@@ -437,7 +441,8 @@ func execLostSentence(argv0 string) string {
 // resolveImageArgv0 bounds the name, and this bounds the place, which start
 // leaves to the profile: a link in the rootfs is walked with chroot semantics
 // (pathsafe.WalkInRoot) and one that leaves the root is refused, so the daemon
-// never names a host file on the pod's say-so. The walk describes the tree at
+// never names a host file on the pod's say-so. The rootfs's own name is opened
+// without following a link, for the same reason. The walk describes the tree at
 // this moment, and the pod can write the tree. A link swapped in afterwards runs
 // under the pod's profile with the pod's identity, which is what the pod could
 // already do by exec'ing that file itself.
@@ -452,7 +457,7 @@ func resolveImageExecPath(rootfs, argv0 string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	root, err := os.OpenRoot(rootfs)
+	root, err := pathsafe.OpenRootNoFollow(rootfs)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", false, nil

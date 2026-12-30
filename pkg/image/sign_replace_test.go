@@ -23,6 +23,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"k3sm.io/runtimed/pkg/pathsafe"
 )
 
 // signReplaceRig is a root (the pod rootfs) and a staging dir side by side under
@@ -117,7 +119,7 @@ func TestSignByReplaceNeverFollowsASymlinkSwappedInAfterResolution(t *testing.T)
 				t.Fatal(err)
 			}
 			var signed []string
-			err := signByReplace(context.Background(), r.staging, r.root, r.bin, appendSign(&signed),
+			err := signByReplace(context.Background(), r.staging, r.root, nil, r.bin, appendSign(&signed),
 				func(string) { tc.swap(t, r, outsideDir) })
 			if !errors.Is(err, ErrSignTarget) {
 				t.Fatalf("err = %v, want ErrSignTarget", err)
@@ -132,6 +134,63 @@ func TestSignByReplaceNeverFollowsASymlinkSwappedInAfterResolution(t *testing.T)
 	}
 }
 
+// TestSignRootRefusesALinkedRootfs pins that signing never leaves the directory
+// the image was materialized into: a pod can replace the rootfs name after the
+// materialize, so a link there, or another directory in its place, is refused
+// before anything is signed, and what the name now reaches is unchanged.
+func TestSignRootRefusesALinkedRootfs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// replace puts something else at the rootfs name; victim holds bin/app.
+		replace func(root, victim string) error
+		// known reports whether the caller knows the materialized directory.
+		known bool
+	}{
+		{"link", func(root, victim string) error { return os.Symlink(victim, root) }, false},
+		{"link_with_known_directory", func(root, victim string) error { return os.Symlink(victim, root) }, true},
+		{"another_directory", func(root, victim string) error { return os.Rename(victim, root) }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newSignReplaceRig(t)
+			var want os.FileInfo
+			if tc.known {
+				fi, err := os.Stat(r.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = fi
+			}
+			victim := filepath.Join(filepath.Dir(r.root), "victim")
+			if err := os.MkdirAll(filepath.Join(victim, "bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(victim, "bin", "app"), []byte("victim"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			before := inode(t, filepath.Join(victim, "bin", "app"))
+			if err := os.Rename(r.root, r.root+".orig"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.replace(r.root, victim); err != nil {
+				t.Fatal(err)
+			}
+
+			var signed []string
+			err := signByReplace(context.Background(), r.staging, r.root, want, r.bin, appendSign(&signed), nil)
+			if !errors.Is(err, ErrSignTarget) || !errors.Is(err, pathsafe.ErrSymlinkedPath) {
+				t.Errorf("err = %v, want ErrSignTarget wrapping ErrSymlinkedPath", err)
+			}
+			if len(signed) != 0 {
+				t.Errorf("signed %v, want nothing signed", signed)
+			}
+			// r.bin reaches the victim's file through the replaced name.
+			if got := readString(t, r.bin); got != "victim" || inode(t, r.bin) != before {
+				t.Errorf("victim bin/app = %q (inode changed: %v), want it untouched", got, inode(t, r.bin) != before)
+			}
+		})
+	}
+}
+
 // TestSignStagingIsPrivate pins that the staging dir, where the copy is signed by
 // name, is a 0700 directory owned by the daemon's uid (root, when run as root),
 // and that a staging dir anyone else could write is refused before any copy.
@@ -139,7 +198,7 @@ func TestSignStagingIsPrivate(t *testing.T) {
 	t.Run("created-0700-and-owned-by-the-daemon", func(t *testing.T) {
 		r := newSignReplaceRig(t)
 		var signed []string
-		if err := signByReplace(context.Background(), r.staging, r.root, r.bin, appendSign(&signed), nil); err != nil {
+		if err := signByReplace(context.Background(), r.staging, r.root, nil, r.bin, appendSign(&signed), nil); err != nil {
 			t.Fatalf("signByReplace: %v", err)
 		}
 		fi, err := os.Lstat(r.staging)
@@ -175,7 +234,7 @@ func TestSignStagingIsPrivate(t *testing.T) {
 			t.Fatal(err)
 		}
 		var signed []string
-		err := signByReplace(context.Background(), r.staging, r.root, r.bin, appendSign(&signed), nil)
+		err := signByReplace(context.Background(), r.staging, r.root, nil, r.bin, appendSign(&signed), nil)
 		if !errors.Is(err, ErrSignStaging) {
 			t.Fatalf("err = %v, want ErrSignStaging", err)
 		}
@@ -194,7 +253,7 @@ func TestSignStagingIsPrivate(t *testing.T) {
 			t.Fatal(err)
 		}
 		var signed []string
-		err := signByReplace(context.Background(), r.staging, r.root, r.bin, appendSign(&signed), nil)
+		err := signByReplace(context.Background(), r.staging, r.root, nil, r.bin, appendSign(&signed), nil)
 		if !errors.Is(err, ErrSignStaging) {
 			t.Fatalf("err = %v, want ErrSignStaging", err)
 		}
@@ -211,7 +270,7 @@ func TestSignByReplaceFailureLeavesPathAlone(t *testing.T) {
 	errSign := errors.New("sign failed")
 	t.Run("sign-error-removes-temp", func(t *testing.T) {
 		r := newSignReplaceRig(t)
-		err := signByReplace(context.Background(), r.staging, r.root, r.bin,
+		err := signByReplace(context.Background(), r.staging, r.root, nil, r.bin,
 			func(context.Context, string, string) error { return errSign }, nil)
 		if !errors.Is(err, errSign) {
 			t.Fatalf("err = %v, want %v", err, errSign)
@@ -238,7 +297,7 @@ func TestSignByReplaceFailureLeavesPathAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 		var signed []string
-		err := signByReplace(context.Background(), r.staging, r.root, outside, appendSign(&signed), nil)
+		err := signByReplace(context.Background(), r.staging, r.root, nil, outside, appendSign(&signed), nil)
 		if !errors.Is(err, ErrSignTarget) {
 			t.Fatalf("err = %v, want ErrSignTarget", err)
 		}

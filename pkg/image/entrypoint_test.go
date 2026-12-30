@@ -123,7 +123,7 @@ func TestSignByReplaceSaysWhenTheEntrypointIsNotInTheImage(t *testing.T) {
 			var signed []string
 			sign := func(_ context.Context, p, _ string) error { signed = append(signed, p); return nil }
 			var resolved string
-			err := signByReplace(context.Background(), staging, root, filepath.Join(root, filepath.FromSlash(s.argv0)), sign,
+			err := signByReplace(context.Background(), staging, root, nil, filepath.Join(root, filepath.FromSlash(s.argv0)), sign,
 				func(r string) { resolved = r })
 			if s.wantErr != nil {
 				if !errors.Is(err, s.wantErr) {

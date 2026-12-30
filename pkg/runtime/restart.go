@@ -134,7 +134,11 @@ func (r *Runtime) RestartContainer(ctx context.Context, req *runtimev1.RestartCo
 	// accounting) and it would miss the reverse-order teardown. The supervision
 	// (reaper + watchContainerExit) must outlive this RPC, so detach the spawn
 	// context from the RPC's cancellation (the pull/sign/wrap during a restart are
-	// fast/cache-backed).
+	// fast/cache-backed). It must still stop with the pod, so once the replacement
+	// is installed, the pod-lifetime supervision context's cancel (DeletePod,
+	// Runtime.Close) is forwarded to it. The spawn does not run under p.supCtx
+	// itself: a delete racing the restart would then abort the image step, and
+	// the caller would get an internal error instead of the being-deleted answer.
 	restartRootfs, err := r.rootfsPath(p.box)
 	if err != nil {
 		return restartFailure(codes.InvalidArgument, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, "restart %s: %v", req.GetPodId(), err), nil
@@ -143,8 +147,10 @@ func (r *Runtime) RestartContainer(ctx context.Context, req *runtimev1.RestartCo
 	// also the floor on its log file's instance number — so the new instance
 	// writes <n+1>.log and the run being replaced keeps its own file for
 	// `kubectl logs --previous` to read.
-	newCP, reason, err := r.startContainer(context.WithoutCancel(ctx), p, restartRootfs, spec, initDeclared, oldRestartCount+1)
+	spawnCtx, cancelSpawn := context.WithCancel(context.WithoutCancel(p.supCtx))
+	newCP, reason, err := r.startContainer(spawnCtx, p, restartRootfs, spec, initDeclared, oldRestartCount+1)
 	if err != nil {
+		cancelSpawn()
 		r.clearRestarting(ctx, p, oldCP)
 		r.log.Error("restart: re-spawn failed", "pod", req.GetPodId(), "container", oldCP.name, "err", failureLogText(err))
 		return restartFailure(codes.Internal, reason, "restart %s/%s: %s", req.GetPodId(), oldCP.name, startErrorReply(stageStart, err)), nil
@@ -202,6 +208,8 @@ func (r *Runtime) RestartContainer(ctx context.Context, req *runtimev1.RestartCo
 		// the reason the re-spawn was: the pod-lifetime context is cancelled by
 		// the very teardown that made this install unwelcome.
 		r.killUntrackedSpawn(context.WithoutCancel(ctx), p, newCP, err.Error())
+		// Its reaper has had the kill's observation wait; end it now.
+		cancelSpawn()
 		// Only now drop the restarting flag: the old process is gone and no
 		// replacement took its place, so the pod must resume ordinary phase
 		// accounting for a container that is simply dead.
@@ -211,6 +219,9 @@ func (r *Runtime) RestartContainer(ctx context.Context, req *runtimev1.RestartCo
 		return restartFailure(codes.FailedPrecondition, installFailureReason(err),
 			"restart %s/%s: %v", req.GetPodId(), oldCP.name, err), nil
 	}
+	// The replacement is the pod's from here, so its supervision ends with the
+	// pod's. This runs at once if that was cancelled during the spawn.
+	context.AfterFunc(p.supCtx, cancelSpawn)
 	r.recomputePhaseLocked(p)
 	// A re-exec de-escalates the pod out of a terminal phase (recomputePhaseLocked
 	// is a pure function of the container states, never a latch).

@@ -57,6 +57,21 @@ func (materializeFailWorld) MaterializeTree(context.Context, *runtimev1.ImageMan
 // artifactDetail marks the artifact store path a failed image volume names.
 const artifactDetail = "ARTIFACT-DETAIL"
 
+// readOnlyPodDirPuller makes podDir unwritable before each pull. The pod's empty
+// image record is written by then, so what fails is recording the pulled image
+// in it, with an error naming podDir.
+type readOnlyPodDirPuller struct {
+	Puller
+	podDir string
+}
+
+func (p readOnlyPodDirPuller) Pull(ctx context.Context, ref string, cred *image.RegistryCredential, policy image.PlatformPolicy, pull runtimev1.ImagePullPolicy) (*image.PullResult, error) {
+	if err := os.Chmod(p.podDir, 0o500); err != nil {
+		return nil, err
+	}
+	return p.Puller.Pull(ctx, ref, cred, policy, pull)
+}
+
 // artifactRef is the image volume reference a vm pod mounts.
 const artifactRef = artifactTestHost + "/models/tiny:v1"
 
@@ -125,18 +140,17 @@ func TestVMStartFailureMessageHidesHostPaths(t *testing.T) {
 			},
 		},
 		{
-			// A directory where the pod's image record belongs: the record of
-			// the pulled image cannot be read back, naming the pod dir.
+			// The pod dir turns read-only during the pull: the pulled image
+			// cannot be added to the pod's record, naming the pod dir.
 			name: "image-record",
 			setup: func(t *testing.T, e env) {
-				if err := os.MkdirAll(filepath.Join(e.podDir, image.PodReferencesName), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				e.rt.puller = readOnlyPodDirPuller{Puller: e.rt.puller, podDir: e.podDir}
+				t.Cleanup(func() { _ = os.Chmod(e.podDir, 0o750) })
 			},
 			reason:   runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
 			sentence: "could not be recorded for the pod; the daemon log has the cause",
 			marker:   "record image references for pod",
-			wants:    func(e env) []string { return []string{e.podDir} },
+			wants:    func(e env) []string { return []string{e.podDir, fs.ErrPermission.Error()} },
 		},
 		{
 			// A file where the pod dir belongs.
@@ -213,7 +227,8 @@ func TestVMStartFailureMessageHidesHostPaths(t *testing.T) {
 			wants:    func(e env) []string { return []string{filepath.Join(e.rt.cfg.Root, "run")} },
 		},
 		{
-			// A file where the PV storage root belongs.
+			// A file where the PV storage root belongs: the claim's namespace
+			// dir cannot be inspected.
 			name: "provision",
 			setup: func(t *testing.T, e env) {
 				e.box.Volumes = []*runtimev1.Volume{{
@@ -230,7 +245,7 @@ func TestVMStartFailureMessageHidesHostPaths(t *testing.T) {
 			sentence: "its persistent volumes could not be provisioned; the daemon log has the cause",
 			marker:   "provision persistent volumes",
 			wants: func(e env) []string {
-				return []string{filepath.Join(e.rt.cfg.Root, "storage", "default", "pgdata")}
+				return []string{filepath.Join(e.rt.cfg.Root, "storage", "default")}
 			},
 		},
 		{
@@ -403,8 +418,8 @@ func TestWrappedStartErrorsReachClientRenderers(t *testing.T) {
 		}
 	})
 
-	// A directory where the pod's image record belongs fails the record with
-	// an error naming the pod dir under the cache root.
+	// A pod dir that turns read-only during the pull fails the record with an
+	// error naming the pod dir under the cache root.
 	t.Run("image-record", func(t *testing.T) {
 		const podID = "pod-image-record-msg"
 		logs := &lockedBuffer{}
@@ -429,9 +444,8 @@ func TestWrappedStartErrorsReachClientRenderers(t *testing.T) {
 			t.Fatal(err)
 		}
 		podDir := rt.cache.PodDir(id)
-		if err := os.MkdirAll(filepath.Join(podDir, image.PodReferencesName), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		rt.puller = readOnlyPodDirPuller{Puller: rt.puller, podDir: podDir}
+		t.Cleanup(func() { _ = os.Chmod(podDir, 0o750) })
 
 		resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
 		if err != nil {
@@ -449,7 +463,7 @@ func TestWrappedStartErrorsReachClientRenderers(t *testing.T) {
 			t.Errorf("failure_reason = %v, want IMAGE_PULL", got)
 		}
 		assertNoHostPaths(t, "waiting message", w.GetMessage(), imageRef, imageRef, sentence, rt.cache.Root(), podDir, rootfs)
-		assertLoggedOnce(t, logs.String(), "record image references for pod", []string{podDir, image.PodReferencesName})
+		assertLoggedOnce(t, logs.String(), "record image references for pod", []string{podDir, fs.ErrPermission.Error()})
 
 		sresp, err := rt.StartContainer(context.Background(), &runtimev1.StartContainerRequest{PodId: podID, Container: "main"})
 		if err != nil {
