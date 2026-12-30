@@ -120,3 +120,63 @@ func TestPodReferencesRefusesOversizedRecord(t *testing.T) {
 		t.Errorf("Roots references = %v, want a:v1 and b:v1 and no huge:v1", refs)
 	}
 }
+
+// TestPodReferencesRefusesUnusableDigest pins that the writer refuses a record
+// naming a digest its readers cannot parse: on disk it would make Roots fail
+// closed for the whole node. The pod's existing record stays byte for byte as it
+// was, no temp file is left, and Roots still succeeds.
+func TestPodReferencesRefusesUnusableDigest(t *testing.T) {
+	t.Parallel()
+
+	valid := "sha256:" + strings.Repeat("1", 64)
+	for _, tc := range []struct {
+		name string
+		root ImageRoot
+	}{
+		{name: "layer that is not hex", root: ImageRoot{Reference: "bad:v1", Config: valid, Layers: []string{"sha256:not-hex"}}},
+		{name: "empty layer", root: ImageRoot{Reference: "bad:v1", Config: valid, Layers: []string{valid, ""}}},
+		{name: "config that is not hex", root: ImageRoot{Reference: "bad:v1", Config: "sha256:not-hex"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, err := NewCache(t.TempDir())
+			if err != nil {
+				t.Fatalf("NewCache: %v", err)
+			}
+			pid, err := ParsePodID("pod-a")
+			if err != nil {
+				t.Fatalf("ParsePodID: %v", err)
+			}
+			if err := c.RecordPodImage(pid, ImageRoot{Reference: "good:v1", Config: valid}); err != nil {
+				t.Fatalf("RecordPodImage(good): %v", err)
+			}
+			rec := filepath.Join(c.PodDir(pid), PodReferencesName)
+			before, err := os.ReadFile(rec)
+			if err != nil {
+				t.Fatalf("read record: %v", err)
+			}
+
+			err = c.RecordPodImage(pid, tc.root)
+			if !errors.Is(err, ErrPodReferencesInvalid) {
+				t.Fatalf("RecordPodImage(bad) = %v, want ErrPodReferencesInvalid", err)
+			}
+			if strings.Contains(err.Error(), c.Root()) {
+				t.Errorf("refusal names a host path: %v", err)
+			}
+			after, err := os.ReadFile(rec)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Errorf("record after the refusal = (%q, %v), want %q", after, err, before)
+			}
+			entries, err := os.ReadDir(c.PodDir(pid))
+			if err != nil {
+				t.Fatalf("ReadDir: %v", err)
+			}
+			if len(entries) != 1 {
+				t.Errorf("pod dir holds %d entries after the refusal, want only the record", len(entries))
+			}
+			if roots, err := c.Roots(); err != nil || len(roots) != 1 {
+				t.Errorf("Roots after the refusal = (%v, %v), want the one good root", roots, err)
+			}
+		})
+	}
+}

@@ -59,8 +59,9 @@ var ErrRootsIncomplete = errors.New("image: reachability root set is incomplete"
 // decodable as the record. EnsurePodReferences refuses it rather than accept it
 // as "already there", because Roots would then fail closed for the whole node.
 // The ensure step leaves the entry untouched; the failed create's pod-dir
-// cleanup is what clears it. Its text names no host path, so it is safe in an
-// RPC response.
+// cleanup is what clears it. writePodReferences returns it too, for a record it
+// is asked to write that names a digest the readers would refuse. Its text names
+// no host path, so it is safe in an RPC response.
 var ErrPodReferencesInvalid = errors.New("image: pod reachability record is not a valid record")
 
 // ErrPodReferencesTooLarge reports that a pod reachability record would
@@ -278,7 +279,14 @@ func (c *Cache) RecordPodImage(podID PodID, root ImageRoot) error {
 // the pod dir), so a crashed write can never leave a TRUNCATED record — which
 // would read back as "this pod references fewer blobs than it does", the one
 // corruption that loses data instead of merely refusing to reclaim it.
+//
+// It refuses, before touching disk, a record its readers would refuse: one
+// naming a digest the store cannot parse, or one over maxPodReferencesBytes.
 func (c *Cache) writePodReferences(podID PodID, roots []ImageRoot) error {
+	if perr := validateRecordDigests(podReferences{Images: roots}); perr != nil {
+		// Already bounded at the source (see validateRecordDigests).
+		return fmt.Errorf("write pod references %s: %w: unusable digest: %v", podID, ErrPodReferencesInvalid, perr)
+	}
 	dir := c.PodDir(podID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create pod dir %s: %w", dir, err)
