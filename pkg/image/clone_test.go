@@ -68,6 +68,34 @@ func TestMaterializeTree(t *testing.T) {
 	}
 }
 
+// TestMaterializeTreeRefusesASourceRootThatIsNotADirectory checks that a source
+// root that is a link or a file fails with ENOTDIR and creates no destination,
+// rather than reporting an empty copy as a success.
+func TestMaterializeTreeRefusesASourceRootThatIsNotADirectory(t *testing.T) {
+	tmp := t.TempDir()
+	mustWrite(t, filepath.Join(tmp, "tree", "f"), "payload", 0o644)
+	mustWrite(t, filepath.Join(tmp, "file"), "not a tree", 0o644)
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(filepath.Join(tmp, "tree"), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, src string }{
+		{"symlink root", link},
+		{"symlink root with trailing slash", link + "/"},
+		{"regular file root", filepath.Join(tmp, "file")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := filepath.Join(t.TempDir(), "dst")
+			if _, err := MaterializeTree(ByteCopier{}, tc.src, dst); !errors.Is(err, syscall.ENOTDIR) {
+				t.Errorf("MaterializeTree: err = %v, want ENOTDIR", err)
+			}
+			if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("destination lstat err = %v, want not exist", err)
+			}
+		})
+	}
+}
+
 // TestByteCopierExclusive checks Clone refuses to clobber an existing dst.
 func TestByteCopierExclusive(t *testing.T) {
 	dir := t.TempDir()
