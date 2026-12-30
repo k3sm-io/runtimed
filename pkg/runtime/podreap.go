@@ -411,13 +411,25 @@ func (r *Runtime) sweepEmptyPodReapDirs() {
 // record is filed under.
 type keptSurvivors struct {
 	container string
-	survivors []ReapSurvivor
+	// leaderStart is the start time of the group's leader as recorded at spawn
+	// (containerProc.leaderStart).
+	leaderStart int64
+	survivors   []ReapSurvivor
 }
 
 // retainPodProcRecord keeps a container's record (<podreap>/<podID>/<pgid>.json)
 // with survivors in it, writing a minimal record when there is none, so the
 // next sweep has their exact instances.
-func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, survivors []ReapSurvivor) error {
+//
+// leaderStart is the group leader's start time as the caller holds it from the
+// record written at spawn (0 when that record had none). It fills a record that
+// has no leader start: a new one, because the file was already removed when the
+// group emptied, or one that did not parse. Without it a process that later
+// leads a group under the recycled pgid could not be told from the pod's own
+// leader, and the create guard (recordedGroupAlive) would refuse the pod id for
+// as long as that process lives. It is never read from the process table here:
+// by now the pid may name another process. A start already in the file wins.
+func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderStart int64, survivors []ReapSurvivor) error {
 	dir, err := r.podReapDir(podID)
 	if err != nil {
 		return err
@@ -431,6 +443,9 @@ func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, survivo
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return fmt.Errorf("read reap record for pod %s: %w", podID, err)
+	}
+	if rec.StartUnixNano == 0 {
+		rec.StartUnixNano = leaderStart
 	}
 	rec.Survivors = survivors
 	return r.writePodProcRecord(rec)
@@ -463,7 +478,7 @@ func (r *Runtime) retirePodReapRecords(podID string, keep map[int]keptSurvivors)
 	// itself, and recreates the directory if it has to.
 	r.reapStoreMu.Unlock()
 	for pgid, k := range keep {
-		if err := r.retainPodProcRecord(podID, k.container, pgid, k.survivors); err != nil {
+		if err := r.retainPodProcRecord(podID, k.container, pgid, k.leaderStart, k.survivors); err != nil {
 			r.log.Warn("record the survivors of a deleted pod's process tree", "pod", podID, "container", k.container, "err", err)
 		}
 	}
