@@ -80,6 +80,13 @@ import (
 // runbooked leak beats an unbounded wrong-kill. A future maintainer must not
 // "recover" this into a heuristic kill.
 //
+// The one bound on that record: it ends, still without a signal, once every
+// member of the group is proven not to be the pod's (leaderlessGroupNotPods).
+// Otherwise a stranger's leaderless group under a recycled pgid would keep the
+// warning, and the create guard's refusal of the pod id, for as long as it
+// lives. There is no age limit, because a pod's own descendant may live for any
+// length of time.
+//
 // ceiling — setsid escape: a pod that double-fork+setsid's a child leaves the
 // recorded process group entirely; kern.proc.pgrp and kill(-pgid) never see it,
 // so this group-based reap cannot catch it. While the daemon runs, the
@@ -762,7 +769,9 @@ func readPodReapStore(root string, log *slog.Logger) (records []podProcRecord, q
 //   - a record whose non-empty group has NO leader member (Pid == pgid absent —
 //     the leader exited, a grandchild keeps the group alive) is keep-and-warn:
 //     kept and surfaced by the caller as an alerting Warn, never killed (see the
-//     keep-and-warn ceiling in the file header);
+//     keep-and-warn ceiling in the file header). The caller drops it instead,
+//     unsignalled, when the members are proven not to be the pod's
+//     (leaderlessGroupNotPods);
 //   - processes with no record are invisible here by construction — a bystander
 //     can never be selected.
 //
@@ -823,6 +832,47 @@ func startupPodReapDecision(records []podProcRecord, owned map[int]bool, procGro
 		kill = append(kill, rec)
 	}
 	return kill, drop, keepWarn
+}
+
+// leaderlessGroupNotPods reports whether members, the live members of rec's
+// group with no leader among them, are proven not to be the pod's: the kernel
+// recycled the pgid to a stranger whose leader has exited too. It only ever
+// ends a record or a refusal, never authorizes a signal.
+//
+// The proof is that no member runs under a Seatbelt policy. A pod's container
+// always does (the exec-shim refuses to run it otherwise), every descendant
+// inherits the policy, and no process can drop it. Only the start time is
+// re-read after the policy query, which is enough: a pid that still reports the
+// listed start was that same process all along.
+//
+// Every doubt answers false, which keeps the record: no policy probe, a failed
+// query, a member that exited or changed since it was listed, and a sandboxed
+// member, even one that is not the pod's. So does a resident shim's group whose
+// container was not recorded or is a member: the shim is not sandboxed, and its
+// container is not until the exec-shim has applied the profile.
+func (r *Runtime) leaderlessGroupNotPods(rec podProcRecord, members []supervisor.ProcMember) bool {
+	if r.policyProbe == nil || len(members) == 0 {
+		return false
+	}
+	if _, found := leaderMember(members, rec.Pgid); found {
+		return false
+	}
+	if (rec.ShimDir != "" && rec.ChildPid == 0) || childIsRecordedInstance(rec, members) {
+		return false
+	}
+	for _, m := range members {
+		if m.Pid <= 1 {
+			return false
+		}
+		sandboxed, _, ok := r.policyProbe(m.Pid, sandbox.PolicyReadMetadata, r.podReapRoot())
+		if !ok || sandboxed {
+			return false
+		}
+		if start, ok := r.procStart(m.Pid); !ok || start != m.StartUnixNano {
+			return false
+		}
+	}
+	return true
 }
 
 // leaderMember returns the group member that is the process-group LEADER
@@ -1090,6 +1140,14 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 		}
 	}
 	for _, rec := range keepWarn {
+		if members, ok := r.procGroup(rec.Pgid); ok && r.leaderlessGroupNotPods(rec, members) {
+			r.log.Info("startup pod reap: a recorded process group without its leader is not the pod's (not signalled)",
+				"pod", rec.PodID, "container", rec.Container, "pgid", rec.Pgid)
+			if !pinned[keyOf(rec)] {
+				r.removePodProcRecord(rec.PodID, rec.Pgid)
+			}
+			continue
+		}
 		// keep-and-warn: the leader (Pid == pgid) is gone but the group is still
 		// alive via a grandchild. We cannot prove the group is still ours, so we
 		// neither kill (a recycled pgid may host an unrelated leader's children)

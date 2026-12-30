@@ -319,9 +319,11 @@ func (r *Runtime) ownedPgids() map[int]bool {
 // recordedGroupAlive reports whether rec's group, or a survivor it names, is
 // or may be alive. Unlike provenGroupMembers it does not need the leader: a
 // non-empty group whose leader is gone is exactly the leaked shape this guard
-// exists for, so it counts as alive. Only a live leader with a start other
-// than a recorded, non-zero one, and no recorded container or survivor
-// matching, is read as a recycled pgid that is not this pod's. A record with
+// exists for, so it counts as alive. Two shapes are read as a recycled pgid
+// that is not this pod's, when no recorded container or survivor matches: a
+// live leader with a start other than a recorded, non-zero one, and a group
+// without a leader whose every member is proven not to be the pod's
+// (leaderlessGroupNotPods). A record with
 // no leader start (recordPodProc writes 0 when the leader's start could not
 // be read) cannot tell a recycled pgid from its own leader, so a live leader
 // under it counts as alive.
@@ -358,6 +360,9 @@ func (r *Runtime) recordedGroupAlive(rec podProcRecord, owned bool) (liveRecorde
 	}
 	leader, found := leaderMember(members, rec.Pgid)
 	switch {
+	case !found && r.leaderlessGroupNotPods(rec, members):
+		g.why = "recorded survivors alive"
+		return g, len(g.survivors) > 0
 	case !found:
 		g.why = "leader gone, group not empty"
 		return g, true
