@@ -421,6 +421,10 @@ type keptSurvivors struct {
 // with survivors in it, writing a minimal record when there is none, so the
 // next sweep has their exact instances.
 //
+// The record on disk is read under the create guard's limits
+// (readPodReapRecordFile). One that breaks them is an error and is left as it
+// is, so the guard refuses the pod id over it.
+//
 // leaderStart is the group leader's start time as the caller holds it from the
 // record written at spawn (0 when that record had none). It fills a record that
 // has no leader start: a new one, because the file was already removed when the
@@ -435,7 +439,7 @@ func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderS
 		return err
 	}
 	rec := podProcRecord{PodID: podID, Container: container, Pgid: pgid}
-	data, err := os.ReadFile(filepath.Join(dir, strconv.Itoa(pgid)+".json"))
+	data, err := readPodReapRecord(dir, strconv.Itoa(pgid)+".json")
 	switch {
 	case err == nil:
 		if jerr := json.Unmarshal(data, &rec); jerr != nil {
@@ -449,6 +453,18 @@ func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderS
 	}
 	rec.Survivors = survivors
 	return r.writePodProcRecord(rec)
+}
+
+// readPodReapRecord reads the reap record file name in dir, one pod's reap
+// record directory, under the limits of openPodReapDir and
+// readPodReapRecordFile. The error is fs.ErrNotExist when either is missing.
+func readPodReapRecord(dir, name string) ([]byte, error) {
+	d, err := openPodReapDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = d.Close() }() // read only: nothing to lose on close
+	return readPodReapRecordFile(d, name)
 }
 
 // retirePodReapRecords is DeletePod's record teardown: every record of the pod

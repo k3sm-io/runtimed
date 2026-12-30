@@ -371,7 +371,52 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 		f.assertDetailsOnlyInLog(t, err, dir, "4242.json", "permission denied")
 	})
 
-	t.Run("corrupt record is skipped", func(t *testing.T) {
+	// None of these would refuse if it were skipped or read through: every
+	// group is empty.
+	t.Run("an entry the daemon does not write refuses", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			entry string
+			// data is the file's content; "" makes the entry a directory.
+			data string
+			why  string
+		}{
+			{"record that does not parse", "4242.json", "{not json", "parse reap record"},
+			{"record with trailing data", "4242.json", `{"pgid":4242} {}`, "parse reap record"},
+			{"record without a pgid", "4242.json", `{"podId":"pod-survivor"}`, "names process group 0"},
+			{"record of pgid 1", "1.json", `{"pgid":1}`, "names process group 1"},
+			{"record of another group than its name", "4242.json", `{"pgid":4243,"startUnixNano":777}`, "names process group 4243"},
+			{"unknown name", "4242.json.bak", `{"pgid":4242}`, "unrecognised entry"},
+			{"directory with an unknown name", "nested", "", "unrecognised entry"},
+			{"directory with a record name", "4242.json", "", "not a regular file"},
+			{"directory with a tmp name", "4242.json.tmp", "", "unrecognised entry"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newGuardFixture(t, podID)
+				dir, err := f.rt.podReapDir(podID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, tc.entry)
+				if tc.data == "" {
+					err = os.Mkdir(path, 0o700)
+				} else {
+					err = os.WriteFile(path, []byte(tc.data), 0o600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := f.create(podID)
+				f.assertRefused(t, podID, resp, err)
+				f.assertDetailsOnlyInLog(t, err, dir, tc.entry, tc.why)
+			})
+		}
+	})
+
+	t.Run("the tmp file of an interrupted write and an unknown field allow", func(t *testing.T) {
 		f := newGuardFixture(t, podID)
 		dir, err := f.rt.podReapDir(podID)
 		if err != nil {
@@ -380,12 +425,37 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "4242.json"), []byte("{not json"), 0o600); err != nil {
-			t.Fatal(err)
+		for name, data := range map[string]string{
+			"4242.json.tmp": "{",
+			"4243.json":     `{"pgid":4243,"startUnixNano":777,"addedLater":true}`,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
-		f.procs.set(pgid, supervisor.ProcMember{Pid: pgid, StartUnixNano: start})
 		resp, err := f.create(podID)
 		assertCreated(t, resp, err)
+	})
+
+	t.Run("a symlinked record directory refuses", func(t *testing.T) {
+		f := newGuardFixture(t, podID)
+		// The target holds a record of an empty group: read through, it
+		// would allow the create.
+		seed(t, f, podProcRecord{Pgid: pgid, StartUnixNano: start})
+		dir, err := f.rt.podReapDir(podID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(t.TempDir(), "records")
+		if err := os.Rename(dir, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, dir); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := f.create(podID)
+		f.assertRefused(t, podID, resp, err)
+		f.assertDetailsOnlyInLog(t, err, dir, "open reap record dir")
 	})
 
 	t.Run("zero-start record with a live leader refuses", func(t *testing.T) {
@@ -545,4 +615,135 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 			t.Fatalf("guard(malformed id) = %v, want a non-retryable error without ErrPodGroupStillAlive", err)
 		}
 	})
+}
+
+// TestCreateGuardCapsTheRecordEntryCount pins the bound on how many entries of
+// a pod's record directory the create guard accepts. Every record names an
+// empty group, so only the count can refuse the create.
+func TestCreateGuardCapsTheRecordEntryCount(t *testing.T) {
+	const (
+		podID     = "pod-many-records"
+		firstPgid = 10000
+	)
+	for _, tc := range []struct {
+		name string
+		// records and debris are how many committed records and tmp files of
+		// interrupted writes the directory holds.
+		records, debris int
+		refused         bool
+	}{
+		{"records at the cap", maxPodReapDirEntries, 0, false},
+		{"one record over the cap", maxPodReapDirEntries + 1, 0, true},
+		{"records and debris at the cap", maxPodReapDirEntries - 1, 1, false},
+		{"debris counts toward the cap", maxPodReapDirEntries, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGuardFixture(t, podID)
+			dir, err := f.rt.podReapDir(podID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range tc.records {
+				rec := podProcRecord{PodID: podID, Container: "main", Pgid: firstPgid + i, StartUnixNano: 777}
+				if err := f.rt.writePodProcRecord(rec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range tc.debris {
+				name := strconv.Itoa(firstPgid+tc.records+i) + podReapTmpSuffix
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resp, err := f.create(podID)
+			if !tc.refused {
+				assertCreated(t, resp, err)
+				return
+			}
+			f.assertRefused(t, podID, resp, err)
+			f.assertDetailsOnlyInLog(t, err, dir, "more than "+strconv.Itoa(maxPodReapDirEntries)+" entries")
+		})
+	}
+}
+
+// TestRetainPodProcRecordReadsUnderTheGuardLimits pins that keeping a record
+// for its survivors reads the one on disk as strictly as the create guard
+// does, and leaves one it refuses in place, where the guard refuses it too.
+func TestRetainPodProcRecordReadsUnderTheGuardLimits(t *testing.T) {
+	const (
+		podID = "pod-retain-limits"
+		pgid  = 4242
+	)
+	record := []byte(`{"podId":"pod-retain-limits","container":"main","pgid":4242,"startUnixNano":777}`)
+	for _, tc := range []struct {
+		name string
+		// plant puts the entry in place of dir or of the record in it, and
+		// returns the file that must be left as it was.
+		plant func(t *testing.T, dir string) string
+	}{
+		{"symlinked record", func(t *testing.T, dir string) string {
+			target := filepath.Join(t.TempDir(), "record")
+			if err := os.WriteFile(target, record, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, filepath.Join(dir, "4242.json")); err != nil {
+				t.Fatal(err)
+			}
+			return target
+		}},
+		{"oversized record", func(t *testing.T, dir string) string {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "4242.json")
+			padded := append(bytes.Clone(record), bytes.Repeat([]byte(" "), maxPodReapRecordBytes)...)
+			if err := os.WriteFile(path, padded, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}},
+		{"symlinked record directory", func(t *testing.T, dir string) string {
+			target := t.TempDir()
+			if err := os.WriteFile(filepath.Join(target, "4242.json"), record, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, dir); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(target, "4242.json")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newTestRuntime(t, Deps{})
+			dir, err := rt.podReapDir(podID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept := tc.plant(t, dir)
+			before, err := os.ReadFile(kept)
+			if err != nil {
+				t.Fatal(err)
+			}
+			survivors := []ReapSurvivor{{Pid: 5001, StartUnixNano: 11, Sid: 5001}}
+			if err := rt.retainPodProcRecord(podID, "main", pgid, 777, survivors); err == nil {
+				t.Error("retainPodProcRecord accepted a record it must not read")
+			}
+			after, err := os.ReadFile(kept)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Error("the refused record was rewritten")
+			}
+			if err := rt.refuseBesideLiveNativeGroup(podID); !errors.Is(err, ErrPodGroupStillAlive) {
+				t.Errorf("guard over the refused record = %v, want ErrPodGroupStillAlive", err)
+			}
+		})
+	}
 }
