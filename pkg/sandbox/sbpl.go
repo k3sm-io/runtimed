@@ -578,7 +578,8 @@ type GenerateOptions struct {
 	// storage root (so it survives pod teardown — ReclaimPolicy Retain), so unlike
 	// the pod's own data volume it needs an explicit allow. Validated against the
 	// protected deny-set exactly like the extra paths; a read-only PVC uses
-	// ReadPaths instead.
+	// ReadPaths instead. Each root's own directory entry stays in place: the pod
+	// may not remove, rename or re-create it, only what is inside it.
 	WritePaths []string
 	// ReadPaths get a read-only allow (no write): the read_only persistent-volume
 	// mount roots. Default-deny then blocks writes to them.
@@ -1203,6 +1204,22 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 				b.WriteString(fmt.Sprintf("  (literal %q)\n", form))
 			}
 		}
+		b.WriteString("  )\n")
+	}
+
+	// --- read-write volume roots: the entry stays in place -----------------
+	// After every write allow above, so none of them re-opens it. The subpath
+	// allow covers the root's own entry too, and the claim outlives the pod, so
+	// the path must keep naming the same directory. A literal covers the entry
+	// alone: everything inside stays writable, and so do the root's own mode,
+	// owner, flags, ACL, xattrs and times, which workloads set on a volume root.
+	// A rename is an unlink at its source and a create at its target, so these
+	// two operations cover moving the root away and moving something onto it.
+	if pvRoots := dedupeSorted(opts.WritePaths); len(pvRoots) > 0 {
+		b.WriteString(";; read-write volume roots: the directory entry itself is not removed,\n")
+		b.WriteString(";; renamed or re-created; everything inside it stays writable.\n")
+		b.WriteString("(deny file-write-unlink file-write-create\n")
+		writeFirmlinkLiterals(&b, pvRoots)
 		b.WriteString("  )\n")
 	}
 
