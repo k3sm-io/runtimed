@@ -19,7 +19,7 @@ limitations under the License.
 // This file is a PROVISIONAL measurement, not a product guarantee. It is taken as
 // the user running the test, from that user's login session. A repeat as the node's
 // service user, from a daemon context, is owed before anything consumes the results.
-// They hold only for the macOS build the test ran on, which the log does not name.
+// They hold only for the macOS build the test ran on, which its first log line names.
 
 package sandbox
 
@@ -69,8 +69,7 @@ const (
 	// svcAbsent: the object does not exist where the probe looked for it.
 	svcAbsent svcOutcome = "absent-in-this-domain"
 	// svcNotProbeable: the answer is neither of the above, so it says nothing
-	// about the policy. No probe expects it, so it always fails the test, in a
-	// record row too.
+	// about the policy. No probe expects it, so it always fails the test.
 	svcNotProbeable svcOutcome = "not-probeable"
 )
 
@@ -88,16 +87,13 @@ type svcProbe struct {
 	name        string
 	controlArgs []string
 	podArgs     []string
-	// want and wantCode are the pinned outcome; a record row leaves them empty.
+	// want and wantCode are the pinned outcome under the pod profile.
 	want     svcOutcome
 	wantCode string
-	// record makes the row a measurement: the outcome under the pod profile is
-	// logged, and the row passes whether it is allowed or denied. It fails only
-	// on svcNotProbeable or when its unconfined control fails. The same operation
-	// must be allowed under the vendor's file alone (svcVendorProfile).
-	record bool
-	// rule names the profile text behind the expectation, or in a record row
-	// what is measured.
+	// vendor marks a row whose grant comes from the vendor's file: it runs again
+	// under that file alone (svcVendorProfile), where it must be allowed too.
+	vendor bool
+	// rule names the profile text behind the expectation.
 	rule string
 }
 
@@ -117,13 +113,14 @@ type svcHost struct {
 //
 // Every probe runs twice: unconfined as the positive control, then through the
 // real exec-shim under the profile. Both the outcome and the exact code are
-// asserted, except in a record row, which logs what was measured and requires no
-// outcome. Nothing skips: a missing tool, a timeout or an unusable answer fails.
+// asserted for every row. Nothing skips: a missing tool, a timeout or an unusable
+// answer fails.
 //
 // The controls act on the machine that runs the test, so every object carries a
 // recognisable prefix and this process's pid and is removed again, and the test
 // refuses to run as root.
 func TestClassBaselineReachServices(t *testing.T) {
+	t.Logf("macOS %s", macOSBuild(t))
 	if os.Geteuid() == 0 {
 		t.Fatal("refusing to run as root: the controls act on the host's own launchd domain and IPC namespaces")
 	}
@@ -222,7 +219,8 @@ func TestClassBaselineReachServices(t *testing.T) {
 		args := []string{"shm-open", seg.segment}
 		probes = append(probes, svcProbe{
 			name: seg.name, controlArgs: args, podArgs: args,
-			record: true, rule: "recorded: read-only open of a system shared memory segment",
+			want: svcAllowed, wantCode: svcCodeOK, vendor: true,
+			rule: "system.sb: ipc-posix-shm-read* names the segment or its prefix",
 		})
 	}
 
@@ -233,8 +231,8 @@ func TestClassBaselineReachServices(t *testing.T) {
 		name:        "darwin-notification-round-trip",
 		controlArgs: []string{"notify", name("notify-control")},
 		podArgs:     []string{"notify", name("notify-pod")},
-		record:      true,
-		rule:        "recorded: post and receive on the test's own notification name",
+		want:        svcAllowed, wantCode: svcCodeOK, vendor: true,
+		rule: "system.sb: mach-lookup of com.apple.system.notification_center",
 	}, svcProbe{
 		name:        "distributed-notification-lookup",
 		controlArgs: distributed, podArgs: distributed,
@@ -255,7 +253,8 @@ func TestClassBaselineReachServices(t *testing.T) {
 	syslog := []string{"syslog-connect", svcSyslogSocket}
 	probes = append(probes, svcProbe{
 		name: "syslog-socket-connect", controlArgs: syslog, podArgs: syslog,
-		record: true, rule: "recorded: connect to a system datagram socket, nothing sent",
+		want: svcAllowed, wantCode: svcCodeOK, vendor: true,
+		rule: "system.sb: network-outbound to the syslog socket; allow_network grants it too",
 	}, svcProbe{
 		name:        "mach-register-local-name",
 		controlArgs: []string{"mach-register-local", name("local-control")},
@@ -288,24 +287,18 @@ func TestClassBaselineReachServices(t *testing.T) {
 			made.add(pid)
 			svcLog(t, p.name, "pod", pod, p.rule)
 			got := svcClassify(pod)
-			if p.record {
-				if got == svcNotProbeable {
-					t.Errorf("under the pod profile: %s (%s): nothing was measured", got, pod)
-				}
-				return
-			}
 			if got != p.want || pod != p.wantCode {
 				t.Errorf("under the pod profile: %s (%s), want %s (%s); rule: %s", got, pod, p.want, p.wantCode, p.rule)
 			}
 		})
 	}
 
-	// The record rows again, under the vendor's file alone. They must be allowed
-	// here; this describes that file, not the pod profile.
+	// The rows the vendor's file grants, again under that file alone. They must be
+	// allowed here too; this describes that file, not the pod profile.
 	t.Run("vendor-profile", func(t *testing.T) {
 		vendorHelper, vendor := svcVendorProfile(t, helper)
 		for _, p := range probes {
-			if !p.record {
+			if !p.vendor {
 				continue
 			}
 			t.Run(p.name, func(t *testing.T) {
@@ -522,7 +515,8 @@ func svcClassify(answer string) svcOutcome {
 	return svcNotProbeable
 }
 
-// svcLog records one result by its label: no uid, domain or OS build.
+// svcLog records one result by its label: no uid or domain. The macOS build is in
+// the test's first log line.
 func svcLog(t *testing.T, probe, side, answer, rule string) {
 	t.Helper()
 	t.Logf("probe=%s side=%s outcome=%s code=%q rule=%s",
