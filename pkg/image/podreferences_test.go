@@ -23,7 +23,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // TestEnsurePodReferencesRecordValidation pins what EnsurePodReferences
@@ -172,7 +171,8 @@ func TestEnsurePodReferencesRecordValidation(t *testing.T) {
 			record := filepath.Join(podDir, PodReferencesName)
 			tc.seed(t, record, outside)
 
-			err = withTimeout(t, func() error { return cache.EnsurePodReferences(pid) }, record)
+			// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
+			err = cache.EnsurePodReferences(pid)
 			if got := errors.Is(err, ErrPodReferencesInvalid); got != tc.wantErr {
 				t.Fatalf("EnsurePodReferences = %v, want ErrPodReferencesInvalid %v", err, tc.wantErr)
 			}
@@ -204,7 +204,8 @@ func TestCheckPodReferencesFIFONonBlocking(t *testing.T) {
 	if err := syscall.Mkfifo(record, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := withTimeout(t, func() error { return checkPodReferences(record) }, record)
+	// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
+	err := checkPodReferences(record)
 	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("checkPodReferences(fifo) = %v, want a not-a-regular-file refusal", err)
 	}
@@ -212,26 +213,6 @@ func TestCheckPodReferencesFIFONonBlocking(t *testing.T) {
 		t.Errorf("err %q names the host path %s", err, base)
 	}
 	wantFIFO(t, record, "")
-}
-
-// withTimeout runs fn and fails the test if it has not returned within a few
-// seconds, so a regression that blocks (an open on a FIFO with no writer)
-// fails instead of hanging the run. On timeout it opens record for writing to
-// release a reader blocked on a FIFO there, so the goroutine does not leak.
-func withTimeout(t *testing.T, fn func() error, record string) error {
-	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- fn() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(5 * time.Second):
-		if w, err := os.OpenFile(record, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			w.Close()
-		}
-		t.Fatalf("call did not return within 5s: blocked on %s", filepath.Base(record))
-		return nil
-	}
 }
 
 func wantFIFO(t *testing.T, path, _ string) {

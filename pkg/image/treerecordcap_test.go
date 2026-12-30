@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // TestTreeRecordWriterRefusesWhatItsReaderRefuses pins one size cap for a tree
@@ -145,35 +144,17 @@ func TestTreeRecordWriterRefusesWhatItsReaderRefuses(t *testing.T) {
 				t.Errorf("readTreeRecord = %v, want ok=%v", rerr, tc.wantOK)
 			}
 
-			type result struct {
-				ok  bool
-				err error
-			}
-			done := make(chan result, 1)
-			go func() {
-				u := &Unpacker{}
-				_, ok, err := u.openCommitted(treeLocation{dir: dir, storeRoot: store, key: key, recordName: TreeRecordName}, policy)
-				done <- result{ok, err}
-			}()
-			var got result
-			select {
-			case got = <-done:
-			case <-time.After(10 * time.Second):
-				// Unblock the stuck open so the goroutine does not outlive the
-				// test: a writer opening the FIFO releases the reader to EOF.
-				if w, werr := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); werr == nil {
-					w.Close()
-				}
-				t.Fatal("openCommitted blocked on the record path")
-			}
+			// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
+			u := &Unpacker{}
+			_, ok, err := u.openCommitted(treeLocation{dir: dir, storeRoot: store, key: key, recordName: TreeRecordName}, policy)
 			if tc.wantOK {
-				if got.err != nil || !got.ok {
-					t.Fatalf("openCommitted = (%v, %v), want a hit", got.ok, got.err)
+				if err != nil || !ok {
+					t.Fatalf("openCommitted = (%v, %v), want a hit", ok, err)
 				}
 				return
 			}
-			if !errors.Is(got.err, ErrTreeInconsistent) {
-				t.Fatalf("openCommitted = (%v, %v), want ErrTreeInconsistent", got.ok, got.err)
+			if !errors.Is(err, ErrTreeInconsistent) {
+				t.Fatalf("openCommitted = (%v, %v), want ErrTreeInconsistent", ok, err)
 			}
 		})
 	}

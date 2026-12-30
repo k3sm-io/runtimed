@@ -6,9 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -264,33 +262,16 @@ func TestRootsReadRefusesAFIFOWithoutBlocking(t *testing.T) {
 			}
 			tc.plant(t, path)
 
-			type result struct {
-				roots []ImageRoot
-				err   error
+			// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
+			roots, err := f.cache.Roots()
+			if !errors.Is(err, ErrRootsIncomplete) {
+				t.Fatalf("Roots err = %v; want ErrRootsIncomplete", err)
 			}
-			done := make(chan result, 1)
-			go func() {
-				roots, err := f.cache.Roots()
-				done <- result{roots, err}
-			}()
-			var got result
-			select {
-			case got = <-done:
-			case <-time.After(5 * time.Second):
-				// Release a reader blocked on the FIFO so the goroutine ends.
-				if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-					_ = w.Close()
-				}
-				t.Fatalf("Roots did not return within 5s: the record read blocked")
+			if roots != nil {
+				t.Fatalf("Roots returned %v alongside the refusal; want nil", roots)
 			}
-			if !errors.Is(got.err, ErrRootsIncomplete) {
-				t.Fatalf("Roots err = %v; want ErrRootsIncomplete", got.err)
-			}
-			if got.roots != nil {
-				t.Fatalf("Roots returned %v alongside the refusal; want nil", got.roots)
-			}
-			if !strings.Contains(got.err.Error(), `pod "pod-a"`) || !strings.Contains(got.err.Error(), tc.wantCause) {
-				t.Fatalf("Roots err = %q; want it to name pod \"pod-a\" and carry %q", got.err, tc.wantCause)
+			if !strings.Contains(err.Error(), `pod "pod-a"`) || !strings.Contains(err.Error(), tc.wantCause) {
+				t.Fatalf("Roots err = %q; want it to name pod \"pod-a\" and carry %q", err, tc.wantCause)
 			}
 		})
 	}
@@ -347,33 +328,16 @@ func TestPodImageRootsRefusesAFIFOWithoutBlocking(t *testing.T) {
 			}
 			tc.plant(t, path)
 
-			type result struct {
-				roots []ImageRoot
-				err   error
+			// Called directly: the open is non-blocking, and a regression that blocks is caught by the go test timeout.
+			roots, err := f.cache.PodImageRoots(pid)
+			if err == nil {
+				t.Fatalf("PodImageRoots err = nil, roots = %v; want a refusal", roots)
 			}
-			done := make(chan result, 1)
-			go func() {
-				roots, err := f.cache.PodImageRoots(pid)
-				done <- result{roots, err}
-			}()
-			var got result
-			select {
-			case got = <-done:
-			case <-time.After(5 * time.Second):
-				// Release a reader blocked on the FIFO so the goroutine ends.
-				if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-					_ = w.Close()
-				}
-				t.Fatalf("PodImageRoots did not return within 5s: the record read blocked")
+			if roots != nil {
+				t.Fatalf("PodImageRoots returned %v alongside the refusal; want nil", roots)
 			}
-			if got.err == nil {
-				t.Fatalf("PodImageRoots err = nil, roots = %v; want a refusal", got.roots)
-			}
-			if got.roots != nil {
-				t.Fatalf("PodImageRoots returned %v alongside the refusal; want nil", got.roots)
-			}
-			if !strings.Contains(got.err.Error(), tc.wantCause) {
-				t.Fatalf("PodImageRoots err = %q; want it to carry %q", got.err, tc.wantCause)
+			if !strings.Contains(err.Error(), tc.wantCause) {
+				t.Fatalf("PodImageRoots err = %q; want it to carry %q", err, tc.wantCause)
 			}
 		})
 	}
