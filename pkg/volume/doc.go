@@ -38,4 +38,8 @@ limitations under the License.
 // target does not. The Binder never deletes a PV dir — there is no volume-delete
 // RPC and root-rmdir would bypass the pod SBPL deny-set (Retain only). The PV dir
 // is added to the pod's SBPL write-scope by the caller (pkg/runtime → pkg/sandbox).
+//
+// A link is placed without following one: every directory between the pod rootfs
+// and the mount path is opened relative to the one above it, and a symlink on the
+// way is refused (placeLink, ErrMountPathNotPlain).
 package volume

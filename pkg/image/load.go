@@ -233,6 +233,14 @@ func (l *Loader) Load(ctx context.Context, req LoadRequest, src io.Reader) (*Loa
 		return nil, fmt.Errorf("load image %q: %w", ref, err)
 	}
 
+	// The layer limit again, before any blob is verified or leased. parseArchive
+	// has already refused an over-limit count, before its own per-layer work; this
+	// also caps the bytes of the manifest synthesized for a docker save, which
+	// exist only now.
+	if err := refuseLayerCount(len(img.layers), img.manifestRaw); err != nil {
+		return nil, fmt.Errorf("load image %q: %w", ref, err)
+	}
+
 	// phase 1 — verify every blob before the store is touched at all. See the
 	// Loader doc comment: this pass is what makes a mismatch reject the whole
 	// load instead of leaving the blobs that happened to come first behind.
@@ -554,10 +562,33 @@ func parseDockerSave(open tarball.Opener) (*archiveImage, error) {
 			ErrArchiveMultipleImages, len(mf[0].RepoTags))
 	}
 
+	// The layer limit before any per-layer work: synthesizing the manifest scans
+	// the archive and hashes a blob once per layer. ggcr takes the layer list from
+	// manifest.json when the layers are compressed and from the config's diff_ids
+	// when they are not, so both lists are counted. tarball.Image itself reads
+	// only the two documents and peeks at the first layer.
+	if err := refuseLayerCount(len(mf[0].Layers), nil); err != nil {
+		return nil, fmt.Errorf("manifest.json: %w", err)
+	}
+
 	img, err := tarball.Image(open, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrArchiveMalformed, boundErr(err))
 	}
+	cfg, err := img.ConfigFile()
+	if err != nil {
+		return nil, fmt.Errorf("%w: config: %v", ErrArchiveMalformed, boundErr(err))
+	}
+	if err := refuseLayerCount(len(cfg.RootFS.DiffIDs), nil); err != nil {
+		return nil, fmt.Errorf("image config diff_ids: %w", err)
+	}
+	// ggcr indexes one of these lists by a position in the other and panics when
+	// it runs past the end, so unequal lists are refused before Manifest().
+	if len(mf[0].Layers) != len(cfg.RootFS.DiffIDs) {
+		return nil, fmt.Errorf("manifest.json names %d layers but the image config lists %d diff_ids: %w",
+			len(mf[0].Layers), len(cfg.RootFS.DiffIDs), ErrManifestInconsistent)
+	}
+
 	mfst, err := img.Manifest()
 	if err != nil {
 		return nil, fmt.Errorf("%w: manifest: %v", ErrArchiveMalformed, boundErr(err))
@@ -659,6 +690,12 @@ func parseOCILayout(open tarball.Opener) (*archiveImage, error) {
 	var mfst ggcrv1.Manifest
 	if err := json.Unmarshal(rawMfst, &mfst); err != nil {
 		return nil, fmt.Errorf("%w: decode image manifest: %v", ErrArchiveMalformed, boundErr(err))
+	}
+	// The layer limit before the first loop over the layers and before the config
+	// is read. The bytes are already capped: readBlobEntry reads at most
+	// maxArchiveMetadataBytes.
+	if err := refuseLayerCount(len(mfst.Layers), rawMfst); err != nil {
+		return nil, err
 	}
 
 	out := &archiveImage{
