@@ -255,8 +255,8 @@ func imageStatusError(err error) error {
 // operatorRecordError pairs a refusal of the operator pin record with the fixed
 // sentence a client reads in its place (clientMessageError): the refusal quotes
 // the record, its field names and the decoder's text. Any other error is
-// returned as it is. Whoever read the record logs the refusal itself
-// (image.Cache.ReclaimUnderPressure).
+// returned as it is. Whoever read the record logs the refusal itself:
+// image.Cache.ReclaimUnderPressure, or UntagImage.
 func operatorRecordError(err error) error {
 	switch {
 	case errors.Is(err, image.ErrOperatorReferencesTooLarge):
@@ -384,13 +384,50 @@ func (s *imagesService) TagImage(context.Context, *runtimev1.TagImageRequest) (*
 			"`k3sm image tag` tags an image in the cluster registry instead")
 }
 
-// UntagImage is not served, for the reason TagImage is not: user names live in
-// the cluster registry (`k3sm image untag`). The RPC stays on the wire,
-// deprecated, for skew.
-func (s *imagesService) UntagImage(context.Context, *runtimev1.UntagImageRequest) (*runtimev1.UntagImageResponse, error) {
-	return nil, status.Error(codes.Unimplemented,
-		"UntagImage: this node's image store is an internal pull cache; "+
-			"`k3sm image untag` removes a name from the cluster registry instead")
+// UntagImage drops ONE operator pin: the (reference x platform) root an older
+// daemon recorded when an operator pulled or tagged an image by name. No verb
+// adds a pin any more, and names live in the cluster registry (`k3sm image
+// untag` removes one there), so this is only the way to release what is left.
+// It works on a record too large for every other reader (see
+// image.Cache.RemoveOperatorImage) and keeps every other pin.
+//
+// It removes no blob and no index entry: content is reclaimed by the next
+// prune, once nothing else names it. Without a platform it selects the
+// reference's single pin, and removes nothing when there are several. The
+// record holds no manifest digest, so a request that sets one is refused, not
+// carried out unchecked, and the response's removed image is left unset.
+func (s *imagesService) UntagImage(ctx context.Context, req *runtimev1.UntagImageRequest) (*runtimev1.UntagImageResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	ref := req.GetReference()
+	if ref == "" {
+		return nil, status.Error(codes.InvalidArgument, "UntagImage: an image name is required")
+	}
+	if req.GetDigest() != "" {
+		return nil, status.Error(codes.FailedPrecondition,
+			"UntagImage: operator pins are recorded without a manifest digest, so the digest cannot be checked; nothing was removed")
+	}
+	var platform image.Platform // zero: the reference's single pin
+	if p := requestedPlatform(req.GetPlatform()); p != nil {
+		platform = *p
+	}
+	removed, err := s.rt.cache.RemoveOperatorImage(ref, platform)
+	if errors.Is(err, image.ErrOperatorImageAmbiguous) {
+		return nil, status.Error(codes.FailedPrecondition,
+			"UntagImage: the image is pinned for more than one platform; name the one to remove; nothing was removed")
+	}
+	if err != nil {
+		s.rt.log.Warn("operator image pin not removed", "root", s.rt.cache.Root(), "err", failureLogText(err))
+		return nil, imageStatusError(withClientMessage(
+			"the operator image pin could not be removed; the daemon log has the cause", err))
+	}
+	if !removed {
+		return nil, status.Error(codes.NotFound, "UntagImage: no operator pin matches the request; nothing was removed")
+	}
+	s.rt.log.Info("removed operator image pin", "reference", image.QuoteBounded(ref, maxReplyMessageBytes),
+		"platform", image.QuoteBounded(platform.String(), maxReplyNameBytes))
+	return &runtimev1.UntagImageResponse{}, nil
 }
 
 // InspectImage reports what the store knows about one image — the `docker
