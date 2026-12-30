@@ -15,8 +15,8 @@
 #                  Empty for a Swift gate.
 #   pkg_file_set   1 when --packages was given, else 0
 #   pkg_file       the --packages file
-#   diff_base      the --base sha, or empty for the merge base with the landing base
-#                  ref (hack/lib/base-ref.sh, sourced only when --base is absent)
+#   diff_base      the --base sha, or empty for the merge base with the landing
+#                  branch (landing_base_ref, hack/lib/base-ref.sh)
 #   dry_run        1 to print the plan and exit, else 0
 #   ci_tmp         a scratch directory the caller removes
 #
@@ -29,19 +29,21 @@
 # test_set are then empty; otherwise they stay ./..., which a Swift gate reads as its
 # whole `swift test`. Any other gate_lang answers full.
 
-# default_diff_base: the merge base of HEAD and the landing base ref, for a run without
-# --base. A ref that does not resolve returns 1, naming it (the caller is red); a ref
-# with no merge base prints nothing (the caller runs full).
+# shellcheck source=hack/lib/base-ref.sh
+. hack/lib/base-ref.sh
+
+# default_diff_base: set the caller's base to the merge base with the landing
+# branch. In a git checkout a landing ref that does not resolve is red: the ref
+# is missing and no diff can be judged. With no repository at all, and when there
+# is no merge base, base stays empty and the caller runs the full gate.
 default_diff_base() {
 	local ref
-	# shellcheck source=hack/lib/base-ref.sh
-	. "$(dirname "${BASH_SOURCE[0]}")/base-ref.sh" || return 1
 	ref="$(landing_base_ref)"
-	if ! git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then
-		echo "FAIL: [$gate_repo] the diff base ref '$ref' does not resolve to a commit; fetch it, pass --base <sha> or set CI_BASE_REF" >&2
-		return 1
+	if git rev-parse --git-dir >/dev/null 2>&1 && ! git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then
+		echo "FAIL: [$gate_repo] --packages: the diff base ref '$ref' does not resolve to a commit; fetch it, pass --base <sha>, or set CI_BASE_REF" >&2
+		exit 1
 	fi
-	git merge-base HEAD "$ref" 2>/dev/null || true
+	base="$(git merge-base HEAD "$ref" 2>/dev/null || true)"
 }
 
 # read_packages <file>: the strict k3sm-affected/v1 reader. Line 1 is exactly
@@ -140,7 +142,7 @@ resolve_gate_mode() {
 				# No package line can name a Swift target, so the list never narrows the
 				# suite; only a doc-only diff skips it, as for a Go gate's empty list.
 				base="$diff_base"
-				[ -n "$base" ] || base="$(default_diff_base)" || exit 1
+				[ -n "$base" ] || default_diff_base
 				if [ -z "$base" ] || ! git rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1; then
 					mode_reason="--packages: no Swift selector and the diff base does not resolve; full gate"
 				# --no-renames lists both sides of a rename, so a Swift file moved into docs/
@@ -164,7 +166,7 @@ resolve_gate_mode() {
 			else
 				# An empty selection is legitimate only when the change holds no Go file.
 				base="$diff_base"
-				[ -n "$base" ] || base="$(default_diff_base)" || exit 1
+				[ -n "$base" ] || default_diff_base
 				if [ -z "$base" ] || ! git rev-parse -q --verify "$base^{commit}" >/dev/null 2>&1; then
 					mode_reason="--packages: no $gate_module package listed and the diff base does not resolve; full gate"
 				elif changed="$( { git diff --name-only "$base" -- && git ls-files --others --exclude-standard; } 2>"$ci_tmp/diff.err")"; then
