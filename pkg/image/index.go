@@ -70,7 +70,8 @@ func (c *Cache) IndexRoot() string {
 
 // ErrIndexEntryCorrupt reports that an index entry exists but cannot be
 // believed: it does not decode, it was written under an unknown schema version,
-// or its recorded key does not match the key it was found under.
+// its recorded key does not match the key it was found under, or it names a blob
+// by a digest that is not in canonical form.
 //
 // It is an ERROR and never a miss, and the caller propagates it (Puller.Pull
 // does). A miss would fail `imagePullPolicy: Never` for an image that IS on the
@@ -78,6 +79,28 @@ func (c *Cache) IndexRoot() string {
 // moment the operator asked it not to go — so a damaged index degrades loudly
 // rather than silently changing what the node does.
 var ErrIndexEntryCorrupt = errors.New("image: index entry is unreadable or inconsistent")
+
+// ErrIndexEntryTooLarge reports that a serialized index entry is larger than
+// the index's own readers will accept (maxIndexEntryBytes). Record refuses such
+// an entry and writes nothing: committing it would leave a file that Lookup
+// reports as corrupt and that fails List for every reference on the node.
+var ErrIndexEntryTooLarge = errors.New("image: index entry exceeds the index read limit")
+
+// indexEntryLimit is the write-side ceiling on one serialized index entry. It
+// equals the read limit (maxIndexEntryBytes) so the writer can never commit an
+// entry its reader would refuse; it is a variable only so a test can lower it
+// instead of building a 64 MiB fixture.
+var indexEntryLimit = int64(maxIndexEntryBytes)
+
+// checkEntrySize refuses a serialized index entry larger than limit. The error
+// states the size and the limit only: no host path and none of the entry's
+// (registry-supplied) bytes.
+func checkEntrySize(buf []byte, limit int64) error {
+	if n := int64(len(buf)); n > limit {
+		return fmt.Errorf("%w: %d bytes, limit %d", ErrIndexEntryTooLarge, n, limit)
+	}
+	return nil
+}
 
 // ErrIndexNotOwned reports that the index directory is not owned by this process
 // or is writable by another principal, so nothing under it may be believed.
@@ -438,6 +461,13 @@ func (x *FileIndex) record(ctx context.Context, e IndexEntry) (Platform, error) 
 	if p.OS == "" || p.Architecture == "" {
 		return Platform{}, fmt.Errorf("record image index %q: incomplete platform %s", ref, p)
 	}
+	// The rule decodeEntry applies on read, applied before anything is written:
+	// a record it would refuse must not replace a readable one. The refusal is
+	// about the caller's manifest, not a damaged entry, so it carries the digest
+	// sentinel and never ErrIndexEntryCorrupt.
+	if err := checkManifestBlobDigests(e.Manifest); err != nil {
+		return Platform{}, fmt.Errorf("record image index %s: %w", quoteBounded(ref, maxReferenceLen), err)
+	}
 	desc, err := recordedManifestDescriptor(ref, e)
 	if err != nil {
 		return Platform{}, err
@@ -456,6 +486,11 @@ func (x *FileIndex) record(ctx context.Context, e IndexEntry) (Platform, error) 
 	})
 	if err != nil {
 		return Platform{}, fmt.Errorf("encode image index %q: %w", ref, err)
+	}
+	// Refuse, before anything touches disk, an entry the readers would refuse:
+	// committed, it would read back as corrupt and fail List for the whole node.
+	if err := checkEntrySize(buf, indexEntryLimit); err != nil {
+		return Platform{}, fmt.Errorf("record image index %q: %w", ref, err)
 	}
 	// Re-create the tree if it has gone missing since construction. This is not
 	// a weakening of the eager create: MkdirAll is a no-op on an existing
@@ -737,7 +772,7 @@ func (x *FileIndex) ResolveDigest(ctx context.Context, digest string) (IndexEntr
 // index would make a reference resolve to another image.
 func (x *FileIndex) lookupOne(root *os.Root, ref string, p Platform) (IndexEntry, bool, error) {
 	name := entryName(ref, p)
-	buf, err := readAnchored(root, name)
+	buf, err := readAnchored(root, name, maxIndexEntryBytes)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return IndexEntry{}, false, nil
@@ -798,6 +833,14 @@ func decodeEntry(what string, buf []byte) (IndexEntry, error) {
 		return IndexEntry{}, fmt.Errorf("%w: manifest for %q names %q",
 			ErrIndexEntryCorrupt, what, mfst.GetReference())
 	}
+	// The digest error is rendered (%v), not wrapped: a damaged entry must not
+	// match ErrInvalidDigest, which callers report as a bad request. The record's
+	// own key is named beside what because List knows a record only by its hashed
+	// file name. All of it is on-disk content, so all of it is bounded.
+	if err := checkManifestBlobDigests(mfst); err != nil {
+		return IndexEntry{}, fmt.Errorf("%w: %s (recorded as %s for %s): %v", ErrIndexEntryCorrupt,
+			quoteBounded(what, maxReferenceLen), quoteBounded(e.Reference, maxReferenceLen), e.Platform.platform(), err)
+	}
 	out := IndexEntry{
 		Reference:   e.Reference,
 		Platform:    e.Platform.platform(),
@@ -821,6 +864,35 @@ func decodeEntry(what string, buf []byte) (IndexEntry, error) {
 		return IndexEntry{}, err
 	}
 	return out, nil
+}
+
+// checkManifestBlobDigests requires the config and every layer mfst names to
+// carry a digest in the one canonical form parseBlobDigest accepts. Record
+// applies it on write and decodeEntry on read.
+//
+// These strings leave the index as lease keys (Puller.presentLocally passes
+// manifestDigests to Cache.AcquireLease), and leases and the prune compare
+// digests as plain strings. Another spelling of a digest would lease a key no
+// prune looks up, and so protect nothing.
+//
+// A manifest with no config descriptor at all is accepted: it names no blob,
+// and entries of that shape must stay readable. A descriptor that is present
+// with an empty digest is refused like any other malformed one.
+//
+// The error names the position and wraps ErrInvalidDigest or
+// ErrUnsupportedDigestAlgorithm.
+func checkManifestBlobDigests(mfst *runtimev1.ImageManifest) error {
+	if c := mfst.GetConfig(); c != nil {
+		if _, err := parseBlobDigest(c.GetDigest()); err != nil {
+			return fmt.Errorf("config: %w", err)
+		}
+	}
+	for i, l := range mfst.GetLayers() {
+		if _, err := parseBlobDigest(l.GetDigest()); err != nil {
+			return fmt.Errorf("layer %d: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // recordedManifestDescriptor validates the descriptor/bytes pair Record was
@@ -979,7 +1051,7 @@ func (x *FileIndex) List(ctx context.Context) ([]IndexEntry, error) {
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") || !d.Type().IsRegular() {
 			continue
 		}
-		buf, err := readAnchored(root, name)
+		buf, err := readAnchored(root, name, maxIndexEntryBytes)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue // raced with a concurrent replace; the next list sees it
