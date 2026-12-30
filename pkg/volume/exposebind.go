@@ -81,7 +81,9 @@ type exposeMount struct {
 // equals, lies under or contains any other volume mount's path in the pod:
 // volumes are linked into the rootfs with symlinks, so a nested mount would
 // land inside another volume's tree, or put another volume inside the
-// exposure. Invalid pod or volume names are ErrInvalid wrapping
+// exposure. In a pod with an exposure it also refuses any mount whose path or
+// subPath has a ".." segment, or whose subPath is absolute, before comparing
+// (checkMountSpelling). Invalid pod or volume names are ErrInvalid wrapping
 // hostshare.ErrNotExposed.
 func PlanExposures(box *runtimev1.PodBox, dataRoot string) ([]string, error) {
 	expose := map[string]bool{}
@@ -98,6 +100,9 @@ func PlanExposures(box *runtimev1.PodBox, dataRoot string) ([]string, error) {
 	for _, cs := range [][]*runtimev1.Container{box.GetInitContainers(), box.GetContainers()} {
 		for _, c := range cs {
 			for _, m := range c.GetVolumeMounts() {
+				if err := checkMountSpelling(m); err != nil {
+					return nil, err
+				}
 				if strings.TrimSpace(m.GetMountPath()) == "" {
 					if expose[m.GetName()] {
 						return nil, fmt.Errorf("%w: exposure volume %q has an empty mount path", ErrInvalid, m.GetName())

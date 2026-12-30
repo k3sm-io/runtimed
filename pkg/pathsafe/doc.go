@@ -24,6 +24,7 @@ limitations under the License.
 // lands. RefuseSymlinkedPath is what bounds the place rather than the name.
 // WalkInRoot is its in-root counterpart: it resolves a path INSIDE a container
 // or pod root with chroot semantics and refuses any resolution that leaves it.
+// OpenRootNoFollow opens such a root when its own name can be replaced.
 //
 // It is a package of its own, and deliberately a small one, because its callers
 // sit in packages that must not depend on each other: pkg/mount writes a vm

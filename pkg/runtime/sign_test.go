@@ -135,7 +135,7 @@ func TestGateSignatureOrdering(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			signer := &orderedSigner{checkErr: tc.checkErr, checkErrSeq: tc.checkErrSeq}
 			rt := newTestRuntime(t, Deps{Signer: signer})
-			err := rt.gateSignature(context.Background(), tc.policy, "/fake", "/fake/bin", tc.hostBinary)
+			err := rt.gateSignature(context.Background(), tc.policy, "/fake", nil, "/fake/bin", tc.hostBinary)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("gateSignature err = %v, wantErr = %v", err, tc.wantErr)
 			}

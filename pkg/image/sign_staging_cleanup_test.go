@@ -119,7 +119,7 @@ func TestSignByReplaceHungSignLeavesNoStagedFile(t *testing.T) {
 				}()
 			}
 			start := time.Now()
-			err = signByReplace(ctx, r.staging, r.root, r.bin, cstempSign(t), nil)
+			err = signByReplace(ctx, r.staging, r.root, nil, r.bin, cstempSign(t), nil)
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}

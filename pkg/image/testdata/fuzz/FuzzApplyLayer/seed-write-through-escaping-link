@@ -1,0 +1,2 @@
+go test fuzz v1
+string("out|../outside\nh|=out/canary\nout/canary|+x")
