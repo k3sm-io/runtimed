@@ -304,7 +304,8 @@ func (b *Binder) materialize(ctx context.Context, namespace, claimName, dataDir 
 // directories and files that are read-only or immutable.
 var stagingRemoveBounds = pathsafe.TreeBounds{Depth: 1024, Unlock: true}
 
-// seed creates dataDir as a whole copy of the template src, or not at all.
+// seed creates dataDir as a whole copy of the template src, or not at all. src
+// must be a directory; anything else, a link to one included, is ErrInvalid.
 //
 // A tree copy is not all-or-nothing, and a dataDir that exists is reused without
 // re-seeding, so a copy straight into dataDir that failed partway would be
@@ -343,6 +344,9 @@ func (b *Binder) seed(namespace, claimName, src, dataDir string) (seeded bool, e
 	if err := pathsafe.RemoveTreeAt(parent, name, stagingRemoveBounds); err != nil {
 		return false, fmt.Errorf("remove stale pv staging dir %s: %w", staging, err)
 	}
+	if err := checkTemplateRoot(src); err != nil {
+		return false, fmt.Errorf("seed pv %s/%s: %w", namespace, claimName, err)
+	}
 	if err := unix.Mkdirat(parent, name, 0o755); err != nil {
 		return false, fmt.Errorf("create pv staging dir %s: %w", staging, err)
 	}
@@ -375,6 +379,24 @@ func (b *Binder) seed(namespace, claimName, src, dataDir string) (seeded bool, e
 	b.log.Info("seeded persistent volume from template",
 		"namespace", namespace, "claim", claimName, "template", src, "dir", dataDir)
 	return true, nil
+}
+
+// checkTemplateRoot returns ErrInvalid unless src is a directory itself, not a
+// link to one: a seeded volume is never re-seeded, so a template the copy cannot
+// walk must fail the bind rather than leave an empty volume behind.
+func checkTemplateRoot(src string) error {
+	if src == "" {
+		return fmt.Errorf("%w: empty seed template path", ErrInvalid)
+	}
+	// Clean drops a trailing slash, which would make lstat follow a link.
+	info, err := os.Lstat(filepath.Clean(src))
+	if err != nil {
+		return fmt.Errorf("%w: seed template: %w", ErrInvalid, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: seed template %s is not a directory (%s)", ErrInvalid, src, info.Mode().Type())
+	}
+	return nil
 }
 
 // openClaimParent opens the directory that holds dataDir, creating it when it is

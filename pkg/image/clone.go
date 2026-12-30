@@ -129,6 +129,10 @@ type destDir struct {
 // asserts the file does not carry the com.apple.quarantine xattr. It returns the
 // number of files that were materialized as real APFS clones.
 //
+// srcDir must be a directory: a link to one, or any other file type, fails with
+// ENOTDIR before dstDir is created. The walk does not descend through a linked
+// root, so accepting one would report an empty copy as a success.
+//
 // dstDir itself is the caller's anchor, opened by path, and refused with
 // ErrDestinationLink when it is a link: a pod can write its own rootfs, the
 // directory included. Beneath it no link is followed out of dstDir: every
@@ -177,9 +181,15 @@ func materializeTree(c Cloner, srcDir, dstDir string, mounted []string) (cloned 
 	for _, m := range mounted {
 		shadowable[strings.ToLower(strings.TrimPrefix(filepath.Clean("/"+m), "/"))] = true
 	}
-	srcInfo, err := os.Stat(srcDir)
+	if srcDir != "" {
+		srcDir = filepath.Clean(srcDir) // lstat follows a link spelled with a trailing slash
+	}
+	srcInfo, err := os.Lstat(srcDir)
 	if err != nil {
 		return 0, nil, err
+	}
+	if !srcInfo.IsDir() {
+		return 0, nil, &os.PathError{Op: "materialize", Path: srcDir, Err: syscall.ENOTDIR}
 	}
 	if err := os.MkdirAll(dstDir, srcInfo.Mode().Perm()|0o100); err != nil {
 		return 0, nil, fmt.Errorf("mkdir %s: %w", dstDir, err)

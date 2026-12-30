@@ -170,6 +170,70 @@ func TestSeedFailureLeavesNoHalfSeededVolume(t *testing.T) {
 	}
 }
 
+// TestSeedRefusesTemplateRootThatIsNotADirectory proves a template root that is
+// a link or a file fails the bind with ErrInvalid instead of publishing an empty
+// volume: nothing is left at the claim path, so the claim still seeds whole once
+// the template is a directory.
+func TestSeedRefusesTemplateRootThatIsNotADirectory(t *testing.T) {
+	linkRoot := func(t *testing.T, moved, src string) {
+		if err := os.Symlink(moved, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name string
+		// plant puts the bad root at src; moved is the original template directory.
+		plant  func(t *testing.T, moved, src string)
+		suffix string // appended to the path the resolver returns
+	}{
+		{name: "symlink root", plant: linkRoot},
+		{name: "symlink root with trailing slash", plant: linkRoot, suffix: "/"},
+		{
+			name: "regular file root",
+			plant: func(t *testing.T, _, src string) {
+				if err := os.WriteFile(src, []byte("not a tree"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSeedFixture(t, "seeded")
+			moved := f.src + ".moved"
+			if err := os.Rename(f.src, moved); err != nil {
+				t.Fatal(err)
+			}
+			tc.plant(t, moved, f.src)
+			f.binder.template = fakeTemplate{dir: f.src + tc.suffix, present: true}
+
+			seeded, err := f.binder.materialize(context.Background(), "prod", "seeded", f.dataDir)
+			if !errors.Is(err, ErrInvalid) {
+				t.Errorf("materialize: err = %v, want ErrInvalid", err)
+			}
+			if seeded {
+				t.Error("the volume was reported as seeded")
+			}
+			wantEntries(t, filepath.Dir(f.dataDir))
+
+			if err := os.Remove(f.src); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(moved, f.src); err != nil {
+				t.Fatal(err)
+			}
+			got, err := f.provision("seeded")
+			if err != nil {
+				t.Fatalf("Provision (template fixed): %v", err)
+			}
+			if !got.Seeded {
+				t.Error("the bind after the fix did not report Seeded")
+			}
+			wantEntries(t, f.dataDir, "a.sql", "b.sql")
+		})
+	}
+}
+
 // TestSeedReusesDataDirCreatedDuringSeed proves a data dir that appears while
 // the seed runs is reused untouched rather than failing the bind.
 func TestSeedReusesDataDirCreatedDuringSeed(t *testing.T) {
