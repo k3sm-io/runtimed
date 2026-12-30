@@ -157,12 +157,13 @@ var xcodebuildToolModes = []string{
 // "sandbox_apply: Operation not permitted", so no package dependency
 // resolves), and the Swift compiler's macro plug-in server ("swift-plugin-server
 // produced malformed response"). The first two are user defaults that only the
-// argument domain reaches, because a pod reaches no cfprefsd: defaults write
-// and a Preferences plist were both measured to have no effect. The third is a
-// build setting, which xcodebuild does not take from the environment. Turning
-// them off runs the manifest, the plug-ins and the macros in the pod's own
-// sandbox, the same confinement swift build --disable-sandbox gives (the
-// documented SwiftPM setting for a pod).
+// argument domain reaches, because a pod has no preference access (a name
+// look-up is not access): defaults write and a Preferences plist were both
+// measured to have no effect. The third is a build setting, which xcodebuild
+// does not take from the environment. Turning them off runs the manifest,
+// the plug-ins and the macros in the pod's own sandbox, the same confinement
+// swift build --disable-sandbox gives (the documented SwiftPM setting for a
+// pod).
 var xcodebuildAppendArgs = []AppendArg{
 	{Arg: "-IDEPackageSupportDisableManifestSandbox=YES", Key: "-IDEPackageSupportDisableManifestSandbox"},
 	{Arg: "-IDEPackageSupportDisablePluginExecutionSandbox=YES", Key: "-IDEPackageSupportDisablePluginExecutionSandbox"},
