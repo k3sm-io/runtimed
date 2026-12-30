@@ -17,13 +17,19 @@ limitations under the License.
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	"k3sm.io/runtimed/pkg/supervisor"
@@ -114,6 +120,7 @@ type guardFixture struct {
 	procs  *guardProcTable
 	net    *guardNetwork
 	sigs   *recordingSignalGroup
+	logs   *lockedBuffer
 	marker string
 }
 
@@ -123,8 +130,10 @@ func newGuardFixture(t *testing.T, podID string) *guardFixture {
 		procs: &guardProcTable{groups: map[int][]supervisor.ProcMember{}},
 		net:   &guardNetwork{setup: map[string]int{}},
 		sigs:  &recordingSignalGroup{},
+		logs:  &lockedBuffer{},
 	}
-	f.rt = newTestRuntime(t, Deps{Network: f.net, ProcGroup: f.procs.procGroup, ProcStartTime: f.procs.procStart, SignalGroup: f.sigs.signal})
+	cfg := Config{Logger: slog.New(slog.NewTextHandler(f.logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+	f.rt = newTestRuntimeCfg(t, cfg, Deps{Network: f.net, ProcGroup: f.procs.procGroup, ProcStartTime: f.procs.procStart, SignalGroup: f.sigs.signal})
 	podDir, err := f.rt.podDir(podID)
 	if err != nil {
 		t.Fatal(err)
@@ -144,11 +153,30 @@ func (f *guardFixture) create(podID string) (*runtimev1.CreatePodResponse, error
 	return f.rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(f.rt, podID)})
 }
 
-// assertRefused checks a refusal left everything about the pod as it was.
+// assertDetailsOnlyInLog checks that what the guard found reaches the daemon
+// log and not the caller, who may publish the error in the pod's status.
+func (f *guardFixture) assertDetailsOnlyInLog(t *testing.T, err error, details ...string) {
+	t.Helper()
+	logs := f.logs.String()
+	for _, d := range details {
+		if strings.Contains(err.Error(), d) {
+			t.Errorf("refusal %q discloses %q", err, d)
+		}
+		if !strings.Contains(logs, d) {
+			t.Errorf("daemon log does not name %q:\n%s", d, logs)
+		}
+	}
+}
+
+// assertRefused checks a refusal says only which pod was refused, and left
+// everything about the pod as it was.
 func (f *guardFixture) assertRefused(t *testing.T, podID string, resp *runtimev1.CreatePodResponse, err error) {
 	t.Helper()
 	if !errors.Is(err, ErrPodGroupStillAlive) {
 		t.Fatalf("CreatePod = (%v, %v), want ErrPodGroupStillAlive", resp, err)
+	}
+	if want := "create pod " + podID + ": " + ErrPodGroupStillAlive.Error(); err.Error() != want {
+		t.Errorf("refusal = %q, want exactly %q", err, want)
 	}
 	if _, ok := f.rt.lookupPod(podID); ok {
 		t.Error("the refused pod was registered")
@@ -340,9 +368,7 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(file, 0o600) })
 		resp, err := f.create(podID)
 		f.assertRefused(t, podID, resp, err)
-		if !strings.Contains(err.Error(), dir) {
-			t.Errorf("refusal %q does not name the record directory %s", err, dir)
-		}
+		f.assertDetailsOnlyInLog(t, err, dir, "4242.json", "permission denied")
 	})
 
 	t.Run("corrupt record is skipped", func(t *testing.T) {
@@ -382,8 +408,84 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 		if derr != nil {
 			t.Fatal(derr)
 		}
-		if msg := err.Error(); !strings.Contains(msg, dir) {
-			t.Errorf("refusal %q does not name the record directory %s", msg, dir)
+		f.assertDetailsOnlyInLog(t, err, dir, strconv.Itoa(second), "recorded leader alive")
+	})
+
+	t.Run("a survivor refuses though a registered pod owns its recycled pgid", func(t *testing.T) {
+		const (
+			owner    = "pod-owner"
+			survivor = 9191
+		)
+		f := newGuardFixture(t, podID)
+		resp, err := f.create(owner)
+		assertCreated(t, resp, err)
+		p, ok := f.rt.lookupPod(owner)
+		if !ok {
+			t.Fatal("created pod not registered")
+		}
+		pgids := p.containerPgids()
+		if len(pgids) != 1 {
+			t.Fatalf("owner pod has process groups %v, want one", pgids)
+		}
+		// With no recorded leader start, the live leader would refuse too were
+		// the group not owned, so the create that succeeds below pins the skip.
+		f.procs.set(pgids[0], supervisor.ProcMember{Pid: pgids[0], StartUnixNano: 1})
+		seed(t, f, podProcRecord{Pgid: pgids[0], Survivors: []ReapSurvivor{{Pid: survivor, StartUnixNano: 1}}})
+		resp, err = f.create(podID)
+		f.assertRefused(t, podID, resp, err)
+
+		f.procs.exit(survivor)
+		resp, err = f.create(podID)
+		assertCreated(t, resp, err)
+	})
+
+	// Each entry would allow the create if it were read through: the record it
+	// holds or leads to names an empty group.
+	t.Run("a record that is not a bounded regular file refuses", func(t *testing.T) {
+		data, err := json.Marshal(podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: start})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name  string
+			plant func(t *testing.T, path string)
+			why   string
+		}{
+			{"symlink", func(t *testing.T, path string) {
+				target := filepath.Join(t.TempDir(), "record")
+				if err := os.WriteFile(target, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}, unix.ELOOP.Error()},
+			{"fifo", func(t *testing.T, path string) {
+				if err := unix.Mkfifo(path, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}, "not a regular file"},
+			{"oversized", func(t *testing.T, path string) {
+				padded := append(bytes.Clone(data), bytes.Repeat([]byte(" "), maxPodReapRecordBytes)...)
+				if err := os.WriteFile(path, padded, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}, "larger than"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newGuardFixture(t, podID)
+				dir, err := f.rt.podReapDir(podID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				tc.plant(t, filepath.Join(dir, "4242.json"))
+				resp, err := f.create(podID)
+				f.assertRefused(t, podID, resp, err)
+				f.assertDetailsOnlyInLog(t, err, dir, "4242.json", tc.why)
+			})
 		}
 	})
 
