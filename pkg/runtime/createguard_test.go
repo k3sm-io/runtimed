@@ -386,6 +386,7 @@ func TestCreatePodRefusesBesideALiveNativeGroup(t *testing.T) {
 			{"record without a pgid", "4242.json", `{"podId":"pod-survivor"}`, "names process group 0"},
 			{"record of pgid 1", "1.json", `{"pgid":1}`, "names process group 1"},
 			{"record of another group than its name", "4242.json", `{"pgid":4243,"startUnixNano":777}`, "names process group 4243"},
+			{"record of another pod", "4242.json", `{"podId":"pod-elsewhere","pgid":4242,"startUnixNano":777}`, "names another pod"},
 			{"unknown name", "4242.json.bak", `{"pgid":4242}`, "unrecognised entry"},
 			{"directory with an unknown name", "nested", "", "unrecognised entry"},
 			{"directory with a record name", "4242.json", "", "not a regular file"},
@@ -675,6 +676,20 @@ func TestRetainPodProcRecordReadsUnderTheGuardLimits(t *testing.T) {
 		pgid  = 4242
 	)
 	record := []byte(`{"podId":"pod-retain-limits","container":"main","pgid":4242,"startUnixNano":777}`)
+	// regular plants data as the record file itself.
+	regular := func(data string) func(t *testing.T, dir string) string {
+		return func(t *testing.T, dir string) string {
+			t.Helper()
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "4242.json")
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		// plant puts the entry in place of dir or of the record in it, and
@@ -718,6 +733,9 @@ func TestRetainPodProcRecordReadsUnderTheGuardLimits(t *testing.T) {
 			}
 			return filepath.Join(target, "4242.json")
 		}},
+		{"record of another pod", regular(`{"podId":"pod-elsewhere","container":"main","pgid":4242,"startUnixNano":777}`)},
+		{"record of another group", regular(`{"podId":"pod-retain-limits","container":"main","pgid":4243,"startUnixNano":777}`)},
+		{"record without a pgid", regular(`{"podId":"pod-retain-limits","container":"main","startUnixNano":777}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := newTestRuntime(t, Deps{})
@@ -744,6 +762,72 @@ func TestRetainPodProcRecordReadsUnderTheGuardLimits(t *testing.T) {
 			if err := rt.refuseBesideLiveNativeGroup(podID); !errors.Is(err, ErrPodGroupStillAlive) {
 				t.Errorf("guard over the refused record = %v, want ErrPodGroupStillAlive", err)
 			}
+		})
+	}
+}
+
+// TestStartupReapClearsOnlyDamagedRefusedRecords pins how a refusal over an
+// entry of a pod's record directory ends. The next daemon start removes a
+// record that does not parse or names a pgid <= 1, signalling nothing, and the
+// create then succeeds. It leaves a record that names another group or pod and
+// an entry with an unknown name, and the create stays refused.
+// docs/runbook-leaked-process-groups.md tells an operator which is which.
+func TestStartupReapClearsOnlyDamagedRefusedRecords(t *testing.T) {
+	const podID = "pod-damaged-record"
+	for _, tc := range []struct {
+		name    string
+		entry   string
+		data    string
+		cleared bool
+	}{
+		{"record that does not parse", "4242.json", "{not json", true},
+		{"empty record", "4242.json", "", true},
+		{"record without a pgid", "4242.json", `{"podId":"pod-damaged-record","startUnixNano":777}`, true},
+		{"record of pgid 0", "0.json", `{"podId":"pod-damaged-record","pgid":0,"startUnixNano":777}`, true},
+		{"record of pgid 1", "1.json", `{"podId":"pod-damaged-record","pgid":1,"startUnixNano":777}`, true},
+		{"record of a negative pgid", "-1.json", `{"podId":"pod-damaged-record","pgid":-1,"startUnixNano":777}`, true},
+		{"record of another group", "4242.json", `{"podId":"pod-damaged-record","pgid":4243,"startUnixNano":777}`, false},
+		{"record of another pod", "4242.json", `{"podId":"pod-elsewhere","pgid":4242,"startUnixNano":777}`, false},
+		{"unknown name", "4242.json.bak", "{", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGuardFixture(t, podID)
+			dir, err := f.rt.podReapDir(podID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, tc.entry)
+			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := f.create(podID)
+			f.assertRefused(t, podID, resp, err)
+
+			if err := f.rt.ReapOrphanedPods(); err != nil {
+				t.Fatalf("ReapOrphanedPods: %v", err)
+			}
+			f.sigs.mu.Lock()
+			signals := len(f.sigs.sent)
+			f.sigs.mu.Unlock()
+			if signals != 0 {
+				t.Errorf("the startup reap sent %d signals over the record, want none", signals)
+			}
+			_, serr := os.Lstat(path)
+			resp, err = f.create(podID)
+			if tc.cleared {
+				if !errors.Is(serr, os.ErrNotExist) {
+					t.Errorf("Lstat(record) after the startup reap = %v, want it removed", serr)
+				}
+				assertCreated(t, resp, err)
+				return
+			}
+			if serr != nil {
+				t.Errorf("Lstat(entry) after the startup reap = %v, want it left in place", serr)
+			}
+			f.assertRefused(t, podID, resp, err)
 		})
 	}
 }

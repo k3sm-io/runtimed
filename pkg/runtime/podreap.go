@@ -422,8 +422,11 @@ type keptSurvivors struct {
 // next sweep has their exact instances.
 //
 // The record on disk is read under the create guard's limits
-// (readPodReapRecordFile). One that breaks them is an error and is left as it
-// is, so the guard refuses the pod id over it.
+// (readPodReapRecordFile). One that breaks them, or that parses but names
+// another pod or group than podID and pgid (checkPodReapRecordIdentity), is an
+// error and is left as it is, so the guard refuses the pod id over it. The
+// record written always carries the caller's podID, container and pgid, never
+// the file's.
 //
 // leaderStart is the group leader's start time as the caller holds it from the
 // record written at spawn (0 when that record had none). It fills a record that
@@ -438,16 +441,20 @@ func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderS
 	if err != nil {
 		return err
 	}
-	rec := podProcRecord{PodID: podID, Container: container, Pgid: pgid}
-	data, err := readPodReapRecord(dir, strconv.Itoa(pgid)+".json")
+	var rec podProcRecord
+	name := strconv.Itoa(pgid) + ".json"
+	data, err := readPodReapRecord(dir, name)
 	switch {
 	case err == nil:
 		if jerr := json.Unmarshal(data, &rec); jerr != nil {
-			rec = podProcRecord{PodID: podID, Container: container, Pgid: pgid}
+			rec = podProcRecord{} // drop what was decoded before the error
+		} else if ierr := checkPodReapRecordIdentity(rec, podID, name); ierr != nil {
+			return fmt.Errorf("keep reap record for pod %s: %w", podID, ierr)
 		}
 	case !errors.Is(err, fs.ErrNotExist):
 		return fmt.Errorf("read reap record for pod %s: %w", podID, err)
 	}
+	rec.PodID, rec.Container, rec.Pgid = podID, container, pgid
 	if rec.StartUnixNano == 0 {
 		rec.StartUnixNano = leaderStart
 	}

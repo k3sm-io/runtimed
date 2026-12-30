@@ -134,7 +134,7 @@ func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
 	if err != nil {
 		return fmt.Errorf("create pod %s: reap record dir: %w", podID, err)
 	}
-	records, err := r.readPodReapRecordsIn(dir)
+	records, err := r.readPodReapRecordsIn(podID, dir)
 	if err != nil {
 		r.log.Warn("not creating a pod whose process-group records cannot be read: a recorded group may still be alive",
 			"pod", podID, "recordDir", dir, "err", err)
@@ -163,8 +163,10 @@ const maxPodReapRecordBytes = 1 << 20
 
 // maxPodReapDirEntries bounds how many entries the create guard accepts in one
 // pod's reap record directory, of any kind. The daemon keeps one record for
-// each running container and one for each stopped container whose tree left
-// survivors, so a directory over this is not one the guard can judge.
+// each running container, and one for each stopped container whose tree left
+// survivors or whose process group was not seen empty at its exit, until
+// DeletePod or the next startup reap retires it. That is far fewer than this in
+// practice, so a directory over it is not one the guard can judge.
 const maxPodReapDirEntries = 256
 
 // openPodReapDir opens dir, one pod's reap record directory. It refuses
@@ -228,7 +230,22 @@ func readPodReapRecordFile(d *os.File, name string) ([]byte, error) {
 	return data, nil
 }
 
-// readPodReapRecordsIn returns the reap records in dir, one pod's reap record
+// checkPodReapRecordIdentity returns an error when rec, read from the file name
+// in podID's reap record directory, names a pgid <= 1, another group than its
+// file name does, or another pod. A record that names no pod is accepted: the
+// directory says whose it is. The error leaves the other pod's id out, because
+// the file is untrusted and the id may be of any length.
+func checkPodReapRecordIdentity(rec podProcRecord, podID, name string) error {
+	if rec.Pgid <= 1 || name != strconv.Itoa(rec.Pgid)+".json" {
+		return fmt.Errorf("reap record %q names process group %d", name, rec.Pgid)
+	}
+	if rec.PodID != "" && rec.PodID != podID {
+		return fmt.Errorf("reap record %q names another pod", name)
+	}
+	return nil
+}
+
+// readPodReapRecordsIn returns the reap records in dir, podID's reap record
 // directory (podReapDir). A missing directory is no record. The files are read
 // as untrusted input, and everything the daemon does not itself write there is
 // an error, which the caller treats as a doubt:
@@ -237,13 +254,14 @@ func readPodReapRecordFile(d *os.File, name string) ([]byte, error) {
 //   - an entry that is neither a record nor the regular tmp file of an
 //     interrupted write, which is skipped;
 //   - a record file that cannot be read (readPodReapRecordFile), does not
-//     parse, or names a pgid <= 1 or another group than its file name does. It
-//     cannot say which group to check. The next startup reap removes one that
-//     does not parse or names a pgid <= 1.
+//     parse, or names a pgid <= 1, another group than its file name does or
+//     another pod (checkPodReapRecordIdentity). It cannot say which group to
+//     check. The next startup reap removes one that does not parse or names a
+//     pgid <= 1. No startup reap removes one that names another group or pod.
 //
 // A field this build does not know is not an error: a newer build may have
 // written the record.
-func (r *Runtime) readPodReapRecordsIn(dir string) ([]podProcRecord, error) {
+func (r *Runtime) readPodReapRecordsIn(podID, dir string) ([]podProcRecord, error) {
 	r.reapStoreMu.Lock()
 	defer r.reapStoreMu.Unlock()
 	d, err := openPodReapDir(dir)
@@ -276,8 +294,8 @@ func (r *Runtime) readPodReapRecordsIn(dir string) ([]podProcRecord, error) {
 		if err := json.Unmarshal(data, &rec); err != nil {
 			return nil, fmt.Errorf("parse reap record %q: %w", name, err)
 		}
-		if rec.Pgid <= 1 || name != strconv.Itoa(rec.Pgid)+".json" {
-			return nil, fmt.Errorf("reap record %q names process group %d", name, rec.Pgid)
+		if err := checkPodReapRecordIdentity(rec, podID, name); err != nil {
+			return nil, err
 		}
 		records = append(records, rec)
 	}
