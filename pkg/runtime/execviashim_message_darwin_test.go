@@ -113,6 +113,23 @@ type shimExecPod struct {
 	dir    string // the shim dir the daemon knows, under its shim root
 }
 
+// shortSocketDir returns a new directory under /tmp in which a unix socket called
+// name can be bound, and removes it at test end. It skips the test where there is
+// none, as in a sandbox that denies /tmp: $TMPDIR there can be too long to bind in.
+func shortSocketDir(t *testing.T, name string) string {
+	t.Helper()
+	const sunPathMax = 104 // darwin's sun_path size, terminator included
+	dir, err := os.MkdirTemp("/tmp", "shim")
+	if err != nil {
+		t.Skipf("no short socket directory (a unix socket path must be under %d bytes): %v", sunPathMax, err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if n := len(filepath.Join(dir, name)); n >= sunPathMax {
+		t.Skipf("the socket path is %d bytes; a unix socket path must be under %d bytes", n, sunPathMax)
+	}
+	return dir
+}
+
 // newShimExecPod creates a running pod with the image program /bin/tool and
 // puts its container behind a real ShimConn to a fake shim, as AttachPod does
 // for a shim it reconnects to. The listeners sit in a short temp dir (sun_path
@@ -120,11 +137,7 @@ type shimExecPod struct {
 func newShimExecPod(t *testing.T, cfg Config, run func(shimv1.ContainerShim_ExecServer) error) *shimExecPod {
 	t.Helper()
 	p := newExecArgvPodCfg(t, cfg, map[string]string{"bin/tool": imageScript}, nil, nil)
-	socks, err := os.MkdirTemp("", "shim")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(socks) })
+	socks := shortSocketDir(t, "s")
 	listen := func(name string) net.Listener {
 		t.Helper()
 		lis, err := net.Listen("unix", filepath.Join(socks, name))
