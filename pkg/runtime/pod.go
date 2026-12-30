@@ -575,6 +575,15 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX, err
 	}
 
+	// A mount below a volume that is linked into place is refused here for the
+	// same reason: nothing exists yet to unwind. mount.Materialize refuses the
+	// plainest form again; this one also counts a claim's subPath and compares
+	// without regard to case (volume.CheckNesting).
+	if err := volume.CheckNesting(box); err != nil {
+		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
+			fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
+	}
+
 	ip, err := r.network.Setup(ctx, box.GetPodId())
 	if err != nil {
 		return nil, runtimev1.FailureReason_FAILURE_REASON_INTERNAL,
