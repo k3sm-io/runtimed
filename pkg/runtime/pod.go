@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -79,6 +80,11 @@ type pod struct {
 	// execGates shares one signature gate among overlapping exec sessions of this
 	// pod. It has its own lock: a gate runs codesign, far too long to hold mu.
 	execGates execGateFlights
+
+	// rootfsDir is the rootfs directory the last image was materialized into, so
+	// an exec session's signing can require it. It is nil until this daemon
+	// materializes one: a re-attached pod has none.
+	rootfsDir atomic.Pointer[os.FileInfo]
 
 	mu         sync.Mutex
 	phase      runtimev1.PodPhase
@@ -2016,7 +2022,7 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	// Enforce the signature policy in the correct order relative to ad-hoc
 	// signing, before exec. A host binary is never ad-hoc re-signed
 	// (hostBinary).
-	if err := r.gateSignature(ctx, p.box.GetSignaturePolicy(), rootfs, gatePath, rb.hostBinary); err != nil {
+	if err := r.gateSignature(ctx, p.box.GetSignaturePolicy(), rootfs, rb.rootfsDir, gatePath, rb.hostBinary); err != nil {
 		return nil, signatureFailureReason(err), err
 	}
 
@@ -2646,7 +2652,11 @@ func (r *Runtime) recomputePhaseLocked(p *pod) {
 // re-check, under every policy — and the caller reports it as retryable
 // (signatureFailureReason). A cancelled ctx likewise stops the gate before any
 // Sign.
-func (r *Runtime) gateSignature(ctx context.Context, policy runtimev1.SignaturePolicy, rootfs, path string, hostBinary bool) error {
+//
+// The Sign is refused when rootfs no longer names rootfsDir, the directory the
+// image was materialized into: a sibling container can replace the name in
+// between. A nil rootfsDir (not known) still refuses a link there.
+func (r *Runtime) gateSignature(ctx context.Context, policy runtimev1.SignaturePolicy, rootfs string, rootfsDir os.FileInfo, path string, hostBinary bool) error {
 	if hostBinary {
 		// Already signed + read-only: verify the existing signature, never re-sign.
 		return r.checkSignature(ctx, policy, path)
@@ -2666,6 +2676,9 @@ func (r *Runtime) gateSignature(ctx context.Context, policy runtimev1.SignatureP
 			return err
 		}
 		err = image.WithSignatureDeadline(ctx, signatureSignTimeout, func(ctx context.Context) error {
+			if s, ok := r.signer.(rootSigner); ok {
+				return s.SignInRoot(ctx, rootfs, rootfsDir, path)
+			}
 			return r.signer.Sign(ctx, rootfs, path)
 		})
 		if err != nil {
@@ -3087,6 +3100,9 @@ type resolvedBinary struct {
 	// A host binary is already validly signed and lives at a read-only host path,
 	// so it must never be ad-hoc re-signed (see gateSignature).
 	hostBinary bool
+	// rootfsDir is the rootfs directory the image was materialized into, nil on
+	// the host-binary routes.
+	rootfsDir os.FileInfo
 	// imageID is the pulled image's digested reference,
 	// "<repository>@<algo>:<hex>" — what ContainerStatus.image_id publishes, and
 	// the same shape containerd's CRI reports as image_ref: the pod's reference
@@ -3133,6 +3149,38 @@ type resolvedBinary struct {
 	// already-present shape makes. It is never inferred from elapsed time or
 	// from a log message — the puller reports it.
 	pulled bool
+}
+
+// volumeMountPaths lists where the pod's containers mount volumes, inside the
+// one rootfs they share. Persistent volumes, image volumes and the aliases of a
+// volume mounted twice are links there, placed before any image is materialized,
+// so the materialize skips a link at any of these paths instead of writing
+// through it. That is any link, one the pod put there included. A persistent
+// volume's link sits at mount path plus sub path, so both forms are listed.
+func volumeMountPaths(box *runtimev1.PodBox) []string {
+	var out []string
+	for _, cs := range [][]*runtimev1.Container{box.GetInitContainers(), box.GetContainers()} {
+		for _, c := range cs {
+			for _, vm := range c.GetVolumeMounts() {
+				out = append(out, vm.GetMountPath())
+				if sub := vm.GetSubPath(); sub != "" {
+					out = append(out, filepath.Join(vm.GetMountPath(), sub))
+				}
+			}
+		}
+	}
+	return out
+}
+
+var _ mountAwareUnpacker = (*image.Unpacker)(nil)
+
+// materializeImage lands mfst's tree in the pod's rootfs, telling the unpacker
+// where the pod's volumes are mounted when it can take that.
+func (r *Runtime) materializeImage(ctx context.Context, box *runtimev1.PodBox, mfst *runtimev1.ImageManifest, policy image.UnpackPolicy, rootfs string) (*image.MaterializeResult, error) {
+	if u, ok := r.unpacker.(mountAwareUnpacker); ok {
+		return u.MaterializeTreeUnderMounts(ctx, mfst, policy, rootfs, volumeMountPaths(box))
+	}
+	return r.unpacker.MaterializeTree(ctx, mfst, policy, rootfs)
 }
 
 // resolveBinary determines the pod binary path + argv for a container.
@@ -3260,7 +3308,7 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
 			fmt.Errorf("container %s: %w", c.GetName(), err))
 	}
-	mat, err := r.unpacker.MaterializeTree(ctx, res.Manifest, policy, rootfs)
+	mat, err := r.materializeImage(ctx, p.box, res.Manifest, policy, rootfs)
 	if err != nil {
 		return resolvedBinary{}, resolveFailed(runtimev1.FailureReason_FAILURE_REASON_IMAGE_PULL,
 			fmt.Errorf("materialize image %q: %w", c.GetImage(), err))
@@ -3268,6 +3316,9 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 	r.log.Debug("materialized image tree",
 		"pod", p.box.GetPodId(), "container", c.GetName(), "image", c.GetImage(),
 		"tree", mat.Tree.Key, "tree_cache_hit", mat.Tree.CacheHit, "cloned", mat.Cloned)
+	if mat.Root != nil {
+		p.rootfsDir.Store(&mat.Root)
+	}
 
 	// Merge the image config with the container spec: the k8s four-quadrant
 	// command/args table, $(VAR) expansion, the image's Env under the pod's, the
@@ -3305,6 +3356,7 @@ func (r *Runtime) resolveBinary(ctx context.Context, p *pod, rootfs string, c *r
 	return resolvedBinary{
 		path:       bin,
 		argv:       argv,
+		rootfsDir:  mat.Root,
 		imageID:    repoDigestImageID(c.GetImage(), res),
 		env:        run.Env,
 		workingDir: run.WorkingDir,

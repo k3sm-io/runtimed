@@ -109,6 +109,15 @@ type Unpacker interface {
 	ImageRunConfig(mfst *runtimev1.ImageManifest) (image.ImageRunConfig, error)
 }
 
+// mountAwareUnpacker is the optional half of Unpacker the host-process spine
+// uses when the pod has volume mounts: mounted names the container paths where
+// volumes are mounted, and the image is not laid over any link at one of them.
+// image.Unpacker has it. An Unpacker without it materializes with no path
+// named, and a volume link in the image's way is then refused, never followed.
+type mountAwareUnpacker interface {
+	MaterializeTreeUnderMounts(ctx context.Context, mfst *runtimev1.ImageManifest, policy image.UnpackPolicy, dstRootfs string, mounted []string) (*image.MaterializeResult, error)
+}
+
 // Signer ad-hoc signs a pulled binary and gates it against a SignaturePolicy
 // before exec. The image package provides both halves; the Runtime consumes them
 // as one seam (fakeable in tests). gateSignature orders the two correctly per
@@ -126,6 +135,16 @@ type Signer interface {
 	// Check enforces policy against path's signature, fail-closed on UNSPECIFIED.
 	Check(ctx context.Context, policy runtimev1.SignaturePolicy, path string) error
 }
+
+// rootSigner is the optional half of Signer: Sign for a rootfs whose directory
+// the caller knows. want is the directory the image was materialized into
+// (image.MaterializeResult.Root); signing is refused when rootfs no longer names
+// it. defaultSigner has it. A nil want means the directory is not known.
+type rootSigner interface {
+	SignInRoot(ctx context.Context, rootfs string, want os.FileInfo, path string) error
+}
+
+var _ rootSigner = defaultSigner{}
 
 // CredentialResolver resolves the registry pull credential for an image from the
 // pod's imagePullSecrets. Like mount.Resolver it is a consumer-side seam:
@@ -1454,7 +1473,12 @@ type defaultSigner struct {
 // resolves to inside rootfs (image.AdHocSignByReplace), so the inode a
 // still-running container instance maps is never rewritten.
 func (s defaultSigner) Sign(ctx context.Context, rootfs, path string) error {
-	return image.AdHocSignByReplace(ctx, s.staging, rootfs, path)
+	return s.SignInRoot(ctx, rootfs, nil, path)
+}
+
+// SignInRoot is Sign, refused unless rootfs still names the directory want.
+func (s defaultSigner) SignInRoot(ctx context.Context, rootfs string, want os.FileInfo, path string) error {
+	return image.AdHocSignByReplace(ctx, s.staging, rootfs, want, path)
 }
 
 func (defaultSigner) Check(ctx context.Context, policy runtimev1.SignaturePolicy, path string) error {
