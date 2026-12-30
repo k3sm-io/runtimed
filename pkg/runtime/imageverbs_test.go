@@ -257,6 +257,8 @@ func TestPullImageDrivesTheDaemonsOwnPuller(t *testing.T) {
 			{"declared sizes wrap", image.ErrSizeOverflow, codes.FailedPrecondition},
 			{"declared sizes exceed the volume", image.ErrDeclaredSizeRejected, codes.FailedPrecondition},
 			{"no manifest for the platform", image.ErrNoPlatformMatch, codes.FailedPrecondition},
+			{"manifest over the layer-count limit", image.ErrTooManyLayers, codes.FailedPrecondition},
+			{"manifest over the byte cap", image.ErrManifestTooLarge, codes.FailedPrecondition},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
