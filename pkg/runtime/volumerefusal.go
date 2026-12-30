@@ -21,11 +21,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 
+	"k3sm.io/runtimed/pkg/hostshare"
 	"k3sm.io/runtimed/pkg/mount"
+	"k3sm.io/runtimed/pkg/pathsafe"
+	"k3sm.io/runtimed/pkg/volume"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
@@ -109,16 +113,19 @@ func (s *sourceRecord) note(id string, d mount.SourceData, err, missing error) e
 }
 
 // mark returns err, the failure to materialize box's volumes, joined to the
-// refusal of the spec behind it. It fails closed: when the spec and the
-// record show no refusal, or the host is at fault, err is returned as it is and
-// a client reads the fixed sentence alone. vm selects the rules of the vm share
-// plan over those of the host-process spine.
+// refusal of the spec behind it. It fails closed: when the host is at fault,
+// whatever the spec says, or the spec and the record show no refusal, a client
+// reads the fixed sentence alone. vm selects the rules of the vm share plan over
+// those of the host-process spine.
 func (s *sourceRecord) mark(box *runtimev1.PodBox, err error, vm bool) error {
+	if s.failed || isHostFault(err) {
+		return &hostFaultError{err: err}
+	}
 	if listedCause(err) != nil {
 		return err
 	}
 	cause := volumePlanRefusal(box, vm)
-	if cause == nil && !s.failed && !isHostFault(err) {
+	if cause == nil {
 		cause = s.contentRefusal(box, vm)
 	}
 	return withRefusal(cause, err)
@@ -219,6 +226,103 @@ func isHostFault(err error) bool {
 	var pe *fs.PathError
 	var errno syscall.Errno
 	return errors.As(err, &pe) || errors.As(err, &errno)
+}
+
+// hostFaultError marks a failure of the host. No listed cause in its chain is
+// published (listedCause), so a client reads the fixed sentence alone. Error and
+// Unwrap keep the whole chain for the daemon log and for errors.Is.
+type hostFaultError struct {
+	err error
+}
+
+func (e *hostFaultError) Error() string { return e.err.Error() }
+func (e *hostFaultError) Unwrap() error { return e.err }
+
+// markClaimBind returns err, a volume.Binder.Bind failure for box, marked as a
+// host fault unless the spec earned it. Every claim is provisioned before the
+// first is linked, so a claim with no directory means the links were not
+// reached.
+func (r *Runtime) markClaimBind(box *runtimev1.PodBox, rootfs string, err error) error {
+	return markBind(err, func() bool {
+		bindings, perr := r.binder.Plan(box)
+		if perr != nil {
+			return true // a namespace or claim name no directory can have
+		}
+		bound := map[string]bool{}
+		for _, b := range bindings {
+			if !isPlainDir(b.DataDir) {
+				return false
+			}
+			bound[b.VolumeName] = true
+		}
+		return linkRefused(box, rootfs, bound)
+	})
+}
+
+// markExposureBind is markClaimBind for a volume.BindExposures failure. An
+// exposure is linked as soon as its own directory is made, so only those with a
+// directory are judged.
+func markExposureBind(box *runtimev1.PodBox, rootfs string, exps []hostshare.Exposure, err error) error {
+	return markBind(err, func() bool {
+		bound := map[string]bool{}
+		for _, x := range exps {
+			if isPlainDir(x.Dir) {
+				bound[x.Volume] = true
+			}
+		}
+		return linkRefused(box, rootfs, bound)
+	})
+}
+
+// markBind marks err as a host fault unless it is a refusal the pod's owner can
+// act on. pkg/volume returns volume.ErrInvalid for both, at times with no system
+// call error behind it, so a refusal must be recognized: by its own sentinel, or
+// by refused, which looks for one in the spec. Anything else fails closed.
+func markBind(err error, refused func() bool) error {
+	// The errno behind this pair only says what stands on the way to the mount
+	// path, inside the pod's own rootfs.
+	inRootfs := errors.Is(err, volume.ErrMountPathNotPlain) && errors.Is(err, pathsafe.ErrSymlinkedPath)
+	switch {
+	case inRootfs:
+		return err
+	case isHostFault(err):
+		return &hostFaultError{err: err}
+	case errors.Is(err, volume.ErrClaimDirNotPlain), errors.Is(err, hostshare.ErrNotExposed), refused():
+		return err
+	}
+	return &hostFaultError{err: err}
+}
+
+// linkRefused reports whether a mount of one of the volumes in bound cannot be
+// linked into rootfs: its mount path is empty, or holds something other than a
+// link. It restates the rules pkg/volume links by, and is asked only after
+// pkg/volume refused. A claim is linked at its subPath, an exposure is not.
+func linkRefused(box *runtimev1.PodBox, rootfs string, bound map[string]bool) bool {
+	volumes := volumesByName(box)
+	for _, c := range mountingContainers(box) {
+		for _, m := range c.GetVolumeMounts() {
+			if !bound[m.GetName()] {
+				continue
+			}
+			if strings.TrimSpace(m.GetMountPath()) == "" {
+				return true
+			}
+			target := filepath.Join(rootfs, m.GetMountPath())
+			if volumes[m.GetName()].GetPersistentVolumeClaim() != nil {
+				target = filepath.Join(target, m.GetSubPath())
+			}
+			if fi, err := os.Lstat(target); err == nil && fi.Mode()&fs.ModeSymlink == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isPlainDir reports whether path is a directory and not a link to one.
+func isPlainDir(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.IsDir()
 }
 
 // keyedSource is one ConfigMap or Secret a volume reads.

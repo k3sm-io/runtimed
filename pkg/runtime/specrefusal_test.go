@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"testing"
 
+	"k3sm.io/runtimed/pkg/hostshare"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/mount"
 	"k3sm.io/runtimed/pkg/sandbox"
@@ -365,6 +366,216 @@ func TestHostFaultIsNotReportedAsASpecRefusal(t *testing.T) {
 			t.Errorf("mark = %v, want %v", err, errSourceKeyNotFound)
 		}
 	})
+}
+
+// TestHostFaultWinsOverAPlanRefusal pins the order of the two: a mount of a
+// volume the pod does not define is refused by its own text, but when the host
+// failed as well, the client reads the fixed sentence alone.
+func TestHostFaultWinsOverAPlanRefusal(t *testing.T) {
+	box := &runtimev1.PodBox{
+		Volumes: []*runtimev1.Volume{cmVolume()},
+		Containers: []*runtimev1.Container{{
+			Name: "main", VolumeMounts: []*runtimev1.VolumeMount{{Name: "nope", MountPath: "/work"}},
+		}},
+	}
+	generic := stageCreate.sentence()
+	noSpace := &fs.PathError{Op: "write", Path: unwrappedMarker, Err: syscall.ENOSPC}
+	for _, tc := range []struct {
+		name     string
+		resolver mount.Resolver
+		err      error
+		want     string
+	}{
+		{"plan fault alone", fakeResolver{}, errors.New("undefined volume"), generic + ": " + errVolumeUndefined.Error()},
+		{"with a file error", fakeResolver{}, fmt.Errorf("write: %w", noSpace), generic},
+		{"with a system call error", fakeResolver{}, fmt.Errorf("write: %w", syscall.EIO), generic},
+		{"with a failed fetch", failingSources{err: errors.New("connection refused")}, errors.New("undefined volume"), generic},
+		{"with a file error beside a listed cause", fakeResolver{}, fmt.Errorf("%w: %w", errSecretNotFound, noSpace), generic},
+	} {
+		for _, vm := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, vm %t", tc.name, vm), func(t *testing.T) {
+				r, rec := recordSources(tc.resolver)
+				// The record keeps the outcome; the failure under test is tc.err.
+				_, _ = r.ConfigMap(context.Background(), "default", "app")
+				err := rec.mark(box, tc.err, vm)
+				if got, want := startErrorReply(stageCreate, err), strconv.Quote(tc.want); got != want {
+					t.Errorf("reply = %s, want %s", got, want)
+				}
+				if !errors.Is(err, tc.err) {
+					t.Errorf("mark = %v, which dropped %v from the chain the daemon logs", err, tc.err)
+				}
+			})
+		}
+	}
+}
+
+// seedFrom is a volume.TemplateResolver that names one template for every claim.
+type seedFrom string
+
+func (s seedFrom) Template(context.Context, string, string) (string, bool, error) {
+	return string(s), true, nil
+}
+
+// TestBindHostFaultIsNotReportedAsASpecRefusal drives the failures of binding a
+// claim and an exposure through CreatePod. pkg/volume returns volume.ErrInvalid
+// for a fault of the node and for a refusal of the spec: the first publishes the
+// fixed sentence alone, the second still names the cause.
+func TestBindHostFaultIsNotReportedAsASpecRefusal(t *testing.T) {
+	const rootfsSetup = runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP
+	const invalidBox = runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX
+	// The daemon makes this directory in every pod's rootfs, so no volume can be
+	// linked there.
+	const taken = "/" + podTmpDirName
+	generic := strconv.Quote(stageCreate.sentence())
+
+	claim := func(box *runtimev1.PodBox, name, claimName, mountPath string) {
+		box.Volumes = append(box.Volumes, &runtimev1.Volume{
+			Name: name, PersistentVolumeClaim: &runtimev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName},
+		})
+		box.Containers[0].VolumeMounts = append(box.Containers[0].VolumeMounts, &runtimev1.VolumeMount{Name: name, MountPath: mountPath})
+	}
+	seed := func(rt *Runtime, template string) {
+		rt.binder = volume.NewBinder(rt.binder.Class(), image.ByteCopier{}, seedFrom(template), rt.log)
+	}
+	removeRoot := func(t *testing.T, rt *Runtime) {
+		if err := os.Remove(hostshare.ExposeRoot(rt.cfg.Root)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i, tc := range []struct {
+		name string
+		// expose gives the pod one exposure volume, its first mount.
+		expose bool
+		setup  func(t *testing.T, rt *Runtime, box *runtimev1.PodBox)
+		reason runtimev1.FailureReason
+		// says are the texts of a refusal's message; none means the message is
+		// the fixed sentence alone.
+		says []string
+	}{
+		{
+			name: "claim template missing",
+			setup: func(_ *testing.T, rt *Runtime, box *runtimev1.PodBox) {
+				seed(rt, filepath.Join(rt.cfg.Root, "no-template"))
+				claim(box, "data", "pgdata", "/data")
+			},
+			reason: rootfsSetup,
+		},
+		{
+			// No system call fails here, so the error holds no errno.
+			name: "claim template is a file",
+			setup: func(t *testing.T, rt *Runtime, box *runtimev1.PodBox) {
+				template := filepath.Join(rt.cfg.Root, "template")
+				if err := os.WriteFile(template, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				seed(rt, template)
+				claim(box, "data", "pgdata", "/data")
+			},
+			reason: rootfsSetup,
+		},
+		{
+			name: "claim template path empty beside a taken mount path",
+			setup: func(t *testing.T, rt *Runtime, box *runtimev1.PodBox) {
+				if err := os.MkdirAll(filepath.Join(rt.binder.Class().BasePath, "default", "kept"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				seed(rt, "")
+				claim(box, "kept", "kept", taken)
+				claim(box, "data", "pgdata", "/data")
+			},
+			reason: rootfsSetup,
+		},
+		{
+			name: "claim mount path taken",
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox) {
+				claim(box, "data", "pgdata", taken)
+			},
+			reason: rootfsSetup, says: []string{volume.ErrInvalid.Error()},
+		},
+		{
+			name: "claim mount path empty",
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox) {
+				claim(box, "data", "pgdata", "")
+			},
+			reason: rootfsSetup, says: []string{volume.ErrInvalid.Error()},
+		},
+		{
+			name: "exposures root missing", expose: true,
+			setup:  func(t *testing.T, rt *Runtime, _ *runtimev1.PodBox) { removeRoot(t, rt) },
+			reason: rootfsSetup,
+		},
+		{
+			name: "exposures root is a link", expose: true,
+			setup: func(t *testing.T, rt *Runtime, _ *runtimev1.PodBox) {
+				removeRoot(t, rt)
+				if err := os.Symlink(t.TempDir(), hostshare.ExposeRoot(rt.cfg.Root)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			reason: rootfsSetup,
+		},
+		{
+			// Refused by the same check as a directory another uid owns, which
+			// a test cannot make without privilege.
+			name: "exposures namespace dir is a file", expose: true,
+			setup: func(t *testing.T, rt *Runtime, _ *runtimev1.PodBox) {
+				if err := os.WriteFile(filepath.Join(hostshare.ExposeRoot(rt.cfg.Root), "default"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			reason: rootfsSetup,
+		},
+		{
+			name: "exposures root missing beside a taken mount path", expose: true,
+			setup: func(t *testing.T, rt *Runtime, box *runtimev1.PodBox) {
+				removeRoot(t, rt)
+				box.Containers[0].VolumeMounts[0].MountPath = taken
+			},
+			reason: rootfsSetup,
+		},
+		{
+			name: "exposure mount path taken", expose: true,
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox) {
+				box.Containers[0].VolumeMounts[0].MountPath = taken
+			},
+			reason: invalidBox, says: []string{volume.ErrInvalid.Error(), taken + " already exists"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			podID := fmt.Sprintf("pod-bind-fault-%d", i)
+			var rt *Runtime
+			var box *runtimev1.PodBox
+			if tc.expose {
+				rt = exposeRuntime(t, &recordingACL{}, nil, exposeGrant)
+				box = exposeBoxFor(rt, podID)
+			} else {
+				rt = newTestRuntime(t, Deps{})
+				box = hostBinBox(rt, podID)
+			}
+			tc.setup(t, rt, box)
+
+			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.GetFailureReason(); got != tc.reason {
+				t.Errorf("failure_reason = %v, want %v", got, tc.reason)
+			}
+			msg := resp.GetError().GetMessage()
+			if len(tc.says) == 0 && msg != generic {
+				t.Errorf("message = %s, want %s", msg, generic)
+			}
+			for _, want := range tc.says {
+				if !strings.Contains(msg, want) {
+					t.Errorf("message %s does not say %q", msg, want)
+				}
+			}
+			if strings.Contains(msg, rt.cfg.Root) {
+				t.Errorf("message %s names the data root", msg)
+			}
+		})
+	}
 }
 
 // TestOptionalSourceStaysOptional pins that the recording resolver keeps the

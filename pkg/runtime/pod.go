@@ -712,7 +712,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 		bindings, berr := r.binder.Bind(ctx, box, rootfs)
 		if berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
-				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), berr)
+				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimBind(box, rootfs, berr))
 		}
 		for _, bd := range bindings {
 			if bd.ReadOnly {
@@ -734,7 +734,11 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	}()
 	exposeLeaves, err := r.bindExposures(ctx, box, rootfs, exposures)
 	if err != nil {
-		if errors.Is(err, volume.ErrInvalid) || errors.Is(err, hostshare.ErrNotExposed) {
+		// errInvalidPodBox publishes the whole chain, so a host fault, whose
+		// text names the exposures root, must not carry it.
+		err = markExposureBind(box, rootfs, exposures, err)
+		var fault *hostFaultError
+		if !errors.As(err, &fault) && (errors.Is(err, volume.ErrInvalid) || errors.Is(err, hostshare.ErrNotExposed)) {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
 				fmt.Errorf("%w: bind exposures for pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
 		}
@@ -2872,8 +2876,13 @@ var clientSafeCauses = []error{
 	volume.ErrInvalid,
 }
 
-// listedCause returns the entry of clientSafeCauses err is, or nil.
+// listedCause returns the entry of clientSafeCauses err is, or nil. An error
+// marked as a host fault (hostFaultError) has none, whatever its chain holds.
 func listedCause(err error) error {
+	var fault *hostFaultError
+	if errors.As(err, &fault) {
+		return nil
+	}
 	for _, cause := range clientSafeCauses {
 		if errors.Is(err, cause) {
 			return cause
