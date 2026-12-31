@@ -171,21 +171,26 @@ func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
 	return nil
 }
 
+// The two limits below, and the functions that apply them, are shared by every
+// reader of the reap store: the create guard, the startup reap
+// (readPodReapStore) and retainPodProcRecord.
+
 // maxPodReapRecordBytes bounds the read of one reap record. A record is a few
 // hundred bytes plus under 100 for each survivor it names, so this leaves room
 // for thousands of survivors.
 const maxPodReapRecordBytes = 1 << 20
 
-// maxPodReapDirEntries bounds how many entries the create guard accepts in one
-// pod's reap record directory, of any kind. The daemon keeps one record for
+// maxPodReapDirEntries bounds how many entries a reader accepts in one pod's
+// reap record directory, of any kind. The daemon keeps one record for
 // each running container, and one for each stopped container whose tree left
 // survivors or whose process group was not seen empty at its exit, until
 // DeletePod or the next startup reap retires it. That is far fewer than this in
-// practice, so a directory over it is not one the guard can judge.
+// practice, so a directory over it is not one the daemon can judge.
 const maxPodReapDirEntries = 256
 
-// openPodReapDir opens dir, one pod's reap record directory. It refuses
-// anything but a directory: a symlink in the final component is not followed.
+// openPodReapDir opens dir, one pod's reap record directory or the store root
+// that holds them. It refuses anything but a directory: a symlink in the final
+// component is not followed.
 func openPodReapDir(dir string) (*os.File, error) {
 	return os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 }
@@ -208,25 +213,32 @@ func readPodReapDirEntries(d *os.File) ([]fs.DirEntry, error) {
 	return nil, fmt.Errorf("more than %d entries", maxPodReapDirEntries)
 }
 
+// openPodReapEntry opens the entry name of the opened directory d for reading,
+// with flags added. A symlink is not followed. name must be a single path
+// component.
+func openPodReapEntry(d *os.File, name string, flags int) (*os.File, error) {
+	path := filepath.Join(d.Name(), name)
+	for {
+		fd, err := unix.Openat(int(d.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|flags, 0)
+		if err == nil {
+			return os.NewFile(uintptr(fd), path), nil
+		}
+		if !errors.Is(err, unix.EINTR) {
+			return nil, &fs.PathError{Op: "openat", Path: path, Err: err}
+		}
+	}
+}
+
 // readPodReapRecordFile reads the reap record file name in the opened
 // directory d, so the file comes from the directory that was checked. It
 // refuses anything but a regular file of at most maxPodReapRecordBytes: a
 // symlink is not followed, a FIFO cannot block the open, and the type is
 // checked on the open descriptor. name must be a single path component.
 func readPodReapRecordFile(d *os.File, name string) ([]byte, error) {
-	path := filepath.Join(d.Name(), name)
-	var fd int
-	for {
-		var err error
-		fd, err = unix.Openat(int(d.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, unix.EINTR) {
-			return nil, &fs.PathError{Op: "openat", Path: path, Err: err}
-		}
+	f, err := openPodReapEntry(d, name, unix.O_NONBLOCK)
+	if err != nil {
+		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), path)
 	defer func() { _ = f.Close() }() // read only: nothing to lose on close
 	st, err := f.Stat()
 	if err != nil {
