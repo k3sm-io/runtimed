@@ -467,6 +467,9 @@ type Runtime struct {
 	// pressure-kill mark (its startup self-check failed), or nil. Set once in
 	// New and immutable, so GetRuntimeInfo reads it with no lock.
 	pressureKill error
+	// processInfo is how much of the pod profile's process-information rule
+	// this host enforces. Set once in New and immutable, like pressureKill.
+	processInfo processInfoState
 	// gpuFacts is the host's GPU observation, probed eagerly exactly once
 	// in New and IMMUTABLE thereafter — so the concurrent GetRuntimeInfo handler
 	// reads it with no lock and no race, and the Metal driver round trip happens
@@ -883,7 +886,12 @@ type Deps struct {
 	// unit-provable on a machine with no GPU. New calls it eagerly exactly once (see
 	// the gpuFacts field), so the GPU driver is touched once per daemon lifetime.
 	GPUProbe func() sandbox.GPUProbeResult
-	Spawner  supervisor.Spawner
+	// ProcessInfoScope answers how much of the pod profile's
+	// process-information rule this host enforces. It is only reported: the
+	// profiles follow the host's own answer. Defaults to
+	// sandbox.HostProcessInfoScope; tests inject a fixed answer.
+	ProcessInfoScope func() (sandbox.ProcessInfoScope, error)
+	Spawner          supervisor.Spawner
 	// PressureKillProbe proves the default spawner's pressure-kill mark on
 	// this host. It runs once in New, and only when Spawner is unset (the
 	// default spawner is the one it vouches for). Defaults to
@@ -1340,12 +1348,13 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 	logRosettaProbe(log, ConditionRosettaGuestAvailable, rosettaGuest)
 	logGPUProbe(log, gpuFacts, gpuResult.Metal.DeviceName)
 
-	switch scoped, err := sandbox.ProcessInfoScoped(); {
-	case err != nil:
-		log.Error("native pods will fail to start: the pod profile cannot be rendered on this macOS", "err", err)
-	case !scoped:
-		log.Warn("this macOS does not accept the pod profile's process-information rule; native pods run without it (update macOS)")
+	processInfoScope := deps.ProcessInfoScope
+	if processInfoScope == nil {
+		processInfoScope = sandbox.HostProcessInfoScope
 	}
+	var processInfo processInfoState
+	processInfo.scope, processInfo.err = processInfoScope()
+	processInfo.log(log)
 
 	volumeProbe := deps.VolumeMountPoint
 	if volumeProbe == nil {
@@ -1397,6 +1406,7 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		rosettaHost:    rosettaHost,
 		rosettaGuest:   rosettaGuest,
 		pressureKill:   pressureKillErr,
+		processInfo:    processInfo,
 		gpuFacts:       gpuFacts,
 		gpuDevice:      gpuResult.Metal.DeviceName,
 		spawner:        spawner,
