@@ -19,6 +19,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func assertDeleteReply(t *testing.T, rt *Runtime, podID, wantMsg string) {
 	}
 	wantCode, wantReason := codes.OK, runtimev1.FailureReason_FAILURE_REASON_UNSPECIFIED
 	if wantMsg != "" {
-		wantCode, wantReason = codes.Internal, runtimev1.FailureReason_FAILURE_REASON_INTERNAL
+		wantCode, wantReason = codes.Internal, runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS
 	}
 	if got := codes.Code(resp.GetError().GetCode()); got != wantCode {
 		t.Errorf("reply error code = %v, want %v", got, wantCode)
@@ -175,6 +176,185 @@ func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
 			mustCreatePod(t, rt, vmPodBox(rt, podID, 9))
 
 			assertDeleteReply(t, rt, podID, tc.want)
+		})
+	}
+}
+
+// TestDeleteReplyWithSurvivorsCarriesTheSurvivorsReason pins the pair a caller
+// reads off the reply, for a process and for a vm helper left behind: the reason
+// STOP_SURVIVORS with the code Internal, and no gRPC error.
+func TestDeleteReplyWithSurvivorsCarriesTheSurvivorsReason(t *testing.T) {
+	const podID = "pod-reason"
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) (*Runtime, *runtimev1.PodBox)
+	}{
+		{name: "a process survives", setup: func(t *testing.T) (*Runtime, *runtimev1.PodBox) {
+			g := newLiveGroups(t)
+			g.deaf = true
+			rt := newTestRuntime(t, Deps{
+				Spawner:     g,
+				Waiter:      g,
+				SignalGroup: g.signal,
+				ProcGroup:   g.procGroup,
+				KillProcess: g.killProcess,
+				ProcTable:   g.procTable,
+				Footprinter: runtimeFakeFootprinter{bytes: 1 << 20},
+			})
+			rt.drainGrace = 50 * time.Millisecond
+			rt.exitObsGrace = 50 * time.Millisecond
+			// Registered after the runtime, so it runs before rt.Close.
+			t.Cleanup(g.exitAll)
+			return rt, hostBinBox(rt, podID)
+		}},
+		{name: "the vm helper survives", setup: func(t *testing.T) (*Runtime, *runtimev1.PodBox) {
+			rt := newTestRuntime(t, Deps{
+				VMBackend: &scriptedStopVM{fakeVMBackend: &fakeVMBackend{available: true, bootOK: true}},
+				Network:   &guestNetworkerNetwork{cfg: testGuestNetwork(), ok: true},
+				Resolver:  fakeResolver{},
+			})
+			return rt, vmPodBox(rt, podID, 9)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, box := tc.setup(t)
+			mustCreatePod(t, rt, box)
+
+			resp, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID})
+			if err != nil {
+				t.Fatalf("DeletePod: %v, want no gRPC error", err)
+			}
+			reason, code := resp.GetFailureReason(), codes.Code(resp.GetError().GetCode())
+			if reason != runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS || code != codes.Internal {
+				t.Errorf("reply reason and code = %v, %v, want FAILURE_REASON_STOP_SURVIVORS, Internal", reason, code)
+			}
+		})
+	}
+}
+
+// TestDeleteKeepsAReapRecordForEverySurvivorKind pins that every kind of process
+// DeletePod counts as a survivor of a host pod is still named by a reap record
+// once the reply is out, and that the startup reap signals it from that record
+// although the pod dir is gone. A vm helper has its own store, which the vm
+// backend keeps (pkg/sandbox).
+func TestDeleteKeepsAReapRecordForEverySurvivorKind(t *testing.T) {
+	const (
+		podID      = "pod-kinds"
+		leader     = 3001 // liveGroups' first spawn
+		child      = 7001
+		descendant = 7002
+	)
+	named := func(pids ...int) []ReapSurvivor {
+		var out []ReapSurvivor
+		for _, pid := range pids {
+			// liveGroups lists every process with start 1.
+			out = append(out, ReapSurvivor{Pid: pid, StartUnixNano: 1, Sid: pid})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		// deaf: the leader ignores SIGKILL.
+		deaf bool
+		// untracked: no process table is wired, so the leader's unobserved exit
+		// is the only evidence against it.
+		untracked bool
+		// escapees are processes that ignore every signal, by their parent.
+		escapees map[int]int
+		// policy are the pids that run under the pod's Seatbelt policy.
+		policy []int
+		// want are the survivors the one record names; wantKilled are the pids
+		// or groups the startup reap signals. Both empty: no record is left.
+		want       []ReapSurvivor
+		wantKilled []int
+	}{
+		{name: "nothing survives"},
+		{name: "a member of a container's tree", escapees: map[int]int{child: leader},
+			want: named(child), wantKilled: []int{child}},
+		{name: "a leader whose exit was not observed", deaf: true, untracked: true,
+			wantKilled: []int{leader}},
+		{name: "a reparented descendant in its own session", escapees: map[int]int{descendant: 1}, policy: []int{descendant},
+			want: named(descendant), wantKilled: []int{descendant}},
+		{name: "a tree member and a reparented descendant", escapees: map[int]int{child: leader, descendant: 1}, policy: []int{child, descendant},
+			want: named(child, descendant), wantKilled: []int{child, descendant}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newLiveGroups(t)
+			g.deaf = tc.deaf
+			for pid, parent := range tc.escapees {
+				g.escapees[pid] = parent
+			}
+			deps := Deps{
+				Spawner:     g,
+				Waiter:      g,
+				SignalGroup: g.signal,
+				ProcGroup:   g.procGroup,
+				KillProcess: g.killProcess,
+				ProcSession: func(pid int) (int, bool) { return pid, true },
+				Footprinter: runtimeFakeFootprinter{bytes: 1 << 20},
+			}
+			if !tc.untracked {
+				deps.ProcTable = g.procTable
+			}
+			rt := newTestRuntime(t, deps)
+			rt.drainGrace = 50 * time.Millisecond
+			rt.exitObsGrace = 50 * time.Millisecond
+			// Registered after the runtime, so it runs before rt.Close.
+			t.Cleanup(g.exitAll)
+			mustCreatePod(t, rt, hostBinBox(rt, podID))
+			if len(tc.policy) > 0 {
+				id, ok := rt.podIdentityFor(podID)
+				if !ok {
+					t.Fatal("no policy identity for a created pod")
+				}
+				answers := map[int]policyAnswer{}
+				for _, pid := range tc.policy {
+					answers[pid] = podPolicy
+				}
+				rt.policyProbe = fakeProbe(id, answers)
+			}
+
+			resp, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID})
+			if err != nil {
+				t.Fatalf("DeletePod: %v", err)
+			}
+			survived := len(tc.wantKilled) > 0
+			if got := resp.GetFailureReason() == runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS; got != survived {
+				t.Fatalf("reply reports survivors = %v, want %v", got, survived)
+			}
+			records, _, err := rt.listPodProcRecords()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !survived {
+				if len(records) != 0 {
+					t.Fatalf("records after a clean delete = %+v, want none", records)
+				}
+				return
+			}
+			if len(records) != 1 {
+				t.Fatalf("records after the reply = %+v, want one", records)
+			}
+			rec := records[0]
+			if rec.PodID != podID || rec.Container != "main" || rec.Pgid != leader || rec.StartUnixNano != 1 {
+				t.Errorf("record = %+v, want pod %s, container main, pgid %d, start 1", rec, podID, leader)
+			}
+			if !slices.Equal(rec.Survivors, tc.want) {
+				t.Errorf("recorded survivors = %+v, want %+v", rec.Survivors, tc.want)
+			}
+
+			before := map[int]int{}
+			for _, pid := range tc.wantKilled {
+				before[pid] = len(g.signalsTo(pid))
+			}
+			if err := rt.ReapOrphanedPods(); err != nil {
+				t.Fatal(err)
+			}
+			for _, pid := range tc.wantKilled {
+				if sigs := g.signalsTo(pid)[before[pid]:]; !slices.Contains(sigs, killSignal) {
+					t.Errorf("the startup reap sent %d %v, want a SIGKILL", pid, sigs)
+				}
+			}
 		})
 	}
 }
