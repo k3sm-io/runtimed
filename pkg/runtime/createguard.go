@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -185,7 +186,9 @@ const maxPodReapRecordBytes = 1 << 20
 // each running container, and one for each stopped container whose tree left
 // survivors or whose process group was not seen empty at its exit, until
 // DeletePod or the next startup reap retires it. That is far fewer than this in
-// practice, so a directory over it is not one the daemon can judge.
+// practice, but nothing prunes those records in between, so it is not impossible.
+// The create guard refuses the pod id over it; the startup reap acts on as many
+// entries as this and leaves the rest.
 const maxPodReapDirEntries = 256
 
 // openPodReapDir opens dir, one pod's reap record directory or the store root
@@ -195,22 +198,21 @@ func openPodReapDir(dir string) (*os.File, error) {
 	return os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 }
 
-// readPodReapDirEntries lists the opened reap record directory d. More than
-// maxPodReapDirEntries entries is an error, and no more than one past that is
-// ever read.
-func readPodReapDirEntries(d *os.File) ([]fs.DirEntry, error) {
-	var entries []fs.DirEntry
+// readPodReapDirEntries lists the opened reap record directory d, in directory
+// order. over reports that it holds more than maxPodReapDirEntries entries; then
+// only that many are returned, and no more than one past them is ever read.
+func readPodReapDirEntries(d *os.File) (entries []fs.DirEntry, over bool, err error) {
 	for len(entries) <= maxPodReapDirEntries {
 		batch, err := d.ReadDir(maxPodReapDirEntries + 1 - len(entries))
 		entries = append(entries, batch...)
 		if errors.Is(err, io.EOF) {
-			return entries, nil
+			return entries, false, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return nil, fmt.Errorf("more than %d entries", maxPodReapDirEntries)
+	return entries[:maxPodReapDirEntries], true, nil
 }
 
 // openPodReapEntry opens the entry name of the opened directory d for reading,
@@ -257,13 +259,40 @@ func readPodReapRecordFile(d *os.File, name string) ([]byte, error) {
 	return data, nil
 }
 
+// maxReapPid is the largest process or process-group id the reap acts on: a pid
+// is a signed 32-bit number, and a larger value would wrap on its way to the
+// kernel, possibly to process group 1 or 0.
+const maxReapPid = math.MaxInt32
+
+// parsePodReapPgid returns the process group a record's file name gives:
+// <pgid>.json, where pgid is at most ten decimal digits with no sign and no
+// leading zero, from 2 to maxReapPid.
+func parsePodReapPgid(name string) (int, error) {
+	digits, ok := strings.CutSuffix(name, ".json")
+	if !ok || digits == "" || len(digits) > 10 || digits[0] == '0' || strings.Trim(digits, "0123456789") != "" {
+		return 0, errors.New("the file name is not a process group number")
+	}
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("the file name is not a process group number: %w", err)
+	}
+	if n < 2 || n > maxReapPid {
+		return 0, fmt.Errorf("the file name is not a process group number from 2 to %d", maxReapPid)
+	}
+	return int(n), nil
+}
+
 // checkPodReapRecordIdentity returns an error when rec, read from the file name
-// in podID's reap record directory, names a pgid <= 1, another group than its
-// file name does, or another pod. A record that names no pod is accepted: the
+// in podID's reap record directory, has a file name that is not a usable process
+// group (parsePodReapPgid), names another group than that, or names another pod. A record that names no pod is accepted: the
 // directory says whose it is. The error leaves the other pod's id out, because
 // the file is untrusted and the id may be of any length.
 func checkPodReapRecordIdentity(rec podProcRecord, podID, name string) error {
-	if rec.Pgid <= 1 || name != strconv.Itoa(rec.Pgid)+".json" {
+	pgid, err := parsePodReapPgid(name)
+	if err != nil {
+		return fmt.Errorf("reap record %q names process group %d: %w", name, rec.Pgid, err)
+	}
+	if pgid != rec.Pgid {
 		return fmt.Errorf("reap record %q names process group %d", name, rec.Pgid)
 	}
 	if rec.PodID != "" && rec.PodID != podID {
@@ -299,9 +328,12 @@ func (r *Runtime) readPodReapRecordsIn(podID, dir string) ([]podProcRecord, erro
 		return nil, fmt.Errorf("open reap record dir: %w", err)
 	}
 	defer func() { _ = d.Close() }() // read only: nothing to lose on close
-	entries, err := readPodReapDirEntries(d)
+	entries, over, err := readPodReapDirEntries(d)
 	if err != nil {
 		return nil, fmt.Errorf("read reap record dir: %w", err)
+	}
+	if over {
+		return nil, fmt.Errorf("read reap record dir: more than %d entries", maxPodReapDirEntries)
 	}
 	var records []podProcRecord
 	for _, e := range entries {

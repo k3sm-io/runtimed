@@ -286,6 +286,9 @@ for each on every start, with the reason in `err`:
   `pod` and `path`.
 - `startup pod reap: refusing a reap record directory (kept, no record in it is acted on)`
   carries `dir`. No record of that pod is used, not even a good one.
+- `startup pod reap: refusing to signal a recorded process group that is out of range or the daemon's own (record kept)`
+  carries `pod`, `container` and `pgid`. **Never signal that group by hand**: it
+  is the daemon's own.
 - `startup pod reap skipped: reap store root unreadable ...`, an error, carries
   `root`. The store itself could not be read, or is not a real directory, so the
   start reaped nothing for any pod.
@@ -331,17 +334,25 @@ the file without waiting for a restart.
   the link nor waits on the pipe. Find out where the entry came from, and do steps
   2 and 3 of the triage for the number in its name if that is greater than 1. Then
   remove it with the command for its type below.
-- *More than 256 entries.* The daemon uses no record in a directory that large,
-  so it reaps none of that pod's groups. Do the triage for each `<pgid>.json`, by
-  hand with step 3 as above, and remove each one you have settled. A daemon start
-  reads the directory again once it holds 256 entries or fewer. It then handles
-  the rest as usual, which includes **dropping a record whose `startUnixNano` is
-  `0` even when the group is alive, without signalling the group**, and nothing
-  names that group afterwards. So deal with those records by hand before the
-  restart, as in triage step 2.
 
 **Cleared once the cause is gone:**
 
+- *More than 256 entries.* A create for the pod is refused, and the pod is not
+  re-attached. Each daemon start reads 256 of the entries, in no particular order,
+  and handles them as in any other directory: it kills the groups it can prove are
+  the pod's and removes the records it is done with. It also ends every process
+  that still runs under the pod's sandbox policy. It keeps the entries it did not
+  read, and logs once:
+
+  ```
+  startup pod reap: a reap record directory holds more entries than the limit (the rest was not read, and is kept)
+  ```
+
+  So more starts can clear such a directory, except for the entries never cleared
+  above and for groups that are kept and warned about. A start **drops a record
+  whose `startUnixNano` is `0` even when the group is alive, without signalling
+  the group**, and nothing names that group afterwards. Deal with those records by
+  hand before a restart, as in triage step 2.
 - *Permission denied.* Restore what the daemon sets. The directory and the files
   in it are owned by the user the daemon runs as, the directory with mode `0700`
   and each `<pgid>.json` with mode `0600`. Never make them readable or writable
