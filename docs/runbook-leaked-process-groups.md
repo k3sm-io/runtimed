@@ -16,7 +16,9 @@ leader) and durably recorded under `<root>/podreap/<podID>/<pgid>.json`
 crash, `launchctl kickstart -k`), a still-running group reparents to launchd
 instead of exiting, and its record survives on disk. Before serving the next
 `CreatePod`, the new daemon instance reaps every record it finds against the
-live process table.
+live process table. It takes the pod and the pgid from the record's place on
+disk, `<podID>/<pgid>.json`, and acts on nothing whose content disagrees with
+that or that it cannot read safely (see "If the records themselves are refused").
 
 The reap identifies a recorded group **only** by an exact-instance match: it
 re-probes the group by pgid, and requires the group's **leader** member
@@ -111,34 +113,49 @@ as above.
 > damaged record, whatever else it says. It names no group, so there is nothing
 > to kill: go to recovery branch (c), which only removes the file.
 
-Every command below that takes a value from a record or the log checks it first
-and prints `refused` when it is not usable. Replace only the text between the
-last pair of single quotes, keep the quotes, and never retype a command without
-its check. `refused` means stop, not try another way. When a pgid is refused, use
-branch (c). When a file is refused, see "If the records themselves are refused"
-below.
+Every command below that takes a value from a record, a listing or the log checks
+it before it does anything else, and prints `refused` when it is not usable.
+Replace only the text between the single quotes after `sh`, keep the quotes, and
+never retype a command without its check. `refused` means stop, not try another
+way. When a pgid is refused, use branch (c). When a pod id, a file or an entry is
+refused, see "If the records themselves are refused" below.
+
+**Look at a value before you paste it.** A single quote in it ends the quoting,
+and your shell runs the rest before any check can see it. Never paste a value
+that holds a single quote, and do not try to escape it. The values are:
+
+- `<podID>`, a directory name in the listing of `/var/lib/k3sm/podreap`: lowercase
+  letters, digits, `.`, `_` and `-`, starting with a letter or a digit. Take it
+  from that listing, not from the content of a record.
+- `<file>` and `<entry>`, one name in the listing of that directory: letters,
+  digits, `.`, `_` and `-`, not starting with `-`. The checks also refuse a slash
+  and `..` in any of the three.
 
 The paths use the default data root, `/var/lib/k3sm`, written `<root>` in the
 text. If your daemon uses another, change it in each command.
 
 **1. List the pod's record directory, then read the record.** The log line
-gives the pod, container and pgid.
+gives the pod, container and pgid. Find the pod's directory in the store first:
 
 ```
-sudo /bin/ls -la '/var/lib/k3sm/podreap/<podID>'
+sudo /bin/ls -la '/var/lib/k3sm/podreap'
 ```
 
-Give the path without a trailing slash, so that a symbolic link is shown as
-itself. Each record should be a regular file (the line starts with `-`) named
-`<pgid>.json` and a few hundred bytes long. A regular file named
-`<pgid>.json.tmp` is left from an interrupted write and is harmless. Do not read
-an entry that is
-anything else, or one larger than 1048576 bytes: see "If the records themselves
-are refused" below. To read a record, with `<file>` being its name in the
+Its line must start with `d`. Then list it:
+
+```
+/bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz0123456789]*|*..*|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a pod id" >&2; exit 1;; esac; sudo /bin/ls -la "/var/lib/k3sm/podreap/$1"' sh '<podID>'
+```
+
+A symbolic link is shown as itself. Each record should be a regular file (the
+line starts with `-`) named `<pgid>.json` and a few hundred bytes long. A regular
+file named `<pgid>.json.tmp` is left from an interrupted write and is harmless.
+Do not read an entry that is anything else, or one larger than 1048576 bytes: see
+"If the records themselves are refused" below. To read a record, with `<file>` being its name in the
 listing:
 
 ```
-sudo /bin/sh -c 'if [ -f "$1" ] && [ ! -L "$1" ]; then /bin/cat -v "$1"; else echo "refused, not a regular file: $1" >&2; exit 1; fi' sh '/var/lib/k3sm/podreap/<podID>/<file>'
+/bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz0123456789]*|*..*|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a pod id" >&2; exit 1;; esac; case "$2" in ""|.|-*|*..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a plain entry name" >&2; exit 1;; esac; d="/var/lib/k3sm/podreap/$1"; if sudo /bin/test -d "$d" -a ! -L "$d" -a -f "$d/$2" -a ! -L "$d/$2"; then sudo /bin/cat -v "$d/$2"; else echo "refused, not a regular file in a real directory" >&2; exit 1; fi' sh '<podID>' '<file>'
 ```
 
 The record is `{"podId": "...", "container": "...", "pgid": N,
@@ -261,6 +278,25 @@ live processes of the pod **before** you restart the daemon or remove anything:
 a start that removes a damaged record signals nothing for it, and the pod can
 then be created beside processes nobody checked.
 
+A daemon start refuses the same entries, and for the same reasons. It then acts
+on nothing they name: it signals nothing, removes nothing, and logs one of these
+for each on every start, with the reason in `err`:
+
+- `startup pod reap: refusing a reap record entry (kept, not acted on)` carries
+  `pod` and `path`.
+- `startup pod reap: refusing a reap record directory (kept, no record in it is acted on)`
+  carries `dir`. No record of that pod is used, not even a good one.
+- `startup pod reap skipped: reap store root unreadable ...`, an error, carries
+  `root`. The store itself could not be read, or is not a real directory, so the
+  start reaped nothing for any pod.
+
+**A refused entry has no age limit.** No daemon start ever clears it, so the
+warning and the refusal of the pod id last until someone removes the entry by
+hand. The one exception is a pod the daemon runs or has re-attached: deleting that
+pod also clears its record directory. The two kinds of damaged
+record listed first below are not refused by a start. It removes them, with the
+warning `removing malformed reap record`.
+
 Where this section sends you to steps 2 and 3 of the triage, decide by hand with
 step 3 and then use recovery branch (a) or (b), also when the group has a leader.
 A daemon start cannot make that decision from a record it refuses.
@@ -278,57 +314,76 @@ the file without waiting for a restart.
 
 - *A record whose `pgid` differs from its file name* (`names process group N`),
   or whose `podId` is not the directory's name (`names another pod`). A start
-  acts on the group named *inside* the file and leaves the file where it is.
-  Do steps 2 and 3 of the triage for the number in the file name and for the
-  `pgid` in the file, skipping either one that is not greater than 1. When
-  neither group is the pod's any more, remove the file with the command in
-  branch (b).
+  signals neither group and leaves the file where it is. Do steps 2 and 3 of the
+  triage for the number in the file name and for the `pgid` in the file, skipping
+  either one that is not greater than 1. When neither group is the pod's any more,
+  remove the file with the command in branch (b).
 - *An entry with an unknown name* (`unrecognised entry`). Find out where it came
   from. If its name or content gives a number greater than 1, do steps 2 and 3
   of the triage for it. Then remove that one entry with the command for its type
   below.
-- *A record directory that is not a directory* (`open reap record dir`). The
-  daemon only makes a real one, so a symbolic link or a file there came from
-  something else. Find out what put it there, then remove it with the
-  `rm -i` command below, giving the path without the last `/<entry>`.
-
-**Do not count on a daemon start to clear these:**
-
+- *A record directory that is not a directory* (`open reap record dir`, or
+  `not a directory` at a start). The daemon only makes a real one, so a symbolic
+  link or a file there came from something else. Find out what put it there, then
+  remove it by its inode number (below).
 - *A symbolic link, a pipe or another special file, a directory, or a record
-  that is too large.* The daemon does not write such an entry. Find out where it
-  came from, and do steps 2 and 3 of the triage for the number in its name if
-  that is greater than 1. Remove the entry **before** you restart the daemon:
-  the startup reap does not apply these limits, so it follows a link and can
-  hang on a pipe.
+  that is too large.* The daemon does not write such an entry. It neither follows
+  the link nor waits on the pipe. Find out where the entry came from, and do steps
+  2 and 3 of the triage for the number in its name if that is greater than 1. Then
+  remove it with the command for its type below.
+- *More than 256 entries.* The daemon uses no record in a directory that large,
+  so it reaps none of that pod's groups. Do the triage for each `<pgid>.json`, by
+  hand with step 3 as above, and remove each one you have settled. A daemon start
+  reads the directory again once it holds 256 entries or fewer. It then handles
+  the rest as usual, which includes **dropping a record whose `startUnixNano` is
+  `0` even when the group is alive, without signalling the group**, and nothing
+  names that group afterwards. So deal with those records by hand before the
+  restart, as in triage step 2.
+
+**Cleared once the cause is gone:**
+
 - *Permission denied.* Restore what the daemon sets. The directory and the files
   in it are owned by the user the daemon runs as, the directory with mode `0700`
   and each `<pgid>.json` with mode `0600`. Never make them readable or writable
   by anyone else: these records decide which process groups the daemon kills.
-- *More than 256 entries.* The daemon checks no record in a directory that
-  large. Do the triage for each `<pgid>.json` **before** you restart the daemon.
-  The next start removes the records of groups that are gone and the damaged
-  records, but not the entries it never clears (above). It also **drops a record
-  whose `startUnixNano` is `0` even when the group is alive, without signalling
-  the group**, and nothing names that group afterwards. Deal with those groups
-  by hand first, as in triage step 2.
 
 Remove one entry by its type, the first character of its line in the listing.
-Write a single quote in a name as `'\''`.
 
 - `-`, a regular file: the command in branch (b).
 - `l`, `p`, `s` or another special file. This removes a link, not what it points
   to, asks first, and refuses a directory:
 
   ```
-  sudo /bin/rm -i -- '/var/lib/k3sm/podreap/<podID>/<entry>'
+  /bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz0123456789]*|*..*|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a pod id" >&2; exit 1;; esac; case "$2" in ""|.|-*|*..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a plain entry name" >&2; exit 1;; esac; d="/var/lib/k3sm/podreap/$1"; if sudo /bin/test -d "$d" -a ! -L "$d"; then sudo /bin/rm -i -- "$d/$2"; else echo "refused, nothing removed, the record directory is not a real directory" >&2; exit 1; fi' sh '<podID>' '<entry>'
   ```
 
 - `d`, a directory. This refuses one that is not empty. Look at what is in it
   before you go further, and never remove it recursively:
 
   ```
-  sudo /bin/rmdir -- '/var/lib/k3sm/podreap/<podID>/<entry>'
+  /bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz0123456789]*|*..*|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a pod id" >&2; exit 1;; esac; case "$2" in ""|.|-*|*..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a plain entry name" >&2; exit 1;; esac; d="/var/lib/k3sm/podreap/$1"; if sudo /bin/test -d "$d" -a ! -L "$d"; then sudo /bin/rmdir -- "$d/$2"; else echo "refused, nothing removed, the record directory is not a real directory" >&2; exit 1; fi' sh '<podID>' '<entry>'
   ```
+
+- An entry whose name a command refuses, such as one with a quote or a leading
+  `-`, or something that is not a directory in place of a record directory. Do
+  not type its name at all. List the store with inode numbers, the first number
+  of each line:
+
+  ```
+  sudo /bin/ls -laiR '/var/lib/k3sm/podreap'
+  ```
+
+  Then give the number of that one entry. This does not follow a link, refuses a
+  directory that is not empty, and asks before it removes: answer `y` only when
+  the path it shows is the entry you mean:
+
+  ```
+  /bin/sh -c 'case "$1" in ""|0*|*[!0123456789]*|????????????????????*) echo "refused, not an inode number" >&2; exit 1;; esac; sudo /usr/bin/find /var/lib/k3sm/podreap -depth -mindepth 1 -maxdepth 2 -inum "$1" -ok /bin/rm -d -- {} \;' sh '<inode>'
+  ```
+
+A directory in the store whose name is not a pod id is never used either. The
+daemon does not make one. Find out where it came from; it harms nothing where it
+is.
 
 ## Recovery
 
@@ -356,7 +411,7 @@ the daemon stops re-warning about a group that no longer exists. `<file>` is its
 name in the listing from triage step 1:
 
 ```
-sudo /bin/sh -c 'if [ -f "$1" ] && [ ! -L "$1" ]; then /bin/rm -- "$1"; else echo "refused, nothing removed, not a regular file: $1" >&2; exit 1; fi' sh '/var/lib/k3sm/podreap/<podID>/<file>'
+/bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz0123456789]*|*..*|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a pod id" >&2; exit 1;; esac; case "$2" in ""|.|-*|*..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a plain entry name" >&2; exit 1;; esac; d="/var/lib/k3sm/podreap/$1"; if sudo /bin/test -d "$d" -a ! -L "$d" -a -f "$d/$2" -a ! -L "$d/$2"; then sudo /bin/rm -- "$d/$2"; else echo "refused, nothing removed, not a regular file in a real directory" >&2; exit 1; fi' sh '<podID>' '<file>'
 ```
 
 If the record's parent directory (`<root>/podreap/<podID>/`) is now empty, you
@@ -370,7 +425,7 @@ else entirely, and a group signal would kill an unrelated workload. Remove only
 the stale record, with `<file>` being its name in the listing:
 
 ```
-sudo /bin/sh -c 'if [ -f "$1" ] && [ ! -L "$1" ]; then /bin/rm -- "$1"; else echo "refused, nothing removed, not a regular file: $1" >&2; exit 1; fi' sh '/var/lib/k3sm/podreap/<podID>/<file>'
+/bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz0123456789]*|*..*|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a pod id" >&2; exit 1;; esac; case "$2" in ""|.|-*|*..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a plain entry name" >&2; exit 1;; esac; d="/var/lib/k3sm/podreap/$1"; if sudo /bin/test -d "$d" -a ! -L "$d" -a -f "$d/$2" -a ! -L "$d/$2"; then sudo /bin/rm -- "$d/$2"; else echo "refused, nothing removed, not a regular file in a real directory" >&2; exit 1; fi' sh '<podID>' '<file>'
 ```
 
 The daemon will stop warning about this pgid on its next start. If it should
@@ -406,7 +461,7 @@ When no process of the pod remains, remove the damaged record. The command
 refuses anything but a regular file:
 
 ```
-sudo /bin/sh -c 'if [ -f "$1" ] && [ ! -L "$1" ]; then /bin/rm -- "$1"; else echo "refused, nothing removed, not a regular file: $1" >&2; exit 1; fi' sh '/var/lib/k3sm/podreap/<podID>/<file>'
+/bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz0123456789]*|*..*|*[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a pod id" >&2; exit 1;; esac; case "$2" in ""|.|-*|*..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-]*) echo "refused, not a plain entry name" >&2; exit 1;; esac; d="/var/lib/k3sm/podreap/$1"; if sudo /bin/test -d "$d" -a ! -L "$d" -a -f "$d/$2" -a ! -L "$d/$2"; then sudo /bin/rm -- "$d/$2"; else echo "refused, nothing removed, not a regular file in a real directory" >&2; exit 1; fi' sh '<podID>' '<file>'
 ```
 
 The next daemon start would remove it too.
