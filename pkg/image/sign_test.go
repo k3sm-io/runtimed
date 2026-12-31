@@ -28,13 +28,15 @@ import (
 type fakeInspector struct {
 	signed, adhoc, notarized bool
 	err                      error
+	// adhocErr fails the AdHoc inspection alone, after Signed has passed.
+	adhocErr error
 }
 
 func (f fakeInspector) Signed(context.Context, string) (bool, error) {
 	return f.signed, f.err
 }
 func (f fakeInspector) AdHoc(context.Context, string) (bool, error) {
-	return f.adhoc, f.err
+	return f.adhoc, errors.Join(f.err, f.adhocErr)
 }
 func (f fakeInspector) Notarized(context.Context, string) (bool, error) {
 	return f.notarized, f.err
@@ -87,6 +89,18 @@ func TestCheckSignaturePolicy(t *testing.T) {
 			policy:  runtimev1.SignaturePolicy_SIGNATURE_POLICY_REQUIRE_SIGNED,
 			insp:    fakeInspector{signed: false},
 			wantErr: ErrSignatureRejected,
+		},
+		{
+			name:    "require-signed-inspection-error-refused",
+			policy:  runtimev1.SignaturePolicy_SIGNATURE_POLICY_REQUIRE_SIGNED,
+			insp:    fakeInspector{signed: true, adhocErr: ErrSignatureNotInspected},
+			wantErr: ErrSignatureNotInspected,
+		},
+		{
+			// The default policy never asks who signed the program.
+			name:   "adhoc-ok-ignores-authority-inspection-error",
+			policy: runtimev1.SignaturePolicy_SIGNATURE_POLICY_ADHOC_OK,
+			insp:   fakeInspector{signed: true, adhocErr: ErrSignatureNotInspected},
 		},
 		// REQUIRE_NOTARIZED: needs Gatekeeper assessment.
 		{

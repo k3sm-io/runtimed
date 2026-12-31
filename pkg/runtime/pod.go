@@ -540,7 +540,9 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// has no host binary to resolve, ad-hoc codesign, signature-gate, SBPL-confine,
 	// or attach to lo0. The guest network config is resolved only beyond this
 	// branch, inside createVMPod; the host-process path below is reached only for
-	// the Seatbelt rungs.
+	// the Seatbelt rungs. Nothing checks signatures in a guest, so createVMPod
+	// refuses a pod under the signed-only policy, whether the pod asked for the
+	// vm backend or the ladder degraded to it (refuseSignedOnlyVM).
 	if selected == runtimev1.SandboxBackend_SANDBOX_BACKEND_VM {
 		return r.createVMPod(ctx, box, sp)
 	}
@@ -1265,6 +1267,12 @@ func (r *Runtime) createVMPod(ctx context.Context, box *runtimev1.PodBox, sp *ru
 	// it here keeps the image-platform policy of the pulls below and the
 	// backend recorded on the assembled pod reading from one value.
 	const vmPodBackend = runtimev1.SandboxBackend_SANDBOX_BACKEND_VM
+
+	// Before anything is derived, pulled or created: no program in a guest
+	// passes a signature check, so a pod that requires one cannot run here.
+	if reason, err := refuseSignedOnlyVM(box, sp); err != nil {
+		return nil, reason, err
+	}
 
 	// fsGroup is refused before anything is derived or created, because it is a
 	// property of the box alone and the answer cannot change later. See

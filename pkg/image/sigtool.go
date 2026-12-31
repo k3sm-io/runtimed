@@ -30,7 +30,7 @@ import (
 )
 
 // SignatureCheckTimeout bounds ONE signature check: a single codesign --verify,
-// codesign -dv or spctl --assess run. The tools consult the system policy daemon,
+// codesign -dvv or spctl --assess run. The tools consult the system policy daemon,
 // and when that daemon is down they block for minutes; a check that has not
 // answered in this time is reported as ErrSignatureCheckTimeout, never as a
 // verdict.

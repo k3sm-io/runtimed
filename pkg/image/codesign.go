@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 )
@@ -75,18 +76,48 @@ func exitVerdict(err error) (bool, error) {
 	return false, err
 }
 
-// AdHoc reports whether path's signature is ad-hoc. `codesign -dv` prints
-// "Signature=adhoc" (and the CodeDirectory flags include adhoc) for ad-hoc
-// signatures. codesign writes the detail to stderr.
+// ErrSignatureNotInspected reports that codesign did not say who signed a
+// binary: it exited non-zero, or its description names neither an ad-hoc
+// signature nor a signing authority. It is not a verdict, so a caller must
+// refuse the binary rather than read it as "not ad-hoc".
+var ErrSignatureNotInspected = errors.New("image: code signature could not be inspected")
+
+// AdHoc reports whether path's signature is ad-hoc. A false with a nil error is
+// a positive statement: codesign named a signing authority. Every other outcome
+// is an error, because "could not describe the signature" must not pass for
+// "has a real authority".
+//
+// It does not use exitVerdict, whose reading of a non-zero exit as a plain
+// false is safe only where false leads to a refusal. Here false leads to trust.
 func (CodesignTool) AdHoc(ctx context.Context, path string) (bool, error) {
+	// codesign writes the description to stderr. The second v is required: at
+	// -dv it prints no Authority lines at all.
 	var stderr bytes.Buffer
-	// Unsigned binaries make -dv exit non-zero; exitVerdict reads that as false
-	// (not ad-hoc) after ruling out a timeout or a cancellation.
-	if ok, err := exitVerdict(runTool(ctx, checkTimeout, nil, &stderr, "codesign", "-dv", path)); !ok {
-		return false, err
+	if err := runTool(ctx, checkTimeout, nil, &stderr, "codesign", "-dvv", path); err != nil {
+		if toolAborted(err) {
+			return false, err
+		}
+		return false, fmt.Errorf("%w: codesign -dvv: %w", ErrSignatureNotInspected, err)
 	}
-	out := stderr.String()
-	return strings.Contains(out, "Signature=adhoc") || strings.Contains(out, "flags=0x2(adhoc)") || strings.Contains(out, "adhoc"), nil
+	return adHocFromDescription(stderr.String())
+}
+
+// adHocFromDescription reads the output of `codesign -dvv`. An ad-hoc signature
+// prints "Signature=adhoc" and an adhoc CodeDirectory flag; any mention of
+// adhoc counts, which can only refuse more. Otherwise one line must name an
+// authority ("Authority=<certificate name>"). "Authority=(unavailable)", which
+// codesign prints when it cannot read the certificates, names none.
+func adHocFromDescription(out string) (bool, error) {
+	if strings.Contains(out, "adhoc") {
+		return true, nil
+	}
+	for line := range strings.Lines(out) {
+		name, ok := strings.CutPrefix(line, "Authority=")
+		if name = strings.TrimSpace(name); ok && name != "" && name != "(unavailable)" {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("%w: codesign named no signing authority", ErrSignatureNotInspected)
 }
 
 // Notarized reports whether path passes Gatekeeper notarization assessment:

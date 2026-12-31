@@ -88,6 +88,40 @@ var errVMFsGroupUnsupported = errors.New(
 		"fails with EINVAL); the pod is refused rather than started with fsGroup silently ignored, " +
 		"so remove fsGroup from the pod's security context to run it on the vm RuntimeClass")
 
+// errVMSignedOnlyUnsupported reports a pod that asks for the vm backend and
+// carries SIGNATURE_POLICY_REQUIRE_SIGNED. The policy is a check of a Mach-O
+// program on the host before it starts; a guest's Linux programs have no such
+// signature and nothing checks them, so accepting the pod would report a
+// requirement as honoured while ignoring it. Compare with errors.Is.
+var errVMSignedOnlyUnsupported = errors.New(
+	"the signed-only signature policy is not supported on the vm RuntimeClass: programs in a guest are not " +
+		"signature-checked, so the pod is refused rather than started with the policy ignored")
+
+// errSignedOnlyNeedsSeatbelt reports a signed-only pod that named no backend on
+// a node where Seatbelt is unavailable, so the ladder's only answer is the vm
+// fallback. For this one property the vm rung is weaker than Seatbelt, not
+// stronger, so the pod fails instead of degrading. Compare with errors.Is.
+var errSignedOnlyNeedsSeatbelt = errors.New(
+	"the signed-only signature policy needs the native Seatbelt sandbox, which is unavailable on this node; " +
+		"the pod is not moved to a vm guest, where programs are not signature-checked")
+
+// refuseSignedOnlyVM refuses box, which was routed to the vm backend, when it
+// carries the signed-only policy. A pod that asked for the vm backend is an
+// invalid box; a pod the ladder degraded to it is a valid box this node cannot
+// sandbox, so it fails with SANDBOX_SETUP, as every other unavailable backend
+// does. Any other policy is admitted unchanged.
+func refuseSignedOnlyVM(box *runtimev1.PodBox, sp *runtimev1.SandboxProfile) (runtimev1.FailureReason, error) {
+	if box.GetSignaturePolicy() != runtimev1.SignaturePolicy_SIGNATURE_POLICY_REQUIRE_SIGNED {
+		return runtimev1.FailureReason_FAILURE_REASON_UNSPECIFIED, nil
+	}
+	if sp.GetBackend() == runtimev1.SandboxBackend_SANDBOX_BACKEND_VM {
+		return runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
+			fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), errVMSignedOnlyUnsupported)
+	}
+	return runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP,
+		tenantText(fmt.Errorf("pod %s: %w", box.GetPodId(), errSignedOnlyNeedsSeatbelt))
+}
+
 // vmContainer pairs a container with the list it was declared in.
 type vmContainer struct {
 	spec *runtimev1.Container
