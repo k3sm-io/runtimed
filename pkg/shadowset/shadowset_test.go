@@ -85,6 +85,8 @@ func TestLookups(t *testing.T) {
 		{"/bin/[", "[", false},
 		{"/usr/bin/readlink", "readlink", false},
 		{"/usr/bin/awk", "awk", false},
+		{"/usr/bin/time", "time", false},
+		{"/usr/bin/timeout", "timeout", false},
 		{"/usr/bin/xcrun", "xcrun", false},
 		{"/usr/bin/xcodebuild", "", false},
 		{XcodebuildSource, "xcodebuild", false},

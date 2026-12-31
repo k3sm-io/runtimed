@@ -212,6 +212,11 @@ var entries = []Entry{
 	{Copy: "dirname", Source: "/usr/bin/dirname", Hosts: []string{"/usr/bin/dirname"}},
 	{Copy: "find", Source: "/usr/bin/find", Hosts: []string{"/usr/bin/find"}},
 	{Copy: "xargs", Source: "/usr/bin/xargs", Hosts: []string{"/usr/bin/xargs"}},
+	// time and timeout run another program: without a copy, a build started
+	// under either loses the shim from there down. An older macOS has no
+	// timeout; the installer makes no copy of a source that is absent.
+	{Copy: "time", Source: "/usr/bin/time", Hosts: []string{"/usr/bin/time"}},
+	{Copy: "timeout", Source: "/usr/bin/timeout", Hosts: []string{"/usr/bin/timeout"}},
 	{Copy: "cut", Source: "/usr/bin/cut", Hosts: []string{"/usr/bin/cut"}},
 	{Copy: "tr", Source: "/usr/bin/tr", Hosts: []string{"/usr/bin/tr"}},
 	{Copy: "touch", Source: "/usr/bin/touch", Hosts: []string{"/usr/bin/touch"}},

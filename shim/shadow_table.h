@@ -68,6 +68,8 @@ static const struct {
     {"/usr/bin/dirname", "dirname"},
     {"/usr/bin/find", "find"},
     {"/usr/bin/xargs", "xargs"},
+    {"/usr/bin/time", "time"},
+    {"/usr/bin/timeout", "timeout"},
     {"/usr/bin/cut", "cut"},
     {"/usr/bin/tr", "tr"},
     {"/usr/bin/touch", "touch"},
