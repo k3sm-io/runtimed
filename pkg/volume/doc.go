@@ -48,6 +48,10 @@ limitations under the License.
 // the name on disk in case or Unicode form (ErrSubPathSpelling) is refused. The
 // kubelet follows such a link.
 //
+// Limitation: two containers of a Pod cannot mount different subPaths of claims,
+// or a subPath and a whole claim, at one mount path, which Kubernetes allows; use
+// the same subPath, or different mount paths (ErrMountPathConflict).
+//
 // Pods that share a claim are one trust domain. The mount is a link by name, so
 // a pod that may write the claim can change what another pod's subPath names.
 // CheckMounts looks again at every container start and re-attach, and finds a

@@ -88,6 +88,9 @@ never talks to the control plane directly.
   Limitation: a single-file `subPath` is granted by path, so the Pod can write the file in place but
   cannot replace it by rename; if a writer outside the Pod replaces it, the Pod's next open gets the
   new file, unlike a kubelet bind mount.
+  Limitation: two containers of a Pod cannot mount different `subPath`s of claims, or a `subPath` and
+  a whole claim, at one mount path, which Kubernetes allows; use the same `subPath`, or different
+  mount paths.
   Pods that share one claim are one trust domain. A `subPath` is checked when the Pod is created and
   at every container start and re-attach, but a Pod with write access to the claim can still change
   what another Pod's `subPath` names between those checks. It can also stop another Pod's restart or
@@ -96,9 +99,11 @@ never talks to the control plane directly.
   automatically. What a Pod wrote below `<mountPath>/<subPath>` is in the root of the claim, not in
   the subdirectory: move it there by hand. What it wrote elsewhere below `<mountPath>` is in the
   Pod's own directory, not in the claim. A Pod whose directory holds such files is not created again:
-  copy out what you need, then delete the Pod, which deletes its directory. A Pod that is refused
-  for how it mounts a claim, or for what its `subPath` names, also keeps the directory an earlier run
-  left until the Pod is deleted.
+  copy out what you need, then delete the Pod, which deletes its directory. A refusal for how a Pod
+  mounts a claim, or because its `subPath` is not usable or cannot be looked up, also keeps the
+  directory an earlier run left. A later create that fails for another reason, such as an image pull,
+  another host fault or a cancelled request, still removes that directory, so copy the files out
+  first.
 - **`runtime`**: the in-process runtime server that implements the `apis` runtime gRPC contract.
   It wires together `image`, `sandbox`, and `supervisor` behind the Pod-level API a caller
   actually talks to.
