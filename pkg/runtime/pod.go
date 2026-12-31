@@ -2081,6 +2081,12 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	if err != nil {
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SANDBOX_SETUP, err
 	}
+	// Before anything is staged or spawned: a pod with no room for one more reap
+	// record would have the new process killed again (recordPodProc, below).
+	if err := r.checkPodReapRoom(p.box.GetPodId(), c.GetName()); err != nil {
+		return nil, runtimev1.FailureReason_FAILURE_REASON_SPAWN,
+			procRecordStartError(c.GetName(), err)
+	}
 	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, profile, execArgv, resolveLaunchSpec(p.box, cred))
 	if err != nil {
 		// The backend's error names the profile staging dir and path.
@@ -2258,7 +2264,10 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	rec, err := r.recordPodProc(p.box.GetPodId(), c.GetName(), proc.PID(), profileDigest(profile), shimDir)
 	if err != nil {
 		proc.NoteKill(syscall.SIGKILL)
-		_ = r.signalGroup(proc.PID(), killSignal)
+		if kerr := r.signalGroup(proc.PID(), killSignal); kerr != nil {
+			r.log.Warn("kill a container whose process group could not be recorded: it may still run, and no record names it",
+				"pod", p.box.GetPodId(), "container", c.GetName(), "pid", proc.PID(), "err", kerr)
+		}
 		_ = cleanup()
 		closeLog()
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SPAWN,

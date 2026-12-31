@@ -18,6 +18,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -54,11 +56,44 @@ func reapEntryNames(t *testing.T, rt *Runtime, podID string) []string {
 	return names
 }
 
+// assertKeptSurvivors checks that podID's record of group pgid names want.
+func assertKeptSurvivors(t *testing.T, rt *Runtime, podID string, pgid int, want []ReapSurvivor) {
+	t.Helper()
+	dir, err := rt.podReapDir(podID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, strconv.Itoa(pgid)+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec podProcRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rec.Survivors, want) {
+		t.Errorf("the record of group %d names survivors %+v, want %+v", pgid, rec.Survivors, want)
+	}
+}
+
+// hookSpawner is a fakeSpawner that calls before, when set, ahead of a spawn.
+type hookSpawner struct {
+	fakeSpawner
+	before func()
+}
+
+func (s *hookSpawner) Spawn(ctx context.Context, spec supervisor.SpawnSpec) (int, error) {
+	if s.before != nil {
+		s.before()
+	}
+	return s.fakeSpawner.Spawn(ctx, spec)
+}
+
 // TestReapRecordWriterPrunesBelowTheLimit pins that recording a new process
 // group first removes the pod's records that name nothing alive, keeps every
 // record it has a doubt about, and never takes the directory over the limit the
-// readers accept: with nothing to remove it refuses, and the container it could
-// not record is killed and its start fails.
+// readers accept: with nothing to remove the container's start fails, and a
+// process already spawned is killed.
 func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 	const (
 		podID     = "pod-crashloop"
@@ -71,15 +106,16 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 	// kind is a sort of entry already in the directory.
 	type kind int
 	const (
-		empty        kind = iota // a record of an empty group
-		live                     // a record of a group with a live member
-		broken                   // a record of a group that cannot be inspected
-		survivor                 // a record of an empty group, its survivor alive
-		survivorGone             // a record of an empty group, its survivor gone
-		damaged                  // a record that does not parse
-		misplaced                // a record that names another group than its file
-		debris                   // the tmp file of an interrupted write
-		unknown                  // a file the daemon does not write
+		empty          kind = iota // a record of an empty group
+		live                       // a record of a group with a live member
+		broken                     // a record of a group that cannot be inspected
+		survivor                   // a record of an empty group, its survivor alive
+		survivorGone               // a record of an empty group, its survivor's start unreadable
+		survivorReused             // a record of an empty group, its survivor's pid reused
+		damaged                    // a record that does not parse
+		misplaced                  // a record that names another group than its file
+		debris                     // the tmp file of an interrupted write
+		unknown                    // a file the daemon does not write
 	)
 	kept := map[kind]bool{live: true, broken: true, survivor: true, damaged: true, misplaced: true, unknown: true}
 
@@ -87,7 +123,12 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 		name string
 		have map[kind]int
 		// again plants an older record under the new group's own number.
-		again   bool
+		again bool
+		// table is the process table: not wired when nil. A gone survivor's
+		// record is pruned only when the table is read and does not list it.
+		table supervisor.ProcTable
+		// gone says that table shows the survivorGone records' survivors gone.
+		gone    bool
 		refused bool
 	}{
 		{name: "no record yet"},
@@ -96,7 +137,16 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 		{name: "a directory over the limit is pruned to its end", have: map[kind]int{empty: 2*maxPodReapDirEntries + 3, live: 2}},
 		{name: "a live group is kept", have: map[kind]int{live: 3, empty: 2}},
 		{name: "a group that cannot be inspected is kept", have: map[kind]int{broken: 3, empty: 2}},
-		{name: "a live survivor keeps its record", have: map[kind]int{survivor: 2, survivorGone: 2}},
+		{name: "a live survivor keeps its record", have: map[kind]int{survivor: 2, survivorReused: 2}},
+		{name: "a survivor the process table does not list is gone", have: map[kind]int{survivor: 2, survivorGone: 2},
+			table: func() ([]supervisor.ProcEntry, bool) { return []supervisor.ProcEntry{{Pid: 1}}, true }, gone: true},
+		{name: "a survivor whose start cannot be read is kept", have: map[kind]int{survivorGone: 2, empty: 1}},
+		{name: "a survivor is kept when the process table cannot be read", have: map[kind]int{survivorGone: 2, empty: 1},
+			table: func() ([]supervisor.ProcEntry, bool) { return nil, false }},
+		{name: "a survivor the process table lists is kept", have: map[kind]int{survivorGone: 1, empty: 1},
+			table: func() ([]supervisor.ProcEntry, bool) {
+				return []supervisor.ProcEntry{{Pid: firstPgid + 2 + survivorOffset}}, true // planted after the empty one
+			}},
 		{name: "an entry that cannot be judged is kept", have: map[kind]int{damaged: 1, misplaced: 1, unknown: 1, empty: 1}},
 		{name: "debris is removed", have: map[kind]int{debris: 2, live: 1}},
 		{name: "the last free entry is used", have: map[kind]int{live: maxPodReapDirEntries - 1}},
@@ -108,6 +158,7 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGuardFixture(t, podID)
+			f.rt.procTable = tc.table
 			dir, err := f.rt.podReapDir(podID)
 			if err != nil {
 				t.Fatal(err)
@@ -123,7 +174,7 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 			}
 			var want []string
 			pgid := firstPgid
-			for _, k := range []kind{empty, live, broken, survivor, survivorGone, damaged, misplaced, debris, unknown} {
+			for _, k := range []kind{empty, live, broken, survivor, survivorGone, survivorReused, damaged, misplaced, debris, unknown} {
 				for range tc.have[k] {
 					pgid++
 					name := strconv.Itoa(pgid) + ".json"
@@ -134,10 +185,13 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 						f.procs.set(pgid, supervisor.ProcMember{Pid: pgid, StartUnixNano: start})
 					case broken:
 						f.procs.breakGroup(pgid)
-					case survivor, survivorGone:
+					case survivor, survivorGone, survivorReused:
 						rec.Survivors = []ReapSurvivor{{Pid: pgid + survivorOffset, StartUnixNano: start, Sid: pgid + survivorOffset}}
 						if k == survivorGone {
 							f.procs.exit(pgid + survivorOffset)
+						}
+						if k == survivorReused {
+							rec.Survivors[0].StartUnixNano = start + 1
 						}
 					case damaged:
 						write(name, "{not json")
@@ -151,13 +205,13 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 						write(name, "{}")
 					}
 					switch k {
-					case empty, live, broken, survivor, survivorGone:
+					case empty, live, broken, survivor, survivorGone, survivorReused:
 						if err := f.rt.writePodProcRecord(rec); err != nil {
 							t.Fatal(err)
 						}
 					case damaged, misplaced, debris, unknown:
 					}
-					if kept[k] {
+					if kept[k] || (k == survivorGone && !tc.gone) {
 						want = append(want, name)
 					}
 				}
@@ -216,45 +270,188 @@ func TestReapRecordWriterPrunesBelowTheLimit(t *testing.T) {
 		})
 	}
 
-	// The whole path: the group that could not be recorded does not run on.
-	t.Run("a restart refused at the limit kills the new group", func(t *testing.T) {
-		const oldPID, newPID = 1001, 1002 // the fake spawner's first two
-		logs := &lockedBuffer{}
-		procs := &guardProcTable{groups: map[int][]supervisor.ProcMember{}}
-		sigs := &recordingSignalGroup{}
-		wt := newBlockingWaiter()
-		rt := newTestRuntimeCfg(t,
-			Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))},
-			Deps{Waiter: wt, ProcGroup: procs.procGroup, ProcStartTime: procs.procStart, SignalGroup: sigs.signal})
-		mustCreatePod(t, rt, hostBinBox(rt, podID))
+	// The whole path: a full directory starts no process, and a group that could
+	// not be recorded because the directory filled up during its spawn is killed.
+	for _, tc := range []struct {
+		name string
+		// during fills the directory while the new process is spawned, not before.
+		during  bool
+		killErr error
+	}{
+		{name: "a restart at the limit spawns nothing"},
+		{name: "a restart that loses the last entry kills the new group", during: true},
+		{name: "a failed kill of the new group is logged", during: true, killErr: errors.New("kill refused")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const oldPID, newPID = 1001, 1002 // the fake spawner's first two
+			logs := &lockedBuffer{}
+			procs := &guardProcTable{groups: map[int][]supervisor.ProcMember{}}
+			sigs := &recordingSignalGroup{}
+			wt := newBlockingWaiter()
+			sp := &hookSpawner{}
+			rt := newTestRuntimeCfg(t,
+				Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))},
+				Deps{Spawner: sp, Waiter: wt, ProcGroup: procs.procGroup, ProcStartTime: procs.procStart,
+					SignalGroup: func(pid int, sig os.Signal) error {
+						_ = sigs.signal(pid, sig)
+						if pid == newPID {
+							return tc.killErr
+						}
+						return nil
+					}})
+			mustCreatePod(t, rt, hostBinBox(rt, podID))
+			fill := func() {
+				for i := range maxPodReapDirEntries {
+					pgid := firstPgid + i
+					procs.set(pgid, supervisor.ProcMember{Pid: pgid, StartUnixNano: start})
+					if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: start}); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if tc.during {
+				sp.before = fill
+			} else {
+				fill()
+			}
+
+			go wt.release(oldPID) // the old instance exits when the restart stops it
+			resp, err := rt.RestartContainer(context.Background(), &runtimev1.RestartContainerRequest{PodId: podID, Container: "main"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.GetError() == nil {
+				t.Fatal("RestartContainer succeeded with the pod's records at the limit")
+			}
+			if got := resp.GetFailureReason(); got != runtimev1.FailureReason_FAILURE_REASON_SPAWN {
+				t.Errorf("failure_reason = %v, want SPAWN", got)
+			}
+			want := "restart " + podID + "/main: " + strconv.Quote(reapLimitSentence)
+			if got := resp.GetError().GetMessage(); got != want {
+				t.Errorf("reply = %q, want exactly %q", got, want)
+			}
+			sp.mu.Lock()
+			spawned := sp.next
+			sp.mu.Unlock()
+			wantSpawned := 1
+			if tc.during {
+				wantSpawned = 2
+			}
+			if spawned != wantSpawned {
+				t.Errorf("%d processes spawned, want %d", spawned, wantSpawned)
+			}
+			if got := slices.Contains(sigs.sentSignals(), sentSignal{newPID, killSignal}); got != tc.during {
+				t.Errorf("SIGKILL to group %d, which has no record: %v, want %v", newPID, got, tc.during)
+			}
+			if name := strconv.Itoa(newPID) + ".json"; slices.Contains(reapEntryNames(t, rt, podID), name) {
+				t.Errorf("the refused record %s was written", name)
+			}
+			var killLines []string
+			for line := range strings.Lines(logs.String()) {
+				if strings.Contains(line, "whose process group could not be recorded") {
+					killLines = append(killLines, line)
+				}
+			}
+			if tc.killErr == nil {
+				if len(killLines) != 0 {
+					t.Errorf("a kill that worked was logged as failed: %q", killLines)
+				}
+				return
+			}
+			if len(killLines) != 1 {
+				t.Fatalf("the failed kill was logged %d times, want once: %q", len(killLines), killLines)
+			}
+			for _, part := range []string{"level=WARN", "pod=" + podID, "pid=" + strconv.Itoa(newPID), tc.killErr.Error()} {
+				if !strings.Contains(killLines[0], part) {
+					t.Errorf("log line %q lacks %q", killLines[0], part)
+				}
+			}
+		})
+	}
+
+	// Survivors already run: their names are kept even over the limit.
+	t.Run("survivors are recorded in a full directory", func(t *testing.T) {
+		f := newGuardFixture(t, podID)
 		for i := range maxPodReapDirEntries {
 			pgid := firstPgid + i
-			procs.set(pgid, supervisor.ProcMember{Pid: pgid, StartUnixNano: start})
-			if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: start}); err != nil {
+			f.procs.set(pgid, supervisor.ProcMember{Pid: pgid, StartUnixNano: start})
+			if err := f.rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: start}); err != nil {
 				t.Fatal(err)
 			}
 		}
+		want := []ReapSurvivor{{Pid: newPgid + survivorOffset, StartUnixNano: start, Sid: newPgid + survivorOffset}}
+		if err := f.rt.retainPodProcRecord(podID, "main", newPgid, start, want); err != nil {
+			t.Fatalf("retainPodProcRecord on a full directory: %v", err)
+		}
+		if got := len(reapEntryNames(t, f.rt, podID)); got != maxPodReapDirEntries+1 {
+			t.Errorf("%d entries, want %d", got, maxPodReapDirEntries+1)
+		}
+		assertKeptSurvivors(t, f.rt, podID, newPgid, want)
+	})
 
-		go wt.release(oldPID) // the old instance exits when the restart stops it
-		resp, err := rt.RestartContainer(context.Background(), &runtimev1.RestartContainerRequest{PodId: podID, Container: "main"})
+	t.Run("a removal that failed counts as kept", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root removes entries from a read-only directory")
+		}
+		f := newGuardFixture(t, podID)
+		for i := range maxPodReapDirEntries { // every group is empty
+			if err := f.rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: firstPgid + i, StartUnixNano: start}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dir, err := f.rt.podReapDir(podID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resp.GetError() == nil {
-			t.Fatal("RestartContainer succeeded with the pod's records at the limit")
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
 		}
-		if got := resp.GetFailureReason(); got != runtimev1.FailureReason_FAILURE_REASON_SPAWN {
-			t.Errorf("failure_reason = %v, want SPAWN", got)
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		if err := f.rt.checkPodReapRoom(podID, "main"); !errors.Is(err, errPodReapRecordLimit) {
+			t.Errorf("checkPodReapRoom = %v, want errPodReapRecordLimit", err)
 		}
-		want := "restart " + podID + "/main: " + strconv.Quote(reapLimitSentence)
-		if got := resp.GetError().GetMessage(); got != want {
-			t.Errorf("reply = %q, want exactly %q", got, want)
+		if _, err := f.rt.recordPodProc(podID, "main", newPgid, "", ""); !errors.Is(err, errPodReapRecordLimit) {
+			t.Errorf("recordPodProc = %v, want errPodReapRecordLimit", err)
 		}
-		if sent := sigs.sentSignals(); !slices.Contains(sent, sentSignal{newPID, killSignal}) {
-			t.Errorf("signals = %v, want a SIGKILL to group %d, which has no record", sent, newPID)
+		if got := len(reapEntryNames(t, f.rt, podID)); got != maxPodReapDirEntries {
+			t.Errorf("%d entries, want %d", got, maxPodReapDirEntries)
 		}
-		if name := strconv.Itoa(newPID) + ".json"; slices.Contains(reapEntryNames(t, rt, podID), name) {
-			t.Errorf("the refused record %s was written", name)
+	})
+
+	// A container's exit records its survivors while another start of the pod is
+	// judging the same record. Whichever comes first, the names are kept.
+	t.Run("a prune beside a retain keeps the survivors", func(t *testing.T) {
+		const exiting = firstPgid
+		f := newGuardFixture(t, podID)
+		if err := f.rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "side", Pgid: exiting, StartUnixNano: start}); err != nil {
+			t.Fatal(err)
+		}
+		want := []ReapSurvivor{{Pid: exiting + survivorOffset, StartUnixNano: start, Sid: exiting + survivorOffset}}
+		retained := make(chan error, 1)
+		var once sync.Once
+		f.rt.procGroup = func(pgid int) ([]supervisor.ProcMember, bool) {
+			if pgid == exiting {
+				once.Do(func() {
+					// Held from the look at the record to its removal, so the
+					// retain's write cannot land between the two.
+					if f.rt.reapStoreMu.TryLock() {
+						f.rt.reapStoreMu.Unlock()
+						t.Error("a record is judged without the store lock")
+					}
+					go func() { retained <- f.rt.retainPodProcRecord(podID, "side", exiting, start, want) }()
+				})
+			}
+			return f.procs.procGroup(pgid)
+		}
+		if _, err := f.rt.recordPodProc(podID, "main", newPgid, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-retained; err != nil {
+			t.Fatalf("retainPodProcRecord: %v", err)
+		}
+		assertKeptSurvivors(t, f.rt, podID, exiting, want)
+		if names := reapEntryNames(t, f.rt, podID); len(names) != 2 {
+			t.Errorf("entries = %v, want the kept record and the new one", names)
 		}
 	})
 
@@ -298,13 +495,15 @@ func TestReapRecordChangesFollowNoLink(t *testing.T) {
 		name string
 		// link puts a symlink to target in the place it names.
 		link func(rt *Runtime, dir, target string) error
+		// rootLinked says the link is in the store root's place.
+		rootLinked bool
 	}{
 		{"pod directory", func(rt *Runtime, dir, target string) error {
 			if err := os.MkdirAll(rt.podReapRoot(), 0o700); err != nil {
 				return err
 			}
 			return os.Symlink(target, dir)
-		}},
+		}, false},
 		{"store root", func(rt *Runtime, _, target string) error {
 			// The pod's directory is a real one below the link.
 			sub := filepath.Join(target, podID)
@@ -315,7 +514,7 @@ func TestReapRecordChangesFollowNoLink(t *testing.T) {
 				return err
 			}
 			return os.Symlink(target, rt.podReapRoot())
-		}},
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := newTestRuntime(t, Deps{})
@@ -348,6 +547,20 @@ func TestReapRecordChangesFollowNoLink(t *testing.T) {
 			for _, path := range []string{victim, through} {
 				if got, err := os.ReadFile(path); err != nil || string(got) != body {
 					t.Errorf("%s = (%q, %v), want it untouched", path, got, err)
+				}
+			}
+
+			// The delete of a pod without survivors. A link in the pod
+			// directory's place is removed itself, so only the store root's row
+			// still has a path through it.
+			rt.retirePodReapRecords(podID, nil)
+			checks := []string{victim}
+			if tc.rootLinked {
+				checks = append(checks, through)
+			}
+			for _, path := range checks {
+				if got, err := os.ReadFile(path); err != nil || string(got) != body {
+					t.Errorf("after the delete %s = (%q, %v), want it untouched", path, got, err)
 				}
 			}
 		})

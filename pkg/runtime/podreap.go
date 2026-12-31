@@ -32,6 +32,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -309,23 +310,53 @@ var errPodReapRecordLimit = errors.New("runtime: the pod is at the limit of proc
 // The caller kills the group it could not record and fails that container's
 // start, so neither happens. A later start of the container prunes again, and
 // succeeds once one of the recorded groups is gone. The refusal is logged once
-// for each pod, until the pod's records are removed.
+// for each pod (reapLimitReached). checkPodReapRoom makes this refusal rare: it
+// is left for a directory that filled up during the spawn.
 func (r *Runtime) addPodProcRecord(rec podProcRecord) error {
 	r.reapStoreMu.Lock()
 	err := r.addPodProcRecordLocked(rec)
-	warn := errors.Is(err, errPodReapRecordLimit) && !r.reapLimitWarned[rec.PodID]
-	if warn {
-		if r.reapLimitWarned == nil {
-			r.reapLimitWarned = make(map[string]bool)
-		}
-		r.reapLimitWarned[rec.PodID] = true
-	}
 	r.reapStoreMu.Unlock()
-	if warn {
-		r.log.Warn("not starting a container: its pod has as many process records as the limit allows, and none of their process groups is seen empty (logged once for this pod)",
-			"pod", rec.PodID, "container", rec.Container, "recordDir", filepath.Join(r.podReapRoot(), rec.PodID), "limit", maxPodReapDirEntries)
+	if errors.Is(err, errPodReapRecordLimit) {
+		r.reapLimitReached(rec.PodID, rec.Container)
 	}
 	return err
+}
+
+// checkPodReapRoom returns errPodReapRecordLimit when podID's reap record
+// directory has no room for one more record after a prune. It runs before
+// container is spawned, so that a full directory starts no process. Only the
+// write itself decides (addPodProcRecord): another container of the pod may take
+// the room meanwhile, and a directory that cannot be read is left for the write
+// to report.
+func (r *Runtime) checkPodReapRoom(podID, container string) error {
+	full := false
+	r.reapStoreMu.Lock()
+	r.withPodReapDirLocked(podID, func(_, d *os.File) {
+		room, err := r.prunePodReapRecordsLocked(d, podID, "")
+		full = err == nil && !room
+	})
+	r.reapStoreMu.Unlock()
+	if !full {
+		return nil
+	}
+	r.reapLimitReached(podID, container)
+	return errPodReapRecordLimit
+}
+
+// reapLimitReached logs that container was refused because podID is at the
+// limit on its reap records, once for each pod until its records are removed.
+func (r *Runtime) reapLimitReached(podID, container string) {
+	r.reapStoreMu.Lock()
+	warned := r.reapLimitWarned[podID]
+	if r.reapLimitWarned == nil {
+		r.reapLimitWarned = make(map[string]bool)
+	}
+	r.reapLimitWarned[podID] = true
+	r.reapStoreMu.Unlock()
+	if !warned {
+		r.log.Warn("not starting a container: its pod has as many process records as the limit allows, and none of their process groups is seen empty (logged once for this pod)",
+			"pod", podID, "container", container, "recordDir", filepath.Join(r.podReapRoot(), podID), "limit", maxPodReapDirEntries)
+	}
 }
 
 // addPodProcRecordLocked is addPodProcRecord without its log line. reapStoreMu
@@ -357,6 +388,14 @@ func (r *Runtime) addPodProcRecordLocked(rec podProcRecord) error {
 // reached. reapStoreMu must be held: it is what keeps a record from gaining
 // survivors between the look at it and its removal.
 func (r *Runtime) prunePodReapRecordsLocked(d *os.File, podID, name string) (room bool, err error) {
+	// Read at most once. A survivor was alive before its record named it, so one
+	// that a complete table does not list has exited, however old the table is.
+	table := sync.OnceValues(func() ([]supervisor.ProcEntry, bool) {
+		if r.procTable == nil {
+			return nil, false
+		}
+		return r.procTable()
+	})
 	for {
 		if _, err := d.Seek(0, io.SeekStart); err != nil {
 			return false, err
@@ -369,7 +408,7 @@ func (r *Runtime) prunePodReapRecordsLocked(d *os.File, podID, name string) (roo
 		for _, e := range entries {
 			switch {
 			case e.Name() == name:
-			case r.podReapEntryDone(d, e, podID) && removePodReapEntry(d, e.Name(), 0) == nil:
+			case r.podReapEntryDone(d, e, podID, table) && removePodReapEntry(d, e.Name(), 0) == nil:
 				pruned++
 			default:
 				kept++
@@ -385,10 +424,14 @@ func (r *Runtime) prunePodReapRecordsLocked(d *os.File, podID, name string) (roo
 // directory, is of no more use. That is the tmp file of an interrupted write
 // (the caller holds reapStoreMu, so none is in flight), or a record whose
 // process group is seen empty, the test the startup reap drops a record on
-// (startupPodReapDecision), and none of whose survivors is alive under its
-// recorded start. Every doubt answers false: a group that cannot be inspected, a
-// record that cannot be read or disagrees with its place, an unknown entry.
-func (r *Runtime) podReapEntryDone(d *os.File, e fs.DirEntry, podID string) bool {
+// (startupPodReapDecision), and whose survivors are all shown gone. Every doubt
+// answers false: a group that cannot be inspected, a record that cannot be read
+// or disagrees with its place, an unknown entry.
+//
+// A survivor is shown gone when its pid now reports another start. A probe that
+// fails does not show it: it fails for a process that is gone and for one that
+// could not be read. Then table must have been read and not list the pid.
+func (r *Runtime) podReapEntryDone(d *os.File, e fs.DirEntry, podID string, table supervisor.ProcTable) bool {
 	name := e.Name()
 	if !isPodReapRecordName(name) {
 		return e.Type().IsRegular() && strings.HasSuffix(name, podReapTmpSuffix)
@@ -408,7 +451,14 @@ func (r *Runtime) podReapEntryDone(d *os.File, e fs.DirEntry, podID string) bool
 		return false
 	}
 	for _, s := range rec.Survivors {
-		if start, ok := r.procStart(s.Pid); ok && start == s.StartUnixNano {
+		if start, ok := r.procStart(s.Pid); ok {
+			if start == s.StartUnixNano {
+				return false
+			}
+			continue
+		}
+		entries, ok := table()
+		if !ok || slices.ContainsFunc(entries, func(e supervisor.ProcEntry) bool { return e.Pid == s.Pid }) {
 			return false
 		}
 	}
@@ -762,8 +812,13 @@ func (r *Runtime) removePodReapRecords(podID string) {
 	r.reapStoreMu.Lock()
 	defer r.reapStoreMu.Unlock()
 	delete(r.reapLimitWarned, podID)
-	// By path for the store's parents only: RemoveAll removes a symlink itself,
-	// and works below a directory it has opened.
+	// RemoveAll removes a symlink in the pod directory's place itself, but would
+	// follow one in the store root's.
+	root, err := openPodReapDir(r.podReapRoot())
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }() // a directory: nothing to lose on close
 	_ = os.RemoveAll(dir)
 }
 
