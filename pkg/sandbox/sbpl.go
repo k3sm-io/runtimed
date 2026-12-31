@@ -866,7 +866,7 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	// entry is the caller's bug whether or not this pod asked for network, and
 	// reporting it only for networked pods would hide it until the first pod that
 	// happens to set the flag.
-	deniedPorts, err := dedupeSortedPorts(sp.GetDeniedLocalPorts())
+	deniedPorts, err := DeniedLocalPorts(sp)
 	if err != nil {
 		return "", err
 	}
@@ -2088,6 +2088,19 @@ func dedupeSorted(in []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// DeniedLocalPorts returns the local TCP ports sp keeps its pod off, unique and
+// ascending. It is the one reading of SandboxProfile.denied_local_ports: Generate
+// renders the pod's port denies from it, and a daemon path that dials on the
+// pod's behalf asks it too, so both use the same list. An empty list is a
+// profile that denies no port. A nil profile, or an entry outside 1..65535
+// (ErrInvalidDeniedPort), is an error the caller must treat as a refusal.
+func DeniedLocalPorts(sp *runtimev1.SandboxProfile) ([]uint32, error) {
+	if sp == nil {
+		return nil, errors.New("sbpl: no sandbox profile to read denied_local_ports from")
+	}
+	return dedupeSortedPorts(sp.GetDeniedLocalPorts())
 }
 
 // dedupeSortedPorts returns the unique, ascending TCP ports in in, so the
