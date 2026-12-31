@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -58,6 +59,8 @@ func TestVolumeShapeRefusalKeepsAnEarlierPodDir(t *testing.T) {
 		// fresh is a create with no earlier directory.
 		fresh   bool
 		removed bool
+		// generic is a failure whose client reads the fixed sentence alone.
+		generic bool
 	}{
 		{name: "two subPaths at one mount path", mounts: []*runtimev1.VolumeMount{vm("data", "/work", "a"), vm("data", "/work", "b")}},
 		{name: "mount below a subPath mount", mounts: []*runtimev1.VolumeMount{vm("data", "/work", "a"), vm("data", "/work/b", "b")}},
@@ -83,6 +86,20 @@ func TestVolumeShapeRefusalKeepsAnEarlierPodDir(t *testing.T) {
 		}},
 		{name: "subPath below a file", mounts: []*runtimev1.VolumeMount{vm("data", "/work", "a/b")}, setup: func(t *testing.T, claim string) {
 			write(t, filepath.Join(claim, "a"))
+		}},
+		{name: "subPath component cannot be opened", generic: true, mounts: []*runtimev1.VolumeMount{vm("data", "/work", "a/b")}, setup: func(t *testing.T, claim string) {
+			dir := filepath.Join(claim, "a")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(dir, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o755) }) // best effort: lets TempDir remove it
+			if d, err := os.Open(dir); err == nil {
+				d.Close()
+				t.Skip("this user can open a directory of mode 0")
+			}
 		}},
 
 		{name: "another refusal", removed: true, mounts: []*runtimev1.VolumeMount{vm("undefined", "/work", "")}},
@@ -118,6 +135,9 @@ func TestVolumeShapeRefusalKeepsAnEarlierPodDir(t *testing.T) {
 			}
 			if resp.GetError() == nil {
 				t.Fatal("the create succeeded, want a refusal")
+			}
+			if got, want := resp.GetError().GetMessage(), strconv.Quote(stageCreate.sentence()); tc.generic && got != want {
+				t.Errorf("message = %s, want %s", got, want)
 			}
 			if tc.removed {
 				if _, err := os.Lstat(podDir); !errors.Is(err, fs.ErrNotExist) {

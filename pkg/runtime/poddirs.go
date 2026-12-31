@@ -77,7 +77,8 @@ func (r *Runtime) removePodDirOrWarn(podID string) {
 }
 
 // volumeShapeRefusals are the refusals of how a pod mounts its claims, or of what
-// a claim subPath names, that an earlier version admitted at least in part.
+// a claim subPath names, that an earlier version admitted at least in part. The
+// last entry is a failed look at the claim, which another pod on it can cause.
 var volumeShapeRefusals = []error{
 	volume.ErrNestedMount,
 	volume.ErrMountPathConflict,
@@ -87,6 +88,7 @@ var volumeShapeRefusals = []error{
 	volume.ErrSubPathSpelling,
 	volume.ErrSubPathDirTooLarge,
 	volume.ErrSubPathChanged,
+	volume.ErrSubPathWalk,
 }
 
 // refusedForVolumeShape reports whether err, a failure of createPod, is one of

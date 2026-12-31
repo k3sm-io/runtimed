@@ -69,6 +69,12 @@ const maxSpellingEntries = 65536
 // also wraps ErrInvalid.
 var ErrSubPathChanged = errors.New("subPath changed between a file and a directory since the pod was created")
 
+// ErrSubPathWalk reports that a system call failed on the way to a claim mount's
+// subPath, such as a component this process may not open. Another pod on the
+// claim can cause that, and so can the host, so an error that wraps it does not
+// wrap ErrInvalid.
+var ErrSubPathWalk = errors.New("the subPath could not be looked up in the claim")
+
 // checkSubPathPrintable refuses (ErrInvalid) a subPath with a character a
 // profile would not carry as written: one that is not printable, or bytes that
 // are not UTF-8. The profile quotes paths with %q, which escapes exactly those,
@@ -166,7 +172,7 @@ func splitFileGrants(bindings []Binding) error {
 			file := false
 			if rel != "." {
 				if file, err = isClaimFile(bd.DataDir, rel); err != nil {
-					return fmt.Errorf("inspect subPath %q of claim %s: %w", rel, bd.ClaimName, err)
+					return fmt.Errorf("%w: inspect subPath %q of claim %s: %w", ErrSubPathWalk, rel, bd.ClaimName, err)
 				}
 			}
 			if file {
@@ -272,8 +278,14 @@ func CheckMounts(bindings []Binding, c *runtimev1.Container) error {
 // redirects the link, not the grant: the pod is judged by what its own profile
 // allows at the new target. CheckMounts looks again at each start.
 //
-// Errors name paths relative to the claim, never dataDir.
+// Every error wraps either ErrInvalid, for a refusal, or ErrSubPathWalk, for a
+// system call that failed. Errors name paths relative to the claim, never dataDir.
 func ensureSubPath(dataDir, sub string, create bool) (file bool, err error) {
+	defer func() {
+		if err != nil && !errors.Is(err, ErrInvalid) {
+			err = fmt.Errorf("%w: %w", ErrSubPathWalk, err)
+		}
+	}()
 	dir, err := unix.Open(dataDir, pathsafe.DirFlags, 0)
 	if err != nil {
 		return false, fmt.Errorf("open the claim directory: %w", err)
