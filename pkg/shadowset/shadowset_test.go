@@ -166,6 +166,13 @@ func TestEntriesCoverTheDocumentedFamily(t *testing.T) {
 		{"/usr/bin/xargs", "xargs"},
 		{"/usr/bin/sort", "sort"},
 		{"/usr/bin/tar", "tar"},
+		{"/usr/bin/time", "time"},
+		{"/usr/bin/timeout", "timeout"},
+		{"/usr/bin/nice", "nice"},
+		{"/usr/bin/nohup", "nohup"},
+		{"/usr/bin/script", "script"},
+		{"/usr/bin/stdbuf", "stdbuf"},
+		{"/usr/bin/caffeinate", "caffeinate"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.copy, func(t *testing.T) {
