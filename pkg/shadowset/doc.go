@@ -27,6 +27,9 @@ limitations under the License.
 // host path instead of the pod's volume. A re-signed copy of the same binary is
 // neither restricted nor platform, so the interposers stay loaded.
 //
+// A program that only runs another one needs a copy as much as a shell does:
+// time and timeout are listed so a build started under either keeps the shim.
+//
 // # Three consumers, one list
 //
 //   - the node installer copies each Entry.Source to <shadow dir>/<Entry.Copy>
