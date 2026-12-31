@@ -23,15 +23,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/sandbox"
@@ -343,10 +347,17 @@ func isPodReapRecordName(name string) bool {
 // too, so a tmp file found here is the debris of an interrupted write, not one
 // in flight, and goes with the directory. Any other entry (a record, a
 // subdirectory, an unknown name) keeps the directory: this never removes
-// anything it cannot name. Best-effort. reapStoreMu must be held.
+// anything it cannot name. A directory the readers refuse (a symlink, or one
+// over maxPodReapDirEntries) is left as it is. Best-effort. reapStoreMu must be
+// held.
 func (r *Runtime) dropEmptyPodReapDirLocked(dir string) {
-	entries, err := os.ReadDir(dir)
+	d, err := openPodReapDir(dir)
 	if err != nil {
+		return
+	}
+	defer func() { _ = d.Close() }() // read only: nothing to lose on close
+	entries, over, err := readPodReapDirEntries(d)
+	if err != nil || over {
 		return
 	}
 	var debris []string
@@ -528,9 +539,12 @@ func (r *Runtime) removePodReapRecords(podID string) {
 }
 
 // listPodProcRecords loads every durable process-group record under
-// <root>/podreap/ (see readPodReapStore for the degradation rules).
+// <root>/podreap/ (see readPodReapStore for the degradation rules). It does not
+// log what it leaves out: its callers run once per pod or per stats request, and
+// the startup reap, which reads the store itself, logs each entry once.
 func (r *Runtime) listPodProcRecords() (records []podProcRecord, quarantine []string, err error) {
-	return readPodReapStore(r.podReapRoot(), r.log)
+	store, err := readPodReapStore(r.podReapRoot(), slog.New(slog.DiscardHandler))
+	return store.records, store.quarantine, err
 }
 
 // PodProcessCounts reports, per pod, how many live processes are members of the
@@ -670,76 +684,178 @@ func provenGroupMembers(rec podProcRecord, members []supervisor.ProcMember) uint
 // ReadPodReapRecords returns every well-formed pod process-group record under
 // the runtime data root dataRoot (Config.Root; "" means image.DefaultRoot, as it
 // does for the daemon) — the same files the startup reap reads. A missing store
-// is an empty result with a nil error (no pod was ever spawned there). A file
-// that cannot be read or does not parse is skipped, never deleted: this reader
-// is for a caller that tears groups down (an uninstaller), and it must not
-// mutate the store the daemon owns. Each record's (Pgid, StartUnixNano) is the
-// exact-instance pair the reap matches before signalling; a caller that signals
-// a group must re-check it against the live process table first.
+// is an empty result with a nil error (no pod was ever spawned there). An entry
+// the startup reap would not act on (readPodReapStore: one that cannot be read,
+// does not parse, breaks a limit or disagrees with its own name) is skipped,
+// never deleted, so its group is not in the result. When anything was left out,
+// one Warn on the default logger counts it. This reader is for a caller that tears groups down (an uninstaller), and it must not mutate the store the
+// daemon owns. Each record's (Pgid, StartUnixNano) is the exact-instance pair the
+// reap matches before signalling; a caller that signals a group must re-check it
+// against the live process table first.
 func ReadPodReapRecords(dataRoot string) ([]PodReapRecord, error) {
 	if dataRoot == "" {
 		dataRoot = image.DefaultRoot
 	}
-	records, _, err := readPodReapStore(filepath.Join(dataRoot, sandbox.PodReapSubdir), slog.New(slog.DiscardHandler))
-	return records, err
+	root := filepath.Join(dataRoot, sandbox.PodReapSubdir)
+	store, err := readPodReapStore(root, slog.New(slog.DiscardHandler))
+	if skipped := store.refused + len(store.quarantine); skipped > 0 || len(store.overLimit) > 0 {
+		slog.Warn("some pod process records were left out: the processes they name are not in the result and may still run",
+			"root", root, "skipped", skipped, "directoriesNotReadWhole", len(store.overLimit))
+	}
+	return store.records, err
 }
 
-// readPodReapStore is the one reader of the podreap store, shared by the reap
-// and ReadPodReapRecords. It degrades rather than fails on I/O faults over
-// this best-effort orphan store (reaping is not a scheduling precondition):
+// podReapStore is what one read of the podreap store found.
+type podReapStore struct {
+	// records are the records to act on, ordered by pod id, then by file name.
+	records []podProcRecord
+	// quarantine are the paths of the damaged records, for the reap to remove.
+	quarantine []string
+	// overLimit are the pod ids whose directory holds more than
+	// maxPodReapDirEntries entries, so some of them were not read.
+	overLimit []string
+	// refused counts the directories and entries that were refused.
+	refused int
+}
+
+// readPodReapStore is the one reader of the whole podreap store, shared by the
+// reap and ReadPodReapRecords. It reads the store as untrusted input, under the
+// create guard's limits (createguard.go), and it degrades rather than fails on
+// faults below the root (reaping is not a scheduling precondition):
 //   - the store ROOT missing is normal (no prior run) → returns empty, nil error;
-//   - the store ROOT present-but-unreadable returns an error, which the reap
-//     (reapOrphanedPodsOnce) turns into an ALERT + skipped reap, not a Serve
-//     failure — so an unreadable store never crash-loops the node;
-//   - a per-pod SUBDIR that cannot be read is skipped with a warning, never a
-//     whole-enumeration failure;
-//   - a record file that cannot be READ is retained (returned in neither slice)
-//     so a transient I/O error never destroys a live pod's record;
-//   - only a structurally-INVALID file (bad JSON / pgid <= 1) is returned in
+//   - the store ROOT present but unreadable, or not a real directory, returns an
+//     error, which the reap (reapOrphanedPodsOnce) turns into an ALERT + skipped
+//     reap, not a Serve failure, so it never crash-loops the node;
+//   - an entry below the root that cannot be read, or that the daemon does not
+//     write, is refused (readDir): logged, counted in refused and left on disk,
+//     never a whole-enumeration failure;
+//   - a pod directory over the entry limit is read up to it, and its pod id is in
+//     overLimit;
+//   - only a structurally INVALID record (bad JSON / pgid <= 1) is returned in
 //     quarantine, for the reap to remove.
-func readPodReapStore(root string, log *slog.Logger) (records []podProcRecord, quarantine []string, err error) {
-	podDirs, err := os.ReadDir(root)
+//
+// The number of pod directories has no limit, because the number of pods has
+// none here. They are read in batches, and each one is bounded by itself.
+func readPodReapStore(root string, log *slog.Logger) (podReapStore, error) {
+	var store podReapStore
+	d, err := openPodReapDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return store, nil
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil, nil
-		}
-		return nil, nil, fmt.Errorf("read reap root %s: %w", root, err)
+		return store, fmt.Errorf("open reap root %s: %w", root, err)
 	}
-	for _, pd := range podDirs {
-		if !pd.IsDir() {
-			continue
+	defer func() { _ = d.Close() }() // read only: nothing to lose on close
+	for {
+		batch, err := d.ReadDir(maxPodReapDirEntries)
+		for _, e := range batch {
+			store.readDir(d, e.Name(), log)
 		}
-		dir := filepath.Join(root, pd.Name())
-		entries, err := os.ReadDir(dir)
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		if err != nil {
-			// A single per-pod subdir being unreadable must not take down the
-			// whole enumeration (and thus the daemon): skip it with an alert and
-			// keep reaping the rest. The skipped subdir's records survive on disk
-			// for a later start to retry once the fault clears.
-			log.Warn("startup pod reap: skipping unreadable reap subdir", "dir", dir, "err", err)
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() || filepath.Ext(e.Name()) != ".json" {
-				continue
-			}
-			path := filepath.Join(dir, e.Name())
-			data, err := os.ReadFile(path)
-			if err != nil {
-				// Transient read failure: retain (retry next start), do not
-				// quarantine — deleting a live pod's record fails open.
-				log.Warn("read reap record (retained)", "path", path, "err", err)
-				continue
-			}
-			var rec podProcRecord
-			if err := json.Unmarshal(data, &rec); err != nil || rec.Pgid <= 1 {
-				quarantine = append(quarantine, path)
-				continue
-			}
-			records = append(records, rec)
+			return podReapStore{}, fmt.Errorf("read reap root %s: %w", root, err)
 		}
 	}
-	return records, quarantine, nil
+	slices.SortStableFunc(store.records, func(a, b podProcRecord) int { return strings.Compare(a.PodID, b.PodID) })
+	return store, nil
+}
+
+// readDir adds the records of the pod directory podID in the opened store root.
+// A record's identity is its place in the store: the directory name is the pod
+// id and the file name is the pgid. The content must agree
+// (checkPodReapRecordIdentity), so it never chooses which pod or group the reap
+// acts on.
+//
+// A directory over maxPodReapDirEntries is read up to that many entries, with one
+// Warn, and each of those is judged as in any other directory. The rest is left
+// for a later start: a limit on reading must not end the cleanup of processes the
+// daemon recorded itself.
+//
+// Each of these is refused, which means one Warn that names it, no record added,
+// and nothing removed:
+//   - a directory whose name is not a pod id, that is not a real directory, or
+//     that cannot be read;
+//   - an entry that is not a record. The regular tmp file of an interrupted
+//     write is the exception: it is skipped without a Warn;
+//   - a record that cannot be read (readPodReapRecordFile), which may be a
+//     passing fault over a live pod's record, or that disagrees with its place.
+//
+// An entry that is gone by the time it is opened was removed by its writer, and
+// is no record.
+func (s *podReapStore) readDir(root *os.File, podID string, log *slog.Logger) {
+	dir := filepath.Join(root.Name(), podID)
+	refuseDir := func(err error) {
+		s.refused++
+		log.Warn("startup pod reap: refusing a reap record directory (kept, no record in it is acted on)", "dir", dir, "err", err)
+	}
+	if _, err := image.ParsePodID(podID); err != nil {
+		refuseDir(err)
+		return
+	}
+	// O_DIRECTORY fails on anything else before it is opened, so a FIFO here
+	// cannot block.
+	d, err := openPodReapEntry(root, podID, unix.O_DIRECTORY)
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		refuseDir(err)
+		return
+	}
+	defer func() { _ = d.Close() }() // read only: nothing to lose on close
+	entries, over, err := readPodReapDirEntries(d)
+	if err != nil {
+		refuseDir(err)
+		return
+	}
+	if over {
+		s.overLimit = append(s.overLimit, podID)
+		log.Warn("startup pod reap: a reap record directory holds more entries than the limit (the rest was not read, and is kept)",
+			"pod", podID, "dir", dir, "limit", maxPodReapDirEntries)
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	for _, e := range entries {
+		name := e.Name()
+		path := filepath.Join(dir, name)
+		refuse := func(err error) {
+			s.refused++
+			log.Warn("startup pod reap: refusing a reap record entry (kept, not acted on)", "pod", podID, "path", path, "err", err)
+		}
+		if !isPodReapRecordName(name) {
+			if !e.Type().IsRegular() || !strings.HasSuffix(name, podReapTmpSuffix) {
+				refuse(errors.New("unrecognised entry"))
+			}
+			continue
+		}
+		data, err := readPodReapRecordFile(d, name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			refuse(err)
+			continue
+		}
+		var rec podProcRecord
+		if err := json.Unmarshal(data, &rec); err != nil || rec.Pgid <= 1 {
+			s.quarantine = append(s.quarantine, path)
+			continue
+		}
+		if err := checkPodReapRecordIdentity(rec, podID, name); err != nil {
+			refuse(err)
+			continue
+		}
+		rec.PodID = podID // a record that names no pod is its directory's
+		s.records = append(s.records, rec)
+	}
+}
+
+// mayReapGroup reports whether the startup reap may signal, or AttachPod adopt,
+// the process group a record names: from 2 to maxReapPid, and not the daemon's
+// own. It is asked in addition to the exact-instance check, never instead of it.
+func (r *Runtime) mayReapGroup(pgid int) bool {
+	return pgid > 1 && pgid <= maxReapPid && pgid != r.selfPgid
 }
 
 // startupPodReapDecision computes, from the durable records and a live process
@@ -1125,7 +1241,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 		r.log.Error("startup vm orphan sweep failed; a previous run's guests may still be running", "err", err)
 	}
 
-	records, quarantine, err := r.listPodProcRecords()
+	store, err := readPodReapStore(r.podReapRoot(), r.log)
 	if err != nil {
 		// The reap store ROOT is present but unreadable (a persistent I/O or
 		// permission fault on a best-effort orphan store). Reaping is degraded,
@@ -1151,11 +1267,16 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 		}
 	}
 	r.mu.Unlock()
-	sweepIDs := startupSweepPodIDs(records, adopted)
+	sweepIDs := startupSweepPodIDs(store.records, store.overLimit, adopted)
 
-	records, pinned := r.reapRecordedSurvivors(records)
+	records, pinned := r.reapRecordedSurvivors(store.records)
 	kill, drop, keepWarn := startupPodReapDecision(records, owned, r.procGroup)
 	for _, rec := range kill {
+		if !r.mayReapGroup(rec.Pgid) {
+			r.log.Warn("startup pod reap: refusing to signal a recorded process group that is out of range or the daemon's own (record kept)",
+				"pod", rec.PodID, "container", rec.Container, "pgid", rec.Pgid)
+			continue
+		}
 		// Pre-signal re-probe (shrink TOCTOU): re-verify the exact
 		// (Pid == Pgid && start == recorded) identity immediately before the
 		// signal, so the probe→kill window is one syscall rather than the whole
@@ -1217,7 +1338,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	for _, podID := range sweepIDs {
 		r.sweepPodDescendants(context.Background(), podID, podSweep{bornBefore: r.startedAtNano})
 	}
-	for _, f := range quarantine {
+	for _, f := range store.quarantine {
 		r.log.Warn("removing malformed reap record", "path", f)
 		r.reapStoreMu.Lock()
 		_ = os.Remove(f)
@@ -1268,8 +1389,8 @@ func (r *Runtime) reapRecordedSurvivors(records []podProcRecord) ([]podProcRecor
 	self := os.Getpid()
 	selfSid, selfSidOK := r.procSession(self)
 	why := func(s ReapSurvivor) string {
-		if s.Pid <= 1 || s.Pid == self {
-			return "the pid is the daemon's own or <= 1"
+		if s.Pid <= 1 || s.Pid > maxReapPid || s.Pid == self {
+			return "the pid is the daemon's own or out of range"
 		}
 		start, ok := r.procStart(s.Pid)
 		if !ok || start != s.StartUnixNano {
@@ -1319,7 +1440,7 @@ func (r *Runtime) reapRecordedSurvivors(records []podProcRecord) ([]podProcRecor
 		if len(left) < len(rec.Survivors) && leaderGone(rec, r.procGroup) {
 			left = nil
 			for _, s := range rec.Survivors {
-				if s.Pid <= 1 || s.Pid == self || s.StartUnixNano == 0 {
+				if s.Pid <= 1 || s.Pid > maxReapPid || s.Pid == self || s.StartUnixNano == 0 {
 					continue
 				}
 				if start, ok := r.procStart(s.Pid); ok && start == s.StartUnixNano {

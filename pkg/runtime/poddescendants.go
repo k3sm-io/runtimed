@@ -271,16 +271,24 @@ func (r *Runtime) awaitMembersGone(ctx context.Context, members []podMember, wai
 }
 
 // startupSweepPodIDs is the set of pod ids the startup reap sweeps for
-// descendants: every pod a reap record names that this run did not re-attach.
-func startupSweepPodIDs(records []podProcRecord, adopted map[string]bool) []string {
+// descendants: every pod a reap record names, and every pod whose record
+// directory was not read whole (overLimit), that this run did not re-attach. The
+// sweep is what reaches the processes behind a record that was not read.
+func startupSweepPodIDs(records []podProcRecord, overLimit []string, adopted map[string]bool) []string {
 	seen := make(map[string]bool)
 	var out []string
-	for _, rec := range records {
-		if rec.PodID == "" || adopted[rec.PodID] || seen[rec.PodID] {
-			continue
+	add := func(podID string) {
+		if podID == "" || adopted[podID] || seen[podID] {
+			return
 		}
-		seen[rec.PodID] = true
-		out = append(out, rec.PodID)
+		seen[podID] = true
+		out = append(out, podID)
+	}
+	for _, rec := range records {
+		add(rec.PodID)
+	}
+	for _, podID := range overLimit {
+		add(podID)
 	}
 	return out
 }

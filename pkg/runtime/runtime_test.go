@@ -903,6 +903,11 @@ func testDeps(t *testing.T, d Deps) Deps {
 	if d.ProcStartTime == nil {
 		d.ProcStartTime = func(int) (int64, bool) { return 1, true }
 	}
+	// The daemon's own group is pinned to one no fake process uses: the test
+	// binary's real one could be any number a fixture picks.
+	if d.SelfPgid == 0 {
+		d.SelfPgid = 1
+	}
 	if d.ProcGroup == nil {
 		d.ProcGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
 	}

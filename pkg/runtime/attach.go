@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -198,13 +199,19 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 		return nil, fmt.Errorf("attach pod %s: no sandbox backend: %w: %w", podID, ErrNothingToAttach, err)
 	}
 
-	records, _, err := r.listPodProcRecords()
+	store, err := readPodReapStore(r.podReapRoot(), slog.New(slog.DiscardHandler))
 	if err != nil {
 		return nil, fmt.Errorf("attach pod %s: %w: %w", podID, ErrNothingToAttach, err)
 	}
+	if slices.Contains(store.overLimit, podID) {
+		// A record that was not read may name a running container. Attaching
+		// without it would start a second one beside it, so the reap and its
+		// descendant sweep end the pod's processes instead.
+		return nil, fmt.Errorf("attach pod %s: more than %d reap record entries: %w", podID, maxPodReapDirEntries, ErrNothingToAttach)
+	}
 	var mine []podProcRecord
-	for _, rec := range records {
-		if rec.PodID == podID {
+	for _, rec := range store.records {
+		if rec.PodID == podID && r.mayReapGroup(rec.Pgid) {
 			mine = append(mine, rec)
 		}
 	}
@@ -421,7 +428,7 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 		}
 		proc, err := r.adoptSlot(podCtx, s.rec, s.degraded, s.shim)
 		if err != nil {
-			// Unreachable for a record listPodProcRecords returned (it
+			// Unreachable for a record readPodReapStore returned (it
 			// quarantines pgid <= 1), but a half-adopted pod must not be
 			// installed: cancelling podCtx ends the watches already started.
 			r.mu.Unlock()

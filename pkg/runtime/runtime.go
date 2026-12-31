@@ -556,6 +556,9 @@ type Runtime struct {
 	procCache *supervisor.ProcTableCache
 	// procSession reads a process's session id (Deps.ProcSession).
 	procSession func(pid int) (int, bool)
+	// selfPgid is the daemon's own process group (Deps.SelfPgid), which the
+	// startup reap never signals.
+	selfPgid int
 	// policyProbe asks a process's Seatbelt policy about a path; it is how the
 	// descendant sweep tells a pod's setsid descendants from every other
 	// process (poddescendants.go). Nil turns that sweep off (Deps.PolicyProbe).
@@ -950,6 +953,10 @@ type Deps struct {
 	// startup reap checks before signalling a recorded survivor. Defaults to
 	// supervisor.ProcSessionID.
 	ProcSession func(pid int) (sid int, ok bool)
+	// SelfPgid is the daemon's own process group, which the startup reap never
+	// signals and AttachPod never adopts, whatever a record says. 0 means
+	// getpgrp(2).
+	SelfPgid int
 	// PolicyProbe asks a process's Seatbelt policy whether it allows an
 	// operation on a path, the identity the pod descendant sweep uses to find
 	// a pod's setsid descendants. It defaults to sandbox.ProbePolicy ONLY when
@@ -1255,6 +1262,10 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 	if procSession == nil {
 		procSession = supervisor.ProcSessionID
 	}
+	selfPgid := deps.SelfPgid
+	if selfPgid == 0 {
+		selfPgid = syscall.Getpgrp()
+	}
 	var policyProbe podPolicyProbe = deps.PolicyProbe
 	if policyProbe == nil && deps.Spawner == nil {
 		policyProbe = sandbox.ProbePolicy
@@ -1405,6 +1416,7 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		procTable:      procTable,
 		procCache:      newProcCache(procTable),
 		procSession:    procSession,
+		selfPgid:       selfPgid,
 		killProcess:    killProcess,
 		policyProbe:    policyProbe,
 		startedAtNano:  time.Now().UnixNano(),

@@ -174,9 +174,9 @@ func TestStartupSweepPodIDs(t *testing.T) {
 	records := []podProcRecord{
 		{PodID: "a", Pgid: 1}, {PodID: "b", Pgid: 2}, {PodID: "a", Pgid: 3}, {PodID: ""}, {PodID: "c", Pgid: 4},
 	}
-	got := startupSweepPodIDs(records, map[string]bool{"b": true})
-	if want := []string{"a", "c"}; !slices.Equal(got, want) {
-		t.Errorf("startupSweepPodIDs = %v, want %v (adopted b skipped, a once, empty id dropped)", got, want)
+	got := startupSweepPodIDs(records, []string{"b", "c", "d"}, map[string]bool{"b": true})
+	if want := []string{"a", "c", "d"}; !slices.Equal(got, want) {
+		t.Errorf("startupSweepPodIDs = %v, want %v (adopted b skipped, a and c once, empty id dropped, d over the entry limit)", got, want)
 	}
 }
 
