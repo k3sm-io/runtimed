@@ -240,16 +240,43 @@ func pruneSkipReason(r image.PruneReason) runtimev1.PruneSkipReason {
 // could not enumerate, and the operator can act on that (find the pod dir the
 // message names).
 func imageStatusError(err error) error {
-	if errors.Is(err, image.ErrRootsIncomplete) {
-		return status.Error(codes.FailedPrecondition, err.Error())
+	if errors.Is(err, image.ErrRootsIncomplete) || errors.Is(err, image.ErrOperatorReferencesTooLarge) {
+		return status.Error(codes.FailedPrecondition, imageErrorText(err))
 	}
 	if errors.Is(err, image.ErrFreeSpaceUnknown) {
-		return status.Error(codes.Unavailable, err.Error())
+		return status.Error(codes.Unavailable, imageErrorText(err))
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return status.FromContextError(err).Err()
 	}
-	return status.Error(codes.Internal, fmt.Sprint(err))
+	return status.Error(codes.Internal, imageErrorText(err))
+}
+
+// operatorRecordError pairs a refusal of the operator pin record with the fixed
+// sentence a client reads in its place (clientMessageError): the refusal quotes
+// the record, its field names and the decoder's text. Any other error is
+// returned as it is. Whoever read the record logs the refusal itself:
+// image.Cache.ReclaimUnderPressure, or UntagImage.
+func operatorRecordError(err error) error {
+	switch {
+	case errors.Is(err, image.ErrOperatorReferencesTooLarge):
+		return withClientMessage("the operator image pin record is over its limits; "+
+			"to recover, move it out of the image store, which drops every pin; the daemon log has the cause", err)
+	case errors.Is(err, image.ErrOperatorReferencesUnreadable):
+		return withClientMessage("the operator image pin record cannot be read; the daemon log has the cause", err)
+	}
+	return err
+}
+
+// imageErrorText is the text of an image-store error a client reads: the fixed
+// sentence of one that carries it (clientMessageError, operatorRecordError),
+// the error's own text otherwise.
+func imageErrorText(err error) string {
+	var cm *clientMessageError
+	if errors.As(operatorRecordError(err), &cm) {
+		return cm.message
+	}
+	return err.Error()
 }
 
 // PullImage warms the local store for a reference, through the daemon's OWN
@@ -289,6 +316,10 @@ func (s *imagesService) PullImage(ctx context.Context, req *runtimev1.PullImageR
 	}
 	res, err := s.rt.puller.Pull(ctx, ref, nil, policy, req.GetPolicy())
 	if err != nil {
+		if errors.Is(err, image.ErrPullRefusedDiskPressure) {
+			// The client reads a fixed sentence, so the figures are logged here.
+			s.rt.log.Warn("image pull refused for disk pressure", "root", s.rt.cache.Root(), "err", failureLogText(err))
+		}
 		return nil, pullStatusError(err)
 	}
 	// Nothing names the pulled blobs, so they are reclaimable the moment the
@@ -357,13 +388,55 @@ func (s *imagesService) TagImage(context.Context, *runtimev1.TagImageRequest) (*
 			"`k3sm image tag` tags an image in the cluster registry instead")
 }
 
-// UntagImage is not served, for the reason TagImage is not: user names live in
-// the cluster registry (`k3sm image untag`). The RPC stays on the wire,
-// deprecated, for skew.
-func (s *imagesService) UntagImage(context.Context, *runtimev1.UntagImageRequest) (*runtimev1.UntagImageResponse, error) {
-	return nil, status.Error(codes.Unimplemented,
-		"UntagImage: this node's image store is an internal pull cache; "+
-			"`k3sm image untag` removes a name from the cluster registry instead")
+// UntagImage drops ONE operator pin: the (reference x platform) root an older
+// daemon recorded when an operator pulled or tagged an image by name. No verb
+// adds a pin any more, and names live in the cluster registry (`k3sm image
+// untag` removes one there), so this is only the way to release what is left.
+// It works on a record too large for every other reader (see
+// image.Cache.RemoveOperatorImage) and keeps every other pin.
+//
+// It removes no blob and no index entry: content is reclaimed by the next
+// prune, once nothing else names it. Without a platform it selects the
+// reference's single pin, and removes nothing when there are several. The
+// record holds no manifest digest, so a request that sets one is refused, not
+// carried out unchecked, and the response's removed image is left unset.
+func (s *imagesService) UntagImage(ctx context.Context, req *runtimev1.UntagImageRequest) (*runtimev1.UntagImageResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	ref := req.GetReference()
+	if ref == "" {
+		return nil, status.Error(codes.InvalidArgument, "UntagImage: an image name is required")
+	}
+	if req.GetDigest() != "" {
+		return nil, status.Error(codes.FailedPrecondition,
+			"UntagImage: operator pins are recorded without a manifest digest, so the digest cannot be checked; nothing was removed")
+	}
+	var platform image.Platform // zero: the reference's single pin
+	if p := requestedPlatform(req.GetPlatform()); p != nil {
+		if *p == (image.Platform{}) {
+			// Blank fields are not an unset platform: a removal acts only on
+			// what the request names.
+			return nil, status.Error(codes.InvalidArgument, "UntagImage: the platform is blank; nothing was removed")
+		}
+		platform = *p
+	}
+	removed, err := s.rt.cache.RemoveOperatorImage(ref, platform)
+	if errors.Is(err, image.ErrOperatorImageAmbiguous) {
+		return nil, status.Error(codes.FailedPrecondition,
+			"UntagImage: the image is pinned for more than one platform; name the one to remove; nothing was removed")
+	}
+	if err != nil {
+		s.rt.log.Warn("operator image pin not removed", "root", s.rt.cache.Root(), "err", failureLogText(err))
+		return nil, imageStatusError(withClientMessage(
+			"the operator image pin could not be removed; the daemon log has the cause", err))
+	}
+	if !removed {
+		return nil, status.Error(codes.NotFound, "UntagImage: no operator pin matches the request; nothing was removed")
+	}
+	s.rt.log.Info("removed operator image pin", "reference", image.QuoteBounded(ref, maxReplyMessageBytes),
+		"platform", image.QuoteBounded(platform.String(), maxReplyNameBytes))
+	return &runtimev1.UntagImageResponse{}, nil
 }
 
 // InspectImage reports what the store knows about one image — the `docker
@@ -620,7 +693,14 @@ func pullStatusError(err error) error {
 		// round trip was made, so NOT_FOUND is a fact about this node.
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, image.ErrPullRefusedDiskPressure):
-		return status.Error(codes.ResourceExhausted, err.Error())
+		// The refusal names the store's host path and can wrap why a reclaim
+		// pass refused, so only constant text is published; PullImage logs it.
+		message := image.ErrPullRefusedDiskPressure.Error()
+		if errors.Is(err, image.ErrFreeSpaceUnknown) {
+			message += ": " + image.ErrFreeSpaceUnknown.Error()
+		}
+		return status.Error(codes.ResourceExhausted,
+			imageErrorText(withClientMessage(message+"; the daemon log has the cause", err)))
 	case errors.Is(err, image.ErrSizeOverflow), errors.Is(err, image.ErrDeclaredSizeRejected):
 		// The serving registry's manifest declares sizes that wrap or exceed the
 		// volume's capacity: a verdict on the manifest, not on this node's free
@@ -757,7 +837,7 @@ const maxArtifactStatusBytes = 1024
 
 // artifactStatus renders err bounded and ASCII-quoted for a status message.
 func artifactStatus(c codes.Code, err error) error {
-	return status.Error(c, image.QuoteBounded(err.Error(), maxArtifactStatusBytes))
+	return status.Error(c, image.QuoteBounded(imageErrorText(err), maxArtifactStatusBytes))
 }
 
 // ArtifactView returns the read-only view of the recorded artifact
