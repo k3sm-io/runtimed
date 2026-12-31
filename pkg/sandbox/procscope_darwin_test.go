@@ -20,6 +20,7 @@ package sandbox
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -42,6 +43,24 @@ import (
 // "group <own-pgid> <other-pgid>".
 const scopeHelperEnv = "K3SM_TEST_PROCESS_SCOPE"
 
+// scopeMarker is in the environment of the idle helper, the process the others
+// must not read, and nowhere else. The helper is this test binary: the kernel
+// withholds the environment of a platform binary whatever the profile says.
+const scopeMarker = "K3SM_TEST_SCOPE_MARKER=environment-of-another-instance"
+
+// scopeSleep is the argument of the children a confined helper starts.
+const scopeSleep = "60.5"
+
+// What the idle helper gives a reader without a profile, and one confined in
+// another sandbox instance.
+const (
+	otherOpen   = "info=true procargs2=marker procargs=marker kinfo=true"
+	otherHidden = "info=false procargs2=refused procargs=refused kinfo=false"
+)
+
+// scopeHelperRun is the flag that makes this test binary run only the helper.
+const scopeHelperRun = "-test.run=^TestProcessScopeHelper$"
+
 // procInfoReadable reports whether proc_info(2) returns pid's BSD info.
 func procInfoReadable(pid int) bool {
 	const callPidInfo, flavorTBSDInfo, size = 2, 3, 136 // sizeof(struct proc_bsdinfo)
@@ -58,11 +77,41 @@ func processListable() bool {
 	return errno == 0 && int(n) > 0
 }
 
-// scopeReport is what a confined process can read of pid, one word per route.
-func scopeReport(pid int) string {
-	_, argsErr := unix.SysctlRaw("kern.procargs2", pid)
+// ownReport is what a process can read of pid, one of its own instance, one
+// word per route. args is whether its arguments hold arg.
+func ownReport(pid int, arg string) string {
+	args, _ := unix.SysctlRaw("kern.procargs2", pid)
 	_, kinfoErr := unix.SysctlKinfoProc("kern.proc.pid", pid)
-	return fmt.Sprintf("info=%v args=%v kinfo=%v", procInfoReadable(pid), argsErr == nil, kinfoErr == nil)
+	return fmt.Sprintf("info=%v args=%v kinfo=%v", procInfoReadable(pid), bytes.Contains(args, []byte(arg)), kinfoErr == nil)
+}
+
+// otherReport is what a process can read of pid, the idle helper, one word per
+// route. The argument sysctls, KERN_PROCARGS2 and the older KERN_PROCARGS,
+// answer "refused", "marker" when the bytes hold scopeMarker, or "read".
+func otherReport(pid int) string {
+	route := func(name string) string {
+		raw, err := unix.SysctlRaw(name, pid)
+		switch {
+		case err != nil:
+			return "refused"
+		case bytes.Contains(raw, []byte(scopeMarker)):
+			return "marker"
+		default:
+			return "read"
+		}
+	}
+	_, kinfoErr := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	return fmt.Sprintf("info=%v procargs2=%s procargs=%s kinfo=%v",
+		procInfoReadable(pid), route("kern.procargs2"), route("kern.procargs"), kinfoErr == nil)
+}
+
+// requireOpen fails unless an unconfined read of the idle helper shows its
+// marker by every route: without that, a refusal proves nothing.
+func requireOpen(t *testing.T, when string, pid int) {
+	t.Helper()
+	if got := otherReport(pid); got != otherOpen {
+		t.Fatalf("control %s the probe: a read without a profile reports %q, want %q", when, got, otherOpen)
+	}
 }
 
 // TestProcessScopeHelper is the confined process of the two tests below, which
@@ -84,8 +133,8 @@ func TestProcessScopeHelper(t *testing.T) {
 		fmt.Println("READY")
 		_, _ = io.Copy(io.Discard, os.Stdin) // until the test ends
 	case "probe":
-		child := exec.Command("/bin/sleep", "60")
-		left := exec.Command("/bin/sleep", "60")
+		child := exec.Command("/bin/sleep", scopeSleep)
+		left := exec.Command("/bin/sleep", scopeSleep)
 		left.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		for _, c := range []*exec.Cmd{child, left} {
 			if err := c.Start(); err != nil {
@@ -110,14 +159,22 @@ func TestProcessScopeHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		fmt.Println("self", scopeReport(os.Getpid()))
-		fmt.Println("child", scopeReport(child.Process.Pid))
-		fmt.Println("setsid-child", scopeReport(left.Process.Pid))
-		fmt.Println("orphan", scopeReport(orphan))
-		fmt.Println("other", scopeReport(num(1)))
+		fmt.Println("self", ownReport(os.Getpid(), scopeHelperRun))
+		fmt.Println("child", ownReport(child.Process.Pid, scopeSleep))
+		fmt.Println("setsid-child", ownReport(left.Process.Pid, scopeSleep))
+		fmt.Println("orphan", ownReport(orphan, "( read x )"))
+		fmt.Println("other", otherReport(num(1)))
 		_, allErr := unix.SysctlKinfoProcSlice("kern.proc.all")
 		fmt.Printf("table pids=%v kinfo=%v\n", processListable(), allErr == nil)
 	case "group":
+		child := exec.Command("/bin/sleep", scopeSleep)
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
+		fmt.Println("self", ownReport(os.Getpid(), scopeHelperRun))
+		fmt.Println("child", ownReport(child.Process.Pid, scopeSleep))
+		fmt.Println("other", otherReport(num(2)))
 		own, ownErr := unix.SysctlKinfoProcSlice("kern.proc.pgrp", num(1))
 		_, otherErr := unix.SysctlKinfoProcSlice("kern.proc.pgrp", num(2))
 		self := false
@@ -162,10 +219,12 @@ func scopeProfile(t *testing.T) (profile, self, workDir string) {
 	return profile, self, workDir
 }
 
-// startIdle starts a confined idle helper and returns its pid once it is up.
+// startIdle starts a confined idle helper with scopeMarker in its environment
+// and returns its pid once it is up.
 func startIdle(t *testing.T, sb, self string) int {
 	t.Helper()
-	c := scopeHelper(exec.Command("/usr/bin/sandbox-exec", "-f", sb, self, "-test.run=^TestProcessScopeHelper$"), "idle")
+	c := scopeHelper(exec.Command("/usr/bin/sandbox-exec", "-f", sb, self, scopeHelperRun), "idle")
+	c.Env = append(c.Env, scopeMarker)
 	if _, err := c.StdinPipe(); err != nil { // held open: the helper idles on it
 		t.Fatal(err)
 	}
@@ -185,9 +244,15 @@ func startIdle(t *testing.T, sb, self string) int {
 
 // TestProcessInfoStaysInTheSandboxInstance pins the native profile's
 // process-information scope by effect. Two processes confine themselves with
-// the same profile text. One reads its own state, its child's, that of a child
-// that called setsid(2) and that of a descendant orphaned to launchd, and
-// nothing of the other or of a process table.
+// the same profile text, so they are two sandbox instances. One reads its own
+// state and arguments, its child's, those of a child that called setsid(2) and
+// those of a descendant orphaned to launchd. Of the other it reads nothing, its
+// environment included, by either argument sysctl, and it reads no process
+// table.
+//
+// It applies a real profile with sandbox-exec and needs no root. A caller that
+// is already sandboxed, such as a build pod, may not apply one, so there the
+// test fails and only a run on an unconfined Mac decides it. It does not skip.
 func TestProcessInfoStaysInTheSandboxInstance(t *testing.T) {
 	profile, self, workDir := scopeProfile(t)
 	sb := filepath.Join(workDir, "pod.sb")
@@ -195,21 +260,20 @@ func TestProcessInfoStaysInTheSandboxInstance(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := startIdle(t, sb, self)
-	if got, want := scopeReport(other), "info=true args=true kinfo=true"; got != want {
-		t.Fatalf("control: the probe without a profile reports %q, want %q", got, want)
-	}
-	cmd := scopeHelper(exec.Command("/usr/bin/sandbox-exec", "-f", sb, self, "-test.run=^TestProcessScopeHelper$"),
+	requireOpen(t, "before", other)
+	cmd := scopeHelper(exec.Command("/usr/bin/sandbox-exec", "-f", sb, self, scopeHelperRun),
 		"probe "+strconv.Itoa(other))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("probe: %v\n%s", err, out)
 	}
+	requireOpen(t, "after", other)
 	for _, want := range []string{
 		"self info=true args=true kinfo=true",
 		"child info=true args=true kinfo=true",
 		"setsid-child info=true args=true kinfo=true",
 		"orphan info=true args=true kinfo=true",
-		"other info=false args=false kinfo=false",
+		"other " + otherHidden,
 		"table pids=false kinfo=false",
 		"DONE",
 	} {
@@ -221,7 +285,13 @@ func TestProcessInfoStaysInTheSandboxInstance(t *testing.T) {
 
 // TestShimListsOnlyItsOwnGroup pins the resident shim's one process-table
 // grant by effect: under the shim profile filled in for its own group, a group
-// leader lists that group and no other.
+// leader lists that group and no other. The grant opens nothing else: the leader
+// reads its own arguments and its child's, and nothing of a process under the
+// pod profile, which is another sandbox instance.
+//
+// It applies a real profile with sandbox-exec and needs no root. A caller that
+// is already sandboxed, such as a build pod, may not apply one, so there the
+// test fails and only a run on an unconfined Mac decides it. It does not skip.
 func TestShimListsOnlyItsOwnGroup(t *testing.T) {
 	profile, self, workDir := scopeProfile(t)
 	podSB, shimSB := filepath.Join(workDir, "pod.sb"), filepath.Join(workDir, "shim.sb")
@@ -229,6 +299,7 @@ func TestShimListsOnlyItsOwnGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := startIdle(t, podSB, self) // a session leader, so its pid is its group
+	requireOpen(t, "before", other)
 	shim, err := ShimProfile(profile, ShimGrant{Dir: filepath.Join(ShimRoot(workDir), "0a1b2c3d")})
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +307,7 @@ func TestShimListsOnlyItsOwnGroup(t *testing.T) {
 	// The shell is the group leader and stays the same process through both
 	// execs, so its pid is the group the profile must name.
 	cmd := scopeHelper(exec.Command("/bin/bash", "-c",
-		`echo $$; read go; export `+scopeHelperEnv+`="group $$ $2"; exec /usr/bin/sandbox-exec -f "$0" "$1" "-test.run=^TestProcessScopeHelper$"`,
+		`echo $$; read go; export `+scopeHelperEnv+`="group $$ $2"; exec /usr/bin/sandbox-exec -f "$0" "$1" "`+scopeHelperRun+`"`,
 		shimSB, self, strconv.Itoa(other)), "idle")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -264,7 +335,16 @@ func TestShimListsOnlyItsOwnGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "group own=true self=true other=false\n"; !strings.Contains(string(out), want) {
-		t.Errorf("under the shim profile: %q, want %q", out, want)
+	requireOpen(t, "after", other)
+	for _, want := range []string{
+		"self info=true args=true kinfo=true",
+		"child info=true args=true kinfo=true",
+		"other " + otherHidden,
+		"group own=true self=true other=false",
+		"DONE",
+	} {
+		if !strings.Contains(string(out), want+"\n") {
+			t.Errorf("under the shim profile the leader did not report %q:\n%s", want, out)
+		}
 	}
 }
