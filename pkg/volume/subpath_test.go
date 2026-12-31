@@ -98,6 +98,9 @@ func TestNativeSubPathLinksTheSubdirectory(t *testing.T) {
 		{name: "dot-dot", subPath: "../two", wantErr: []error{ErrInvalid}},
 		{name: "dot-dot that stays inside", subPath: "jobs/../x", wantErr: []error{ErrInvalid}},
 		{name: "absolute", subPath: "/jobs", wantErr: []error{ErrInvalid}},
+		{name: "line break", subPath: "jobs\nx", wantErr: []error{ErrInvalid}},
+		{name: "zero-width space", subPath: "jobs\u200bx", wantErr: []error{ErrInvalid}},
+		{name: "not UTF-8", subPath: "jobs\xff", wantErr: []error{ErrInvalid}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -253,6 +256,184 @@ func TestPlanGrantDirs(t *testing.T) {
 				if !slices.Equal(bd.GrantDirs, dirs) || !slices.Equal(bd.GrantFiles, files) {
 					t.Errorf("volume %s grants dirs %q, files %q; want dirs %q, files %q", bd.VolumeName, bd.GrantDirs, bd.GrantFiles, dirs, files)
 				}
+			}
+		})
+	}
+}
+
+// TestSubPathSpelling pins that a subPath the filesystem resolves to an entry of
+// another spelling is refused: the profile would name a path that is not there.
+func TestSubPathSpelling(t *testing.T) {
+	for _, tc := range []struct {
+		name, onDisk, asked string
+		file                bool
+	}{
+		{"letter case", "Jobs", "jobs", false},
+		{"letter case of a file", "App.conf", "app.conf", true},
+		{"composed on disk", "donn\u00e9es", "donne\u0301es", false},
+		{"decomposed on disk", "donne\u0301es", "donn\u00e9es", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !sameName(t, tc.onDisk, tc.asked) {
+				t.Skipf("the test filesystem keeps %+q and %+q apart", tc.onDisk, tc.asked)
+			}
+			root := t.TempDir()
+			class := testClass(root)
+			claim := filepath.Join(class.BasePath, "prod", "one")
+			mustMkdirAll(t, claim)
+			if tc.file {
+				mustWriteFile(t, filepath.Join(claim, tc.onDisk))
+			} else {
+				mustMkdirAll(t, filepath.Join(claim, tc.onDisk))
+			}
+			b := NewBinder(class, image.ByteCopier{}, nil, nil)
+			for _, sub := range []string{tc.onDisk, tc.asked} {
+				_, err := b.Bind(context.Background(), claimsBox(claimMount{"one", "/data", sub}), filepath.Join(root, "rootfs"))
+				if sub == tc.onDisk {
+					if err != nil {
+						t.Errorf("Bind with the spelling on disk: %v", err)
+					}
+					continue
+				}
+				if !errors.Is(err, ErrSubPathSpelling) || !errors.Is(err, ErrInvalid) {
+					t.Errorf("Bind = %v, want ErrSubPathSpelling and ErrInvalid", err)
+				}
+			}
+		})
+	}
+}
+
+// TestReadOnlySubPathIsNotCreated pins that a read-only claim or mount makes no
+// directory in the claim, whatever the order of the containers.
+func TestReadOnlySubPathIsNotCreated(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		claimReadOnly bool
+		mountReadOnly []bool // one container for each
+		created       bool
+	}{
+		{"read-only claim", true, []bool{false}, false},
+		{"read-only mount", false, []bool{true}, false},
+		{"read-only mount before a writable one", false, []bool{true, false}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			class := testClass(root)
+			var mounts []claimMount
+			for range tc.mountReadOnly {
+				mounts = append(mounts, claimMount{"one", "/data", "jobs/x"})
+			}
+			box := claimsBox(mounts...)
+			box.Volumes[0].PersistentVolumeClaim.ReadOnly = tc.claimReadOnly
+			for i, ro := range tc.mountReadOnly {
+				box.Containers[i].VolumeMounts[0].ReadOnly = ro
+			}
+			_, err := NewBinder(class, image.ByteCopier{}, nil, nil).Bind(context.Background(), box, filepath.Join(root, "rootfs"))
+			_, statErr := os.Lstat(filepath.Join(class.BasePath, "prod", "one", "jobs"))
+			if tc.created {
+				if err != nil || statErr != nil {
+					t.Errorf("Bind = %v, subdirectory: %v; want it created", err, statErr)
+				}
+				return
+			}
+			if !errors.Is(err, ErrSubPathMissing) || !errors.Is(err, ErrInvalid) {
+				t.Errorf("Bind = %v, want ErrSubPathMissing and ErrInvalid", err)
+			}
+			if !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("the refused bind left the subdirectory (%v)", statErr)
+			}
+		})
+	}
+}
+
+// TestCheckMounts pins the check of a later start: what another pod on the claim
+// did to the subPath since the create is refused, and nothing is created.
+func TestCheckMounts(t *testing.T) {
+	remove := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		file bool // the subPath is a file when the pod is created
+		// whole adds a mount of the whole claim, so either kind is granted.
+		whole  bool
+		change func(t *testing.T, path, outside string)
+		want   error
+	}{
+		{name: "unchanged directory", change: func(*testing.T, string, string) {}},
+		{name: "file replaced by rename", file: true, change: func(t *testing.T, path, _ string) {
+			mustWriteFile(t, path+".next")
+			if err := os.Rename(path+".next", path); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "directory replaced by a link", want: ErrSubPathNotPlain, change: func(t *testing.T, path, outside string) {
+			remove(t, path)
+			mustSymlink(t, outside, path)
+		}},
+		{name: "parent replaced by a link", want: ErrSubPathNotPlain, change: func(t *testing.T, path, outside string) {
+			remove(t, path)
+			remove(t, filepath.Dir(path))
+			mustMkdirAll(t, filepath.Join(outside, filepath.Base(path)))
+			mustSymlink(t, outside, filepath.Dir(path))
+		}},
+		{name: "file replaced by a link", file: true, want: ErrSubPathNotPlain, change: func(t *testing.T, path, outside string) {
+			remove(t, path)
+			mustWriteFile(t, filepath.Join(outside, "f"))
+			mustSymlink(t, filepath.Join(outside, "f"), path)
+		}},
+		{name: "removed", want: ErrSubPathMissing, change: func(t *testing.T, path, _ string) { remove(t, path) }},
+		{name: "directory replaced by a file", want: ErrSubPathChanged, change: func(t *testing.T, path, _ string) {
+			remove(t, path)
+			mustWriteFile(t, path)
+		}},
+		{name: "file replaced by a directory", file: true, want: ErrSubPathChanged, change: func(t *testing.T, path, _ string) {
+			remove(t, path)
+			mustMkdirAll(t, path)
+		}},
+		{name: "directory replaced by a file, whole claim granted", whole: true, change: func(t *testing.T, path, _ string) {
+			remove(t, path)
+			mustWriteFile(t, path)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			class := testClass(root)
+			claim, outside := filepath.Join(class.BasePath, "prod", "one"), filepath.Join(root, "outside")
+			path := filepath.Join(claim, "jobs", "x")
+			mustMkdirAll(t, filepath.Dir(path))
+			mustMkdirAll(t, outside)
+			if tc.file {
+				mustWriteFile(t, path)
+			}
+			mounts := []claimMount{{"one", "/jobs", "jobs/x"}}
+			if tc.whole {
+				mounts = append(mounts, claimMount{"one", "/claim", ""})
+			}
+			box := claimsBox(mounts...)
+			bindings, err := NewBinder(class, image.ByteCopier{}, nil, nil).Bind(context.Background(), box, filepath.Join(root, "rootfs"))
+			if err != nil {
+				t.Fatalf("Bind: %v", err)
+			}
+			tc.change(t, path, outside)
+			before := snapshot(t, root)
+
+			err = CheckMounts(bindings, box.GetContainers()[0])
+			if tc.want == nil {
+				if err != nil {
+					t.Errorf("CheckMounts = %v, want nil", err)
+				}
+			} else if !errors.Is(err, tc.want) || !errors.Is(err, ErrInvalid) {
+				t.Errorf("CheckMounts = %v, want %v and ErrInvalid", err, tc.want)
+			}
+			if err != nil && strings.Contains(err.Error(), root) {
+				t.Errorf("the refusal names a host path: %v", err)
+			}
+			if after := snapshot(t, root); after != before {
+				t.Errorf("the check changed the disk:\nbefore:\n%safter:\n%s", before, after)
 			}
 		})
 	}

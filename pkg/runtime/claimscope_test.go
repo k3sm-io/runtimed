@@ -61,7 +61,7 @@ func TestClaimSubPathProfileScope(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			profile, err := rt.boxProfile(box)
+			profile, _, err := rt.boxProfile(box)
 			if err != nil {
 				t.Fatalf("boxProfile: %v", err)
 			}
@@ -124,7 +124,7 @@ func TestClaimSubPathFileProfileScope(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			profile, err := rt.boxProfile(box)
+			profile, _, err := rt.boxProfile(box)
 			if err != nil {
 				t.Fatalf("boxProfile: %v", err)
 			}
@@ -158,7 +158,7 @@ func TestClaimSubPathFileProfileScope(t *testing.T) {
 			if err := os.Rename(next, file); err != nil {
 				t.Fatal(err)
 			}
-			again, err := rt.boxProfile(box)
+			again, _, err := rt.boxProfile(box)
 			if err != nil {
 				t.Fatalf("boxProfile after the rename: %v", err)
 			}

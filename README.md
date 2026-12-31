@@ -76,15 +76,25 @@ never talks to the control plane directly.
   later containers mount read-only leaves it writable. Ephemeral containers are added after the
   profile is built and are not counted; they run under whatever the Pod's profile already says.
   A PersistentVolumeClaim mounted with a `subPath` shows that subdirectory or regular file of the
-  claim at the mount path; a missing one is created as a directory. When every mount of the claim in
+  claim at the mount path; a missing one is created as a directory, or refused when the claim or the
+  mount is read-only. When every mount of the claim in
   the Pod has a `subPath`, the sandbox profile grants only those subPaths. The grant is per Pod, so
   each container can still reach what the other containers mount. Use separate claims and separate
   Pods to keep data apart.
   Limitation: a `subPath` that crosses a symlink in the claim is refused, even when the symlink stays
-  inside the claim.
+  inside the claim. So is one with a character that is not printable, or one that differs from the
+  name on disk in letter case or Unicode form.
   Limitation: a single-file `subPath` is granted by path, so the Pod can write the file in place but
   cannot replace it by rename; if a writer outside the Pod replaces it, the Pod's next open gets the
   new file, unlike a kubelet bind mount.
+  Pods that share one claim are one trust domain. A `subPath` is checked when the Pod is created and
+  at every container start and re-attach, but a Pod with write access to the claim can still change
+  what another Pod's `subPath` names between those checks.
+  Upgrade: earlier versions showed the root of the claim at `<mountPath>/<subPath>`. Nothing is moved
+  automatically. What a Pod wrote below `<mountPath>/<subPath>` is in the root of the claim, not in
+  the subdirectory: move it there by hand. What it wrote elsewhere below `<mountPath>` is in the
+  Pod's own directory, not in the claim. A Pod whose directory holds such files is not created again:
+  copy out what you need, then delete the Pod, which deletes its directory.
 - **`runtime`**: the in-process runtime server that implements the `apis` runtime gRPC contract.
   It wires together `image`, `sandbox`, and `supervisor` behind the Pod-level API a caller
   actually talks to.

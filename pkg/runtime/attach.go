@@ -32,6 +32,7 @@ import (
 	"k3sm.io/runtimed/pkg/mount"
 	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
+	"k3sm.io/runtimed/pkg/volume"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 	shimv1 "k3sm.io/apis/shim/v1"
@@ -244,7 +245,7 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 	// volumes changed, a record predates the digest) the whole pod is refused:
 	// one container restarting under a profile its siblings do not run under is
 	// a confinement split nothing would ever report.
-	profile, err := r.boxProfile(box)
+	profile, bindings, err := r.boxProfile(box)
 	if err != nil {
 		return nil, fmt.Errorf("attach pod %s: compile the sandbox profile: %w: %w", podID, ErrNothingToAttach, err)
 	}
@@ -264,6 +265,15 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 		r.log.Warn("attach: sandbox profile drift; the pod will be created afresh",
 			"pod", podID, "container", c.GetName(), "recorded", rec.ProfileSHA256, "compiled", digest)
 		return nil, fmt.Errorf("attach pod %s container %s: sandbox profile drift: %w", podID, c.GetName(), ErrNothingToAttach)
+	}
+	// The claim subPaths, as a start checks them. The digest cannot tell: the
+	// profile names them by path, whatever is there now.
+	for _, c := range attachableContainers(box) {
+		if err := volume.CheckMounts(bindings, c); err != nil {
+			r.log.Warn("attach: a claim subPath changed; the pod will be created afresh",
+				"pod", podID, "container", c.GetName(), "err", err)
+			return nil, fmt.Errorf("attach pod %s container %s: check claim subPaths: %w: %w", podID, c.GetName(), ErrNothingToAttach, err)
+		}
 	}
 
 	// Reconnect to every adopted container's shim BEFORE anything is
@@ -380,6 +390,7 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 		adopted:    true,
 		attachedAt: attachedAt,
 		shimDirs:   shimDirs,
+		claims:     bindings,
 	}
 	if lostReason != "" {
 		noteLogStreamLostLocked(p, lostReason, attachedAt)
@@ -547,31 +558,36 @@ func attachableContainers(box *runtimev1.PodBox) []*runtimev1.Container {
 // read/write scope and the image volumes' links for their view grants
 // (linkedImageViews) and volume.PlanExposures for the exposure leaves, then
 // compileProfile — the derivation createPod feeds from
-// Materialize and Bind. Nothing is rendered, bound or created.
-func (r *Runtime) boxProfile(box *runtimev1.PodBox) (string, error) {
+// Materialize and Bind. Nothing is rendered, bound or created. It also returns
+// the claim bindings the profile grants.
+func (r *Runtime) boxProfile(box *runtimev1.PodBox) (string, []volume.Binding, error) {
 	rootfs, err := r.rootfsPath(box)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var roScope mount.ReadOnlyScope
 	if len(box.GetVolumes()) > 0 {
 		if roScope, err = mount.ScopeFor(box, rootfs); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	bindings, err := r.binder.Inspect(box)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	views, err := r.linkedImageViews(box, rootfs)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	exposes, err := r.exposePaths(box)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return r.compileProfile(box, rootfs, box.GetPodIp(), roScope, claimScope(bindings), views, exposes)
+	profile, err := r.compileProfile(box, rootfs, box.GetPodIp(), roScope, claimScope(bindings), views, exposes)
+	if err != nil {
+		return "", nil, err
+	}
+	return profile, bindings, nil
 }
 
 // isSidecarSpec reports whether an init-list container is a native sidecar

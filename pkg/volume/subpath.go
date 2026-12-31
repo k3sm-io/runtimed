@@ -19,10 +19,14 @@ package volume
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
@@ -35,6 +39,33 @@ import (
 // or anything else that is not a directory, or ends at something other than a
 // directory or a regular file. An error that wraps it also wraps ErrInvalid.
 var ErrSubPathNotPlain = errors.New("subPath does not lead through plain directories in the claim")
+
+// ErrSubPathMissing reports that a claim mount's subPath is not in the claim and
+// may not be created: the claim or the mount is read-only, or a container is
+// starting in a pod that exists. An error that wraps it also wraps ErrInvalid.
+var ErrSubPathMissing = errors.New("subPath does not exist in the claim; only a writable mount creates it, when the pod is created")
+
+// ErrSubPathSpelling reports that a claim mount's subPath reaches an entry of the
+// claim whose name differs from it in case or Unicode form. An error that wraps
+// it also wraps ErrInvalid.
+var ErrSubPathSpelling = errors.New("subPath differs from the name in the claim in letter case or Unicode form")
+
+// ErrSubPathChanged reports that a claim mount's subPath was a file when the pod
+// was created and is now a directory, or the reverse. An error that wraps it
+// also wraps ErrInvalid.
+var ErrSubPathChanged = errors.New("subPath changed between a file and a directory since the pod was created")
+
+// checkSubPathPrintable refuses (ErrInvalid) a subPath with a character a
+// profile would not carry as written: one that is not printable, or bytes that
+// are not UTF-8. The profile quotes paths with %q, which escapes exactly those,
+// and the escapes are Go's, not the profile language's.
+func checkSubPathPrintable(m *runtimev1.VolumeMount) error {
+	notPrintable := func(r rune) bool { return !strconv.IsPrint(r) }
+	if sp := m.GetSubPath(); !utf8.ValidString(sp) || strings.ContainsFunc(sp, notPrintable) {
+		return fmt.Errorf("%w: volume %q: subPath %q must contain only printable characters", ErrInvalid, m.GetName(), sp)
+	}
+	return nil
+}
 
 // claimSubPath returns the part of its claim that m selects, clean and
 // relative, or "" for the whole claim. A subPath that is absolute or has a ".."
@@ -170,78 +201,164 @@ func isRegularAt(dirfd int, name string) (bool, error) {
 	return uint32(st.Mode)&unix.S_IFMT == unix.S_IFREG, nil
 }
 
+// CheckMounts checks again, for a container about to start, or to be adopted,
+// what Bind checked when the pod was created: that each claim subPath c mounts is
+// still a path of plain directories, spelled as in the claim, and still the kind
+// (file or directory) that bindings grant. It creates and changes nothing.
+//
+// The mount is a link by name, and a kubelet bind mount is not: another pod that
+// may write the claim can put a symlink in the subPath's place, and this pod's
+// writes then go to whatever its own profile allows at the link's target. The
+// check finds such a change at a start. It does not prevent one made later.
+func CheckMounts(bindings []Binding, c *runtimev1.Container) error {
+	for _, m := range c.GetVolumeMounts() {
+		for _, bd := range bindings {
+			if bd.VolumeName != m.GetName() {
+				continue
+			}
+			sub, err := claimSubPath(m)
+			if err != nil {
+				return err
+			}
+			if sub == "" {
+				continue
+			}
+			file, err := ensureSubPath(bd.DataDir, sub, false)
+			if err != nil {
+				return fmt.Errorf("volume %q: %w", m.GetName(), err)
+			}
+			// Neither list names it when the whole claim is granted: then
+			// either kind is covered.
+			path := filepath.Join(bd.DataDir, sub)
+			if (file && slices.Contains(bd.GrantDirs, path)) || (!file && slices.Contains(bd.GrantFiles, path)) {
+				return fmt.Errorf("%w: %w: volume %q: subPath %q", ErrInvalid, ErrSubPathChanged, m.GetName(), sub)
+			}
+		}
+	}
+	return nil
+}
+
 // ensureSubPath makes sure sub, a clean relative path, is a directory or a
-// regular file of the claim at dataDir. A regular file is accepted as the last
-// component only, and is left as it is. Missing components, the last included,
-// are created as directories with the claim directory's owner, group and
-// permission bits, as the kubelet does.
+// regular file of the claim at dataDir, and reports whether it is a file. A
+// regular file is accepted as the last component only, and is left as it is.
+//
+// With create set, missing components, the last included, are created as
+// directories with the claim directory's owner, group and permission bits, as
+// the kubelet does. Without it a missing component is ErrSubPathMissing.
 //
 // What is in a claim was written by pods, so the path is walked one descriptor
 // at a time and no link in it is followed. A component that is a link is refused
 // (ErrSubPathNotPlain) wherever it points, inside the claim too: the profile
 // names the subPath by path, and the kernel judges an access by the path a
-// link resolves to, so only a path without links is the one the profile grants. Another pod on the claim may still replace a component afterwards.
-// That redirects the link, not the grant: the pod is judged by what its own
-// profile allows at the new target.
+// link resolves to, so only a path without links is the one the profile grants.
+// For the same reason each component must be spelled as its entry is on disk
+// (ErrSubPathSpelling): the default APFS volume opens other spellings too.
+//
+// Another pod on the claim may still replace a component afterwards. That
+// redirects the link, not the grant: the pod is judged by what its own profile
+// allows at the new target. CheckMounts looks again at each start.
 //
 // Errors name paths relative to the claim, never dataDir.
-func ensureSubPath(dataDir, sub string) error {
+func ensureSubPath(dataDir, sub string, create bool) (file bool, err error) {
 	dir, err := unix.Open(dataDir, pathsafe.DirFlags, 0)
 	if err != nil {
-		return fmt.Errorf("open the claim directory: %w", err)
+		return false, fmt.Errorf("open the claim directory: %w", err)
 	}
 	defer func() { unix.Close(dir) }()
 	var claim unix.Stat_t
 	if err := unix.Fstat(dir, &claim); err != nil {
-		return fmt.Errorf("inspect the claim directory: %w", err)
+		return false, fmt.Errorf("inspect the claim directory: %w", err)
 	}
 	names := strings.Split(sub, string(filepath.Separator))
 	for i, name := range names {
-		next, err := openOrCreateDir(dir, name, &claim)
-		if err != nil {
-			if errors.Is(err, pathsafe.ErrSymlinkedPath) {
-				if i == len(names)-1 {
-					file, statErr := isRegularAt(dir, name)
-					if statErr != nil {
-						return fmt.Errorf("subPath %q: %w", sub, statErr)
-					}
-					if file {
-						return nil
-					}
+		next, created, err := openOrCreateDir(dir, name, &claim, create)
+		switch {
+		case errors.Is(err, pathsafe.ErrSymlinkedPath):
+			regular := false
+			if i == len(names)-1 {
+				var statErr error
+				if regular, statErr = isRegularAt(dir, name); statErr != nil {
+					return false, fmt.Errorf("subPath %q: %w", sub, statErr)
 				}
-				return fmt.Errorf("%w: %w: subPath %q: %w", ErrInvalid, ErrSubPathNotPlain, sub, err)
 			}
-			return fmt.Errorf("subPath %q: %w", sub, err)
+			if !regular {
+				return false, fmt.Errorf("%w: %w: subPath %q: %w", ErrInvalid, ErrSubPathNotPlain, sub, err)
+			}
+			return true, checkEntryName(dir, name, sub)
+		case !create && errors.Is(err, fs.ErrNotExist):
+			return false, fmt.Errorf("%w: %w: subPath %q", ErrInvalid, ErrSubPathMissing, sub)
+		case err != nil:
+			return false, fmt.Errorf("subPath %q: %w", sub, err)
+		}
+		if !created {
+			if err := checkEntryName(dir, name, sub); err != nil {
+				unix.Close(next)
+				return false, err
+			}
 		}
 		unix.Close(dir)
 		dir = next
 	}
-	return nil
+	return false, nil
+}
+
+// checkEntryName returns ErrSubPathSpelling unless the open directory dirfd has
+// an entry whose name is name, byte for byte. The caller has just opened name
+// there, so an entry with another name is what the filesystem took it for.
+func checkEntryName(dirfd int, name, sub string) error {
+	d, err := openForListing(dirfd)
+	if err != nil {
+		return fmt.Errorf("list the claim for subPath %q: %w", sub, err)
+	}
+	defer d.Close()
+	for {
+		names, err := d.Readdirnames(256)
+		if slices.Contains(names, name) {
+			return nil
+		}
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("%w: %w: subPath %q", ErrInvalid, ErrSubPathSpelling, sub)
+		}
+		if err != nil {
+			return fmt.Errorf("list the claim for subPath %q: %w", sub, err)
+		}
+	}
+}
+
+// openForListing opens the directory dirfd again, so that listing it moves no
+// offset of the caller's descriptor. The caller closes the result.
+func openForListing(dirfd int) (*os.File, error) {
+	fd, err := unix.Openat(dirfd, ".", pathsafe.DirFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "."), nil
 }
 
 // openOrCreateDir opens the directory name in the open directory parent without
-// following a link. A missing one is created with the owner, group and
-// permission bits of claim; one that exists is left as it is.
-func openOrCreateDir(parent int, name string, claim *unix.Stat_t) (int, error) {
-	fd, err := pathsafe.OpenDirFrom(parent, ".", name, false, 0)
-	if !errors.Is(err, fs.ErrNotExist) {
-		return fd, err
+// following a link, and reports whether it created it. With create set, a
+// missing one is created with the owner, group and permission bits of claim;
+// one that exists is left as it is.
+func openOrCreateDir(parent int, name string, claim *unix.Stat_t, create bool) (fd int, created bool, err error) {
+	fd, err = pathsafe.OpenDirFrom(parent, ".", name, false, 0)
+	if !create || !errors.Is(err, fs.ErrNotExist) {
+		return fd, false, err
 	}
 	perm := uint32(claim.Mode) & 0o777
 	mkErr := unix.Mkdirat(parent, name, perm)
 	if mkErr != nil && !errors.Is(mkErr, unix.EEXIST) {
-		return -1, fmt.Errorf("create %s: %w", name, mkErr)
+		return -1, false, fmt.Errorf("create %s: %w", name, mkErr)
 	}
 	fd, err = pathsafe.OpenDirFrom(parent, ".", name, false, 0)
 	if err != nil || mkErr != nil {
-		return fd, err // mkErr is EEXIST: another pod's create made it first
+		return fd, false, err // mkErr is EEXIST: another pod's create made it first
 	}
 	if err := matchClaim(fd, perm, claim); err != nil {
 		unix.Close(fd)
 		_ = unix.Unlinkat(parent, name, unix.AT_REMOVEDIR) // best effort: the error returned is the cause
-		return -1, fmt.Errorf("give %s the claim's owner and mode: %w", name, err)
+		return -1, false, fmt.Errorf("give %s the claim's owner and mode: %w", name, err)
 	}
-	return fd, nil
+	return fd, true, nil
 }
 
 // matchClaim gives the new directory fd the owner and group of claim, when they

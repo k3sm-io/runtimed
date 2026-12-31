@@ -32,7 +32,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
+	"k3sm.io/runtimed/pkg/volume"
+
+	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
 // ErrPodCreateInFlight is returned (wrapped, gRPC code Aborted) by CreatePod
@@ -170,6 +174,60 @@ func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
 			"reason", notPodsReason, "members", loggedMembers(g.notPods), "memberCount", len(g.notPods), "recordDir", dir)
 	}
 	return nil
+}
+
+// oldClaimLayoutError is CreatePod's refusal of a pod whose kept rootfs holds
+// files at the mount path of a claim subPath (volume.ErrOldSubPathLayout). It
+// carries the pod id and a fixed text; the mount path is in the daemon log. The
+// code is FailedPrecondition: a retry cannot succeed until the pod is deleted,
+// which removes the rootfs.
+type oldClaimLayoutError struct{ podID string }
+
+func (e *oldClaimLayoutError) Error() string {
+	return fmt.Sprintf("create pod %s: %v, left there by an earlier run of the pod; copy out what is needed, then delete the pod, which deletes them",
+		e.podID, volume.ErrOldSubPathLayout)
+}
+
+func (e *oldClaimLayoutError) Unwrap() error { return volume.ErrOldSubPathLayout }
+
+// GRPCStatus is the status the gRPC server sends for this error.
+func (e *oldClaimLayoutError) GRPCStatus() *status.Status {
+	return status.New(codes.FailedPrecondition, e.Error())
+}
+
+// clearOldClaimLayout clears the links an earlier version placed for box's claim
+// subPaths from a rootfs that is used again (volume.Binder.ClearOldSubPathLinks),
+// or refuses the create with oldClaimLayoutError, having removed nothing.
+//
+// It must run before createPod, whose failure removes the pod dir and with it
+// the files the refusal is about, and after refuseBesideLiveNativeGroup, so that
+// no process of the pod uses the rootfs. A box createPod will refuse, and a vm
+// pod, whose rootfs never held such a link, are left to createPod.
+func (r *Runtime) clearOldClaimLayout(box *runtimev1.PodBox) error {
+	if !hasPersistentVolume(box) || volume.CheckNesting(box) != nil {
+		return nil
+	}
+	selected, err := sandbox.SelectBackend(box.GetSandboxProfile().GetBackend(), os.Geteuid() == 0, r.backend.Available(), r.vmBackend.Available())
+	if err != nil || selected == runtimev1.SandboxBackend_SANDBOX_BACKEND_VM {
+		return nil
+	}
+	rootfs, err := r.rootfsPath(box)
+	if err != nil {
+		return nil
+	}
+	if _, err := r.binder.Plan(box); err != nil {
+		return nil
+	}
+	err = r.binder.ClearOldSubPathLinks(box, rootfs)
+	if err == nil {
+		return nil
+	}
+	r.log.Warn("not creating a pod whose directory from an earlier version could not be cleared for its claim subPaths",
+		"pod", box.GetPodId(), "err", err)
+	if errors.Is(err, volume.ErrOldSubPathLayout) {
+		return &oldClaimLayoutError{podID: box.GetPodId()}
+	}
+	return fmt.Errorf("create pod %s: the pod's directory could not be checked; the daemon log has the cause", box.GetPodId())
 }
 
 // The two limits below, and the functions that apply them, are shared by every

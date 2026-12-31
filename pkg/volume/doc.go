@@ -41,10 +41,21 @@ limitations under the License.
 //
 // A claim mount with a subPath is linked to that subdirectory or regular file of
 // the claim. A missing one is created as a directory with the claim directory's
-// owner, group and permission bits. A subPath that is absolute, has a ".."
-// segment, or crosses a symlink in the claim is refused (ErrSubPathNotPlain for
-// the symlink), even when the symlink stays inside the claim. The kubelet
-// follows such a link.
+// owner, group and permission bits, or refused when the claim or the mount is
+// read-only (ErrSubPathMissing). A subPath that is absolute, has a ".." segment
+// or a character that is not printable, crosses a symlink in the claim
+// (ErrSubPathNotPlain), even one that stays inside the claim, or differs from
+// the name on disk in case or Unicode form (ErrSubPathSpelling) is refused. The
+// kubelet follows such a link.
+//
+// Pods that share a claim are one trust domain. The mount is a link by name, so
+// a pod that may write the claim can change what another pod's subPath names.
+// CheckMounts looks again at every container start and re-attach, and finds a
+// change made before it, not one made between two checks.
+//
+// Earlier versions linked the claim's root at mountPath/subPath.
+// ClearOldSubPathLinks removes that link from a rootfs that is used again. It
+// moves no data.
 //
 // A file is granted by its literal path, not as an open file. The pod cannot
 // replace it by rename: it may not create a file beside it, nor remove or

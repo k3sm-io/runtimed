@@ -101,6 +101,9 @@ func CheckNesting(box *runtimev1.PodBox) error {
 					if err != nil {
 						return err
 					}
+					if err := checkSubPathPrintable(m); err != nil {
+						return err
+					}
 					n.claim, n.subPath = v.GetPersistentVolumeClaim().GetClaimName(), sub
 					n.linked = true
 				case v.GetExpose() != nil, v.GetImage() != nil:

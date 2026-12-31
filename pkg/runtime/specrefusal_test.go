@@ -68,13 +68,18 @@ func emptyDirVolume(name string) *runtimev1.Volume {
 }
 
 // notSpecRefusals are the entries of clientSafeCauses that report the state of
-// the pod's own directory, not its spec. TestClientSafeCauseIsPublished covers
+// the pod's own directory or claim, not its spec. TestClientSafeCauseIsPublished covers
 // their text.
 var notSpecRefusals = []error{
 	image.ErrDestinationLink,
 	image.ErrSignTarget,
 	image.ErrPodReferencesInvalid,
 	image.ErrPodReferencesTooLarge,
+	// Raised on a case- or normalization-insensitive volume only
+	// (volume.TestSubPathSpelling), and at a later start only
+	// (volume.TestCheckMounts).
+	volume.ErrSubPathSpelling,
+	volume.ErrSubPathChanged,
 }
 
 // TestSpecRefusalsReachTheClientWithoutHostPaths drives every refusal of the
@@ -230,6 +235,15 @@ func TestSpecRefusalsReachTheClientWithoutHostPaths(t *testing.T) {
 				mounts(box, []*runtimev1.Volume{pvcVolume()}, &runtimev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "jobs"})
 			},
 			cause: volume.ErrSubPathNotPlain, reason: rootfsSetup,
+		},
+		{
+			name: "missing subPath of a read-only claim",
+			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox) {
+				claim := pvcVolume()
+				claim.PersistentVolumeClaim.ReadOnly = true
+				mounts(box, []*runtimev1.Volume{claim}, &runtimev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "jobs"})
+			},
+			cause: volume.ErrSubPathMissing, reason: rootfsSetup,
 		},
 		{
 			// An emptyDir already holds the claim's mount path.

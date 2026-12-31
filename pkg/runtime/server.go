@@ -107,6 +107,12 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		return nil, err
 	}
 
+	// Also before createPod, and an RPC error for the same reason: a rootfs kept
+	// from an earlier version may hold what the pod wrote at a claim's mount path.
+	if err := r.clearOldClaimLayout(box); err != nil {
+		return nil, err
+	}
+
 	p, reason, err := r.createPod(ctx, box)
 	if err != nil {
 		r.log.Error("create pod failed", "pod", box.GetPodId(), "reason", reason.String(), "err", failureLogText(err))

@@ -78,6 +78,11 @@ type pod struct {
 	// candidates).
 	backend runtimev1.SandboxBackend
 
+	// claims are the pod's bound claims, with the grants its profile was compiled
+	// from; startContainer checks a container's claim subPaths against them. Nil
+	// for a pod without one and for a vm pod. Immutable once the pod is built.
+	claims []volume.Binding
+
 	// execGates shares one signature gate among overlapping exec sessions of this
 	// pod. It has its own lock: a gate runs codesign, far too long to hold mu.
 	execGates execGateFlights
@@ -714,14 +719,13 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// the pod rootfs, and collect its dir as the SBPL read/write scope. The dir
 	// lives outside the pod tree, so DeletePod's removePodDir never touches it
 	// (ReclaimPolicy Retain).
-	var claims claimGrants
+	var bindings []volume.Binding
 	if hasPersistentVolume(box) {
-		bindings, berr := r.binder.Bind(ctx, box, rootfs)
-		if berr != nil {
+		var berr error
+		if bindings, berr = r.binder.Bind(ctx, box, rootfs); berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
 				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimBind(box, rootfs, berr))
 		}
-		claims = claimScope(bindings)
 	}
 
 	// Bind the authorized exposures: each leaf is created empty under
@@ -758,7 +762,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 
 	// Generate the SBPL after materialization + PV binding so the credential mounts
 	// get the read-only sub-scope and the PV mount roots get the read/write scope.
-	profile, err := r.compileProfile(box, rootfs, ip, roScope, claims, viewPaths, exposeLeaves)
+	profile, err := r.compileProfile(box, rootfs, ip, roScope, claimScope(bindings), viewPaths, exposeLeaves)
 	if err != nil {
 		var fault *hostFaultError
 		switch {
@@ -861,6 +865,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 
 		projState: projState,
 		shimDirs:  shimDirs,
+		claims:    bindings,
 	}
 	// A refused create stops what it already started. Registered after the
 	// podCancel defer so it runs BEFORE it: the groups are signalled while their
@@ -2111,6 +2116,14 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SPAWN,
 			procRecordStartError(c.GetName(), err)
 	}
+	// The container's claim subPaths, as late as the start allows: the image step
+	// above can take minutes, and another pod on the claim may have changed them
+	// since the create, or since this container last ran.
+	if err := volume.CheckMounts(p.claims, c); err != nil {
+		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
+			withClientMessage(fmt.Sprintf("container %q could not be started: a claim subPath it mounts is not usable; the daemon log has the cause", c.GetName()),
+				fmt.Errorf("container %s: check claim subPaths: %w", c.GetName(), err))
+	}
 	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, profile, execArgv, resolveLaunchSpec(p.box, cred))
 	if err != nil {
 		// The backend's error names the profile staging dir and path.
@@ -2925,6 +2938,9 @@ var clientSafeCauses = []error{
 	volume.ErrMountPathNotPlain,
 	volume.ErrClaimDirNotPlain,
 	volume.ErrSubPathNotPlain,
+	volume.ErrSubPathMissing,
+	volume.ErrSubPathSpelling,
+	volume.ErrSubPathChanged,
 	volume.ErrInvalid,
 }
 

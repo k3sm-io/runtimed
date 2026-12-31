@@ -247,10 +247,10 @@ func (b *Binder) provision(ctx context.Context, box *runtimev1.PodBox) ([]Bindin
 // GrantFiles are the SBPL read/write scope the caller widens the profile with.
 //
 // A mount with a subPath is linked, at its mount path, to that subdirectory or
-// regular file of the claim; a missing one is created as a directory
-// (ensureSubPath). Two mounts at
-// one path with different targets are CheckNesting's to refuse: here the last
-// link wins.
+// regular file of the claim. A missing one is created as a directory, unless
+// the claim or every mount of it is read-only (ensureSubPath). Two mounts at one
+// path with different targets are CheckNesting's to refuse: here the last link
+// wins.
 //
 // Bind never deletes anything: a PV dir is lifecycle-decoupled from the pod
 // (ReclaimPolicy Retain), so a pod restart / delete leaves it intact and the next
@@ -269,10 +269,16 @@ func (b *Binder) Bind(ctx context.Context, box *runtimev1.PodBox, rootfs string)
 		return nil, nil
 	}
 
-	// Link each container mount of a bound volume into the pod rootfs.
 	containers := make([]*runtimev1.Container, 0, len(box.GetInitContainers())+len(box.GetContainers()))
 	containers = append(containers, box.GetInitContainers()...)
 	containers = append(containers, box.GetContainers()...)
+	type boundMount struct {
+		mount    *runtimev1.VolumeMount
+		binding  *Binding
+		sub      string
+		writable bool
+	}
+	var mounts []boundMount
 	for _, c := range containers {
 		for _, vm := range c.GetVolumeMounts() {
 			idx, ok := byName[vm.GetName()]
@@ -283,19 +289,37 @@ func (b *Binder) Bind(ctx context.Context, box *runtimev1.PodBox, rootfs string)
 			if err != nil {
 				return nil, err
 			}
-			target := bindings[idx].DataDir
-			if sub != "" {
-				if err := ensureSubPath(target, sub); err != nil {
-					return nil, fmt.Errorf("prepare pvc %q: %w", vm.GetName(), err)
-				}
-				target = filepath.Join(target, sub)
+			if err := checkSubPathPrintable(vm); err != nil {
+				return nil, err
 			}
-			link, err := linkInto(rootfs, vm.GetMountPath(), target)
-			if err != nil {
-				return nil, fmt.Errorf("link pvc %q into pod: %w", vm.GetName(), err)
-			}
-			bindings[idx].Links = append(bindings[idx].Links, link)
+			mounts = append(mounts, boundMount{
+				mount: vm, binding: &bindings[idx], sub: sub,
+				writable: !bindings[idx].ReadOnly && !vm.GetReadOnly(),
+			})
 		}
+	}
+
+	// The subPaths, before any link. Only a writable mount creates a missing
+	// one. Those go first, so that a read-only mount of what another container
+	// may create does not depend on the order of the containers.
+	for _, writable := range []bool{true, false} {
+		for _, m := range mounts {
+			if m.sub == "" || m.writable != writable {
+				continue
+			}
+			if _, err := ensureSubPath(m.binding.DataDir, m.sub, writable); err != nil {
+				return nil, fmt.Errorf("prepare pvc %q: %w", m.mount.GetName(), err)
+			}
+		}
+	}
+
+	// Link each container mount of a bound volume into the pod rootfs.
+	for _, m := range mounts {
+		link, err := linkInto(rootfs, m.mount.GetMountPath(), filepath.Join(m.binding.DataDir, m.sub))
+		if err != nil {
+			return nil, fmt.Errorf("link pvc %q into pod: %w", m.mount.GetName(), err)
+		}
+		m.binding.Links = append(m.binding.Links, link)
 	}
 	if err := splitFileGrants(bindings); err != nil {
 		return nil, err

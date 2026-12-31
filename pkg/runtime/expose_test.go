@@ -203,7 +203,7 @@ func TestExposeCreateGrantedThenDelete(t *testing.T) {
 		t.Errorf("leaf %s is not in the profile's read/write scope:\n%s", leaf, profile)
 	}
 	// The re-attach derivation is the create's: the same profile, byte for byte.
-	if again, err := rt.boxProfile(box); err != nil || again != profile {
+	if again, _, err := rt.boxProfile(box); err != nil || again != profile {
 		t.Errorf("boxProfile differs from the create's profile (err %v)", err)
 	}
 
@@ -238,7 +238,7 @@ func TestExposeAttachRecheck(t *testing.T) {
 			rt.exposeGrants = func() ([]hostshare.ExposeGrant, error) { return tc.grants, nil }
 			rt.accountName = func(uint32) (string, error) { return "jane", nil }
 			box := exposeBoxFor(rt, "p1")
-			profile, err := rt.boxProfile(box)
+			profile, _, err := rt.boxProfile(box)
 			if err != nil {
 				t.Fatal(err)
 			}
