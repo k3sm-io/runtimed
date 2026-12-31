@@ -212,6 +212,11 @@ func (c *Cache) RecordOperatorImage(ref string, platform Platform, root ImageRoo
 // RemoveOperatorImage removes the operator root for (ref x platform), reporting
 // whether one was there to remove.
 //
+// The match is the exact reference and the whole normalized platform. A record
+// this package wrote holds one entry for that key. In one that holds several,
+// they are all the same pin and are removed together, whatever content each
+// names: one left behind would keep the name pinned.
+//
 // It removes a ROOT, never a blob: content is reclaimed only by a prune, which
 // re-derives reachability first. An absent root is false with no error — at this
 // layer the removal simply had nothing to do, and it is the RPC layer that
@@ -520,12 +525,22 @@ func decodeOperatorEntry(dec *json.Decoder, maxLayers int) (operatorRootEntry, e
 			return decodeStrictString(dec, &e.Config)
 		case "layers":
 			e.Layers, err = decodeOperatorLayers(dec, maxLayers)
+			if errors.Is(err, errOperatorLayerCount) {
+				// The writer puts the reference and the platform first, so
+				// they are known here and the log says which pin to act on.
+				return operatorRecordTooLarge(fmt.Errorf("image %s (%s) in the record is over the limit of %d layers",
+					quoteBounded(e.Reference, maxDigestLen), e.Platform.platform(), maxLayers))
+			}
 			return err
 		}
 		return unknownFieldError(key)
 	})
 	return e, err
 }
+
+// errOperatorLayerCount is decodeOperatorLayers' refusal of a list over its
+// limit. decodeOperatorEntry, which knows the image, reports it.
+var errOperatorLayerCount = errors.New("too many layers")
 
 // decodeOperatorLayers decodes one image's layers, at most maxLayers of
 // them. Null is the empty list: it is how the writer spells an image recorded
@@ -541,7 +556,7 @@ func decodeOperatorLayers(dec *json.Decoder, maxLayers int) ([]string, error) {
 	layers := []string{}
 	for dec.More() {
 		if len(layers) == maxLayers {
-			return nil, operatorRecordTooLarge(fmt.Errorf("an image in the record is over the limit of %d layers", maxLayers))
+			return nil, errOperatorLayerCount
 		}
 		var layer string
 		if err := decodeStrictString(dec, &layer); err != nil {
@@ -585,7 +600,11 @@ func (c *Cache) readOperatorRecordBytes(limit int64) ([]byte, error) {
 // refuses, before touching disk, a record over limits or with an image over
 // MaxManifestLayers layers, which every read but a removal's refuses
 // (ErrOperatorReferencesTooLarge). Only a removal from a record already over
-// operatorLimits passes anything larger than those. The caller holds operatorMu.
+// operatorLimits passes anything larger than those: what is left after one pin is
+// written back under operatorRepairLimits even when it is still over
+// operatorLimits, so a record many pins over can be shrunk step by step. Every
+// other reader goes on refusing it until it is within operatorLimits. The caller
+// holds operatorMu.
 func (c *Cache) writeOperatorRecord(entries []operatorRootEntry, limits operatorRecordLimits) error {
 	if len(entries) > limits.images {
 		return fmt.Errorf("write operator image roots: %w: %d images exceeds the limit of %d",

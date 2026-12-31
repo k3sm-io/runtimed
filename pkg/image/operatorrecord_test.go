@@ -308,7 +308,7 @@ func TestOperatorRecordLayersAreCounted(t *testing.T) {
 		{
 			name:    "one over the removal's limit",
 			entries: []operatorRootEntry{image("deep:v1", operatorRepairLimits.layers+1)}, remove: "deep:v1",
-			wantRead: true, wantRemove: fmt.Sprintf("limit of %d layers", operatorRepairLimits.layers),
+			wantRead: true, wantRemove: fmt.Sprintf("image \"deep:v1\" (darwin/arm64/v8) in the record is over the limit of %d layers", operatorRepairLimits.layers),
 		},
 		{name: "oversized record, at the limit", entries: append(oversizedOperatorEntries(), image("deep:v1", MaxManifestLayers)), remove: "deep:v1", wantRead: true},
 		{name: "oversized record, one over", entries: append(oversizedOperatorEntries(), image("deep:v1", MaxManifestLayers+1)), remove: "deep:v1", wantRead: true},
