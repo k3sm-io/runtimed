@@ -18,6 +18,7 @@ package runtime
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"time"
 
@@ -60,6 +61,9 @@ const (
 	guestStatsReasonUnreachable = "GuestAgentUnreachable"
 )
 
+// guestStatsUnreachableMessage is the condition message for a failed Stats call.
+const guestStatsUnreachableMessage = "the pod's guest agent returned no stats; the daemon log has the cause"
+
 // guestStatsRecord is the outcome of a vm pod's last on-demand guest-agent Stats
 // call. Guarded by pod.mu.
 type guestStatsRecord struct {
@@ -101,9 +105,15 @@ func (r *Runtime) vmPodStats(ctx context.Context, p *pod) *runtimev1.PodStats {
 	podID := p.box.GetPodId()
 	resp, err := r.guestStats(ctx, podID)
 	if err != nil {
-		// omitted, never zeros. The pod says why in its condition instead.
-		r.recordGuestStats(p, false, guestStatsReasonUnreachable, boundGuestMessage(err.Error()))
-		r.log.Debug("vm pod stats unavailable", "pod", podID, "err", err)
+		// omitted, never zeros. The pod says so in its condition instead, in a
+		// fixed sentence: the error can name the agent socket's host path. The
+		// log has the cause, at Warn when the outcome is new and at Debug while
+		// it repeats, because a scrape asks again every few seconds.
+		level := slog.LevelDebug
+		if r.recordGuestStats(p, false, guestStatsReasonUnreachable, guestStatsUnreachableMessage) {
+			level = slog.LevelWarn
+		}
+		r.log.Log(ctx, level, "vm pod stats unavailable", "pod", podID, "err", failureLogText(err))
 		return nil
 	}
 
@@ -241,8 +251,9 @@ func declaredContainers(box *runtimev1.PodBox) []string {
 
 // recordGuestStats records the outcome of one guest-agent Stats attempt on p,
 // moving the condition's transition time only when availability actually
-// CHANGED (corev1 condition semantics).
-func (r *Runtime) recordGuestStats(p *pod, available bool, reason, message string) {
+// CHANGED (corev1 condition semantics). It reports whether the outcome is new:
+// the first attempt, or one whose availability or reason differs from the last.
+func (r *Runtime) recordGuestStats(p *pod, available bool, reason, message string) bool {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -258,6 +269,7 @@ func (r *Runtime) recordGuestStats(p *pod, available bool, reason, message strin
 	if !prev.observed || prev.available != available {
 		p.guestStats.lastTransition = now
 	}
+	return !prev.observed || prev.available != available || prev.reason != reason
 }
 
 // guestStatsConditionLocked renders p's guest-stats availability as a pod

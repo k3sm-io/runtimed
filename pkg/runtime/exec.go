@@ -23,10 +23,12 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -39,6 +41,7 @@ import (
 	"k3sm.io/runtimed/pkg/execsession"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/pathsafe"
+	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -612,6 +615,43 @@ func (r *Runtime) Attach(stream runtimev1.Runtime_AttachServer) error {
 	}
 }
 
+// portForwardRefusedSentence is the reply for a port-forward checkPortForward
+// refused. It is fixed: which ports the profile denies, and why the check failed,
+// are in the daemon log only.
+const portForwardRefusedSentence = "port-forward refused: this port is not available through this pod; the daemon log has the cause"
+
+// checkPortForward reports why the daemon must not dial port on p's address for
+// a client, or nil when it may.
+//
+// A pod on a node with no pod network has the node's own loopback address, so a
+// dial to "the pod" can reach any host listener there, and the daemon is not
+// confined as the pod is. Three kinds of pod address are checked against the
+// ports the pod's own sandbox profile denies it (sandbox.DeniedLocalPorts): a
+// loopback address, an unspecified one (the kernel connects it to loopback), and
+// one that does not parse. A list that cannot be read refuses the dial.
+//
+// No other address is checked, and that is narrower than the profile, whose
+// denies cover every address the host owns. A pod's address can be the node's
+// own (a hostNetwork pod, or a node given an address and no pod network), and a
+// denied port is not refused there. A listener on loopback that the list does
+// not name is not refused either.
+func checkPortForward(p *pod, port int32) error {
+	if addr, err := netip.ParseAddr(p.podIP); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if !addr.IsLoopback() && !addr.IsUnspecified() {
+			return nil
+		}
+	}
+	denied, err := sandbox.DeniedLocalPorts(p.box.GetSandboxProfile())
+	if err != nil {
+		return fmt.Errorf("dial %s port %d: read the pod's denied local ports: %w", p.podIP, port, err)
+	}
+	if slices.Contains(denied, uint32(port)) {
+		return fmt.Errorf("dial %s port %d: the pod's sandbox profile denies this local port", p.podIP, port)
+	}
+	return nil
+}
+
 // PortForward proxies bytes between the client and a pod-local TCP port
 // (`kubectl port-forward`). The pod IP is the darwin-net lo0 alias, so the dial
 // is a loopback connection on this node. One stream multiplexes multiple
@@ -619,6 +659,9 @@ func (r *Runtime) Attach(stream runtimev1.Runtime_AttachServer) error {
 // pod port and starts a reader that streams pod→client bytes; subsequent frames
 // carry client→pod bytes (or a close). All connections + their reader goroutines
 // are torn down when the stream ends (client close / context cancellation).
+// Every dial passes checkPortForward first. A refused one is logged and answered
+// once, on its own connection_id, and leaves the stream's other connections
+// alone; later frames for that id are dropped until the client closes it.
 func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error {
 	ctx := stream.Context()
 	first, err := stream.Recv()
@@ -646,6 +689,10 @@ func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error 
 	// conns is owned by this (single) recv loop; the per-connection reader
 	// goroutines only send (serialized via send) and never touch the map.
 	conns := make(map[uint64]net.Conn)
+	// refused holds the ids checkPortForward refused and the client has not closed,
+	// so the frames a client had in flight cost no second log line or reply. The
+	// recv loop owns it too.
+	refused := make(map[uint64]struct{})
 	var wg sync.WaitGroup
 	defer func() {
 		for _, c := range conns {
@@ -656,9 +703,25 @@ func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error 
 
 	handle := func(req *runtimev1.PortForwardRequest) {
 		id := req.GetConnectionId()
+		if _, ok := refused[id]; ok {
+			if req.GetClose() {
+				delete(refused, id)
+			}
+			return
+		}
 		conn, ok := conns[id]
 		if !ok {
 			if req.GetClose() {
+				return
+			}
+			if cerr := checkPortForward(p, req.GetPort()); cerr != nil {
+				refused[id] = struct{}{}
+				r.log.Warn("port-forward refused", "pod", first.GetPodId(), "err", failureLogText(cerr))
+				_ = send(&runtimev1.PortForwardResponse{
+					ConnectionId: id,
+					Close:        true,
+					Error:        rpcStatus(codes.PermissionDenied, "%s", portForwardRefusedSentence),
+				})
 				return
 			}
 			addr := net.JoinHostPort(podIP, strconv.Itoa(int(req.GetPort())))

@@ -21,11 +21,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -226,13 +229,13 @@ func (r *Runtime) execGuest(stream runtimev1.Runtime_ExecServer, p *pod, first *
 
 	conn, err := r.dialGuest(podID)
 	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "exec: %v", err)
+		return r.guestVerbError(stream.Context(), "exec", podID, container, guestDialFault(err))
 	}
 	defer func() { _ = conn.Close() }()
 
 	agent, err := guestv1.NewGuestAgentClient(conn).Exec(ctx)
 	if err != nil {
-		return guestStreamError("exec", podID, err)
+		return r.guestVerbError(stream.Context(), "exec", podID, container, err)
 	}
 	// A Send that races the agent's rejection returns io.EOF, whose real status is
 	// only readable from Recv — so an EOF here falls through to the relay loop
@@ -247,7 +250,7 @@ func (r *Runtime) execGuest(stream runtimev1.Runtime_ExecServer, p *pod, first *
 		Stdout:    first.GetStdout(),
 		Stderr:    first.GetStderr(),
 	}); err != nil && !errors.Is(err, io.EOF) {
-		return guestStreamError("exec", podID, err)
+		return r.guestVerbError(stream.Context(), "exec", podID, container, err)
 	}
 
 	// Detached, exactly as the host-process exec session stdin pump (execsession.Run) is: a client that
@@ -261,7 +264,7 @@ func (r *Runtime) execGuest(stream runtimev1.Runtime_ExecServer, p *pod, first *
 			if errors.Is(rerr, io.EOF) {
 				return nil // the guest closed the stream after its terminal frame
 			}
-			return guestStreamError("exec", podID, rerr)
+			return r.guestVerbError(stream.Context(), "exec", podID, container, rerr)
 		}
 		if serr := stream.Send(relayExecResponse(resp)); serr != nil {
 			return serr
@@ -542,13 +545,13 @@ func (r *Runtime) attachGuest(stream runtimev1.Runtime_AttachServer, p *pod, fir
 
 	conn, err := r.dialGuest(podID)
 	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "attach: %v", err)
+		return r.guestVerbError(stream.Context(), "attach", podID, container, guestDialFault(err))
 	}
 	defer func() { _ = conn.Close() }()
 
 	agent, err := guestv1.NewGuestAgentClient(conn).Attach(ctx)
 	if err != nil {
-		return guestStreamError("attach", podID, err)
+		return r.guestVerbError(stream.Context(), "attach", podID, container, err)
 	}
 	// A Send that races the agent's rejection returns io.EOF, whose real status
 	// is only readable from Recv — so an EOF here falls through to the relay
@@ -563,7 +566,7 @@ func (r *Runtime) attachGuest(stream runtimev1.Runtime_AttachServer, p *pod, fir
 		Stderr:    first.GetStderr(),
 		Tty:       first.GetTty(),
 	}); err != nil && !errors.Is(err, io.EOF) {
-		return guestStreamError("attach", podID, err)
+		return r.guestVerbError(stream.Context(), "attach", podID, container, err)
 	}
 
 	// Detached, exactly as the exec input pump is: a client holding stdin open
@@ -577,7 +580,7 @@ func (r *Runtime) attachGuest(stream runtimev1.Runtime_AttachServer, p *pod, fir
 			if errors.Is(rerr, io.EOF) {
 				return nil // the guest closed the stream after its terminal frame
 			}
-			return guestStreamError("attach", podID, rerr)
+			return r.guestVerbError(stream.Context(), "attach", podID, container, rerr)
 		}
 		if serr := stream.Send(relayAttachResponse(resp)); serr != nil {
 			return serr
@@ -734,15 +737,14 @@ func (r *Runtime) restartGuest(ctx context.Context, p *pod, req *runtimev1.Resta
 		if status.Code(err) == codes.Unimplemented {
 			return guestRestartUnsupported(podID, name)
 		}
-		// The client reads the fixed restart sentence and the code. The error's
-		// text can be the transport's, which names the guest-agent socket's host
-		// path, and nothing on it tells that from text the guest wrote.
-		err = guestStreamError("restart", podID, err)
-		code := status.Code(err)
+		// The client reads the code and guestFailureSentence's text; the error's
+		// own can be the transport's, which names the agent socket's host path.
+		detail := guestStreamError("restart", podID, err)
+		code := status.Code(detail)
 		r.log.Error("restart: the guest did not restart the container",
-			"pod", podID, "container", name, "code", code.String(), "err", failureLogText(err))
+			"pod", podID, "container", name, "code", code.String(), "err", failureLogText(detail))
 		return restartFailure(code, guestRestartFailureReason(code),
-			"restart %s/%s: %s", podID, name, startErrorReply(stageStart, &hostFaultError{err: err}))
+			"restart %s/%s: %s", podID, name, guestFailureSentence("restart", err))
 	}
 	r.settleGuestRestartLog(p, name, prev, w, true)
 	r.startGuestLogFollower(p, name)
@@ -838,7 +840,7 @@ func (r *Runtime) callGuestRestart(ctx context.Context, podID, name string, grac
 	defer cancel()
 	conn, err := r.dialGuest(podID)
 	if err != nil {
-		return status.Errorf(codes.InvalidArgument, "%v", err)
+		return guestDialFault(err)
 	}
 	defer func() { _ = conn.Close() }()
 	_, err = guestv1.NewGuestAgentClient(conn).RestartContainer(callCtx, &guestv1.RestartContainerRequest{
@@ -1509,10 +1511,13 @@ func guestLogStream(s runtimev1.LogStream) crilog.Stream {
 	return crilog.StreamStdout
 }
 
-// guestStreamError maps a guest-agent stream failure onto the status the client
-// sees, keeping the agent's own code (so a pod_id mismatch stays the agent's
-// InvalidArgument and an unreachable socket stays Unavailable) and quoting its
-// message under the guest-text bound.
+// guestStreamError adds the verb and the pod to a guest-agent stream failure,
+// keeping the agent's own code (so a pod_id mismatch stays the agent's
+// InvalidArgument and an unreachable socket stays Unavailable) and its message
+// under the guest-text bound.
+//
+// Its text is for the daemon log only: a transport failure names the agent
+// socket's host path. A client reads guestFailureSentence instead.
 //
 // An oversized frame is named explicitly: gRPC reports the receive-bound refusal
 // as ResourceExhausted, which on its own reads like a host resource problem when
@@ -1528,6 +1533,99 @@ func guestStreamError(verb, podID string, err error) error {
 			verb, podID, maxGuestFrameBytes, boundGuestMessage(st.Message()))
 	}
 	return status.Errorf(st.Code(), "%s: guest agent for pod %s: %s", verb, podID, boundGuestMessage(st.Message()))
+}
+
+// guestDialFault marks a dialGuest error as the daemon's own, so it is never
+// read as something the guest answered. Its text can name the agent socket.
+func guestDialFault(err error) error {
+	return &hostFaultError{err: status.Error(codes.InvalidArgument, err.Error())}
+}
+
+// guestVerbError logs the failure of an exec or attach stream to podID's guest
+// agent once and returns the status its caller reads: the failure's code and
+// guestFailureSentence. ctx is the client's stream context: a client that has
+// already gone away ended the stream itself, so that is logged at Debug.
+func (r *Runtime) guestVerbError(ctx context.Context, verb, podID, container string, err error) error {
+	detail := guestStreamError(verb, podID, err)
+	code := status.Code(detail)
+	level := slog.LevelWarn
+	if ctx.Err() != nil {
+		level = slog.LevelDebug
+	}
+	r.log.Log(ctx, level, "the guest agent stream failed",
+		"verb", verb, "pod", podID, "container", container, "code", code.String(), "err", failureLogText(detail))
+	return status.Errorf(code, "%s: guest agent for pod %s: %s", verb, podID, guestFailureSentence(verb, err))
+}
+
+// guestWroteStatus reports whether a status with this code came from the guest
+// agent. These are the codes gRPC reserves for applications: its client never
+// makes one of them for a failure of its own (gRFC A54). Every other code is
+// ambiguous, because a dead transport and a guest can both produce it.
+func guestWroteStatus(code codes.Code) bool {
+	switch code {
+	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition,
+		codes.Aborted, codes.OutOfRange, codes.DataLoss:
+		return true
+	}
+	return false
+}
+
+// quoteGuestText quotes guest-written text to printable ASCII for a client. The
+// result, quotes and the "..." of a cut included, is at most
+// maxGuestMessageBytes long: one input byte can take four once escaped, so the
+// bound is on the escaped text, and a cut falls between two escapes, never in one.
+func quoteGuestText(msg string) string {
+	const cut = `"...`
+	var b strings.Builder
+	b.WriteByte('"')
+	kept := b.Len() // the longest prefix that leaves room for cut
+	for msg != "" {
+		_, size := utf8.DecodeRuneInString(msg)
+		quoted := strconv.QuoteToASCII(msg[:size])
+		b.WriteString(quoted[1 : len(quoted)-1])
+		msg = msg[size:]
+		if b.Len()+len(`"`) > maxGuestMessageBytes {
+			return b.String()[:kept] + cut
+		}
+		if b.Len()+len(cut) <= maxGuestMessageBytes {
+			kept = b.Len()
+		}
+	}
+	return b.String() + `"`
+}
+
+// guestFailureSentence is what a client reads for a failed guest-agent call: a
+// fixed sentence per kind of failure, so no transport or daemon text, which
+// names host paths, reaches it. The one text relayed is a refusal only the
+// guest can have written (guestWroteStatus): it is guest-controlled, so it is
+// bounded and quoted to printable ASCII. A restart that failed without such a
+// refusal may have failed in its stop as well as in its start, and the guest's
+// code does not say which, so the sentence claims neither.
+func guestFailureSentence(verb string, err error) string {
+	const logged = "; the daemon log has the cause"
+	var fault *hostFaultError
+	if errors.As(err, &fault) {
+		return "the daemon could not address the pod's guest agent" + logged
+	}
+	st, ok := status.FromError(err)
+	if ok && guestWroteStatus(st.Code()) {
+		return "the guest refused the request: " + quoteGuestText(st.Message())
+	}
+	switch {
+	case !ok || st.Code() == codes.Unavailable:
+		return "the pod's guest agent is unavailable or its connection was lost" + logged
+	case st.Code() == codes.DeadlineExceeded:
+		return "the pod's guest agent did not finish the request in time" + logged
+	case st.Code() == codes.Canceled:
+		return "the request was canceled before the pod's guest agent finished it" + logged
+	case st.Code() == codes.ResourceExhausted:
+		return fmt.Sprintf("the guest agent hit a limit of its own or sent a frame over the %d-byte bound", maxGuestFrameBytes) + logged
+	case st.Code() == codes.Unimplemented:
+		return "the pod's guest agent does not serve this request" + logged
+	case verb == "restart":
+		return "the restart did not complete: the stop, the start or the request itself failed" + logged
+	}
+	return "the request failed in the pod's guest agent or on the way to it" + logged
 }
 
 // utf8HeadBytes returns the first n bytes of b, trimmed back so the result never

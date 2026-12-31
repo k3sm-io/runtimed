@@ -217,7 +217,7 @@ func TestVMAndShimMessagesCarryNoNodeText(t *testing.T) {
 				}
 				return []string{resp.GetError().GetMessage()}
 			},
-			want:   "restart " + podID + `/app: "` + stageStart.sentence() + `"`,
+			want:   "restart " + podID + "/app: the pod's guest agent is unavailable or its connection was lost; the daemon log has the cause",
 			logged: "code=Unavailable",
 		},
 	}
