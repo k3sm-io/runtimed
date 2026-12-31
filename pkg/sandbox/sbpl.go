@@ -2093,7 +2093,7 @@ func dedupeSorted(in []string) []string {
 // DeniedLocalPorts returns the local TCP ports sp keeps its pod off, unique and
 // ascending. It is the one reading of SandboxProfile.denied_local_ports: Generate
 // renders the pod's port denies from it, and a daemon path that dials on the
-// pod's behalf asks it too, so the two cannot disagree. An empty list is a
+// pod's behalf asks it too, so both use the same list. An empty list is a
 // profile that denies no port. A nil profile, or an entry outside 1..65535
 // (ErrInvalidDeniedPort), is an error the caller must treat as a refusal.
 func DeniedLocalPorts(sp *runtimev1.SandboxProfile) ([]uint32, error) {

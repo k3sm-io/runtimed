@@ -31,26 +31,35 @@ import (
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
-// scriptedPFStream feeds PortForward a fixed list of frames and then ends the
-// stream with an error, so the RPC returns on its own and no test waits on a
-// clock. PortForward serializes Send and joins its readers before it returns, so
-// got needs no lock.
+// scriptedPFStream feeds PortForward a fixed list of frames, runs beforeEnd (when
+// set) and then ends the stream with an error, so the RPC returns on its own and
+// no test waits on a clock. By the time beforeEnd runs, every frame has been
+// handled. PortForward serializes Send and joins its readers before it returns,
+// so got needs no lock once it has.
 type scriptedPFStream struct {
 	grpc.ServerStream
-	ctx  context.Context
-	reqs []*runtimev1.PortForwardRequest
-	got  []*runtimev1.PortForwardResponse
+	ctx       context.Context
+	reqs      []*runtimev1.PortForwardRequest
+	got       []*runtimev1.PortForwardResponse
+	onSend    func(*runtimev1.PortForwardResponse)
+	beforeEnd func()
 }
 
 func (s *scriptedPFStream) Context() context.Context { return s.ctx }
 
 func (s *scriptedPFStream) Send(resp *runtimev1.PortForwardResponse) error {
 	s.got = append(s.got, resp)
+	if s.onSend != nil {
+		s.onSend(resp)
+	}
 	return nil
 }
 
 func (s *scriptedPFStream) Recv() (*runtimev1.PortForwardRequest, error) {
 	if len(s.reqs) == 0 {
+		if s.beforeEnd != nil {
+			s.beforeEnd()
+		}
 		return nil, io.ErrUnexpectedEOF
 	}
 	req := s.reqs[0]
@@ -71,9 +80,12 @@ func TestPortForwardRefusesDeniedLocalPortOnLoopback(t *testing.T) {
 	newPod := func(ip string, sp *runtimev1.SandboxProfile) *pod {
 		return &pod{box: &runtimev1.PodBox{PodId: podID, SandboxProfile: sp}, podIP: ip}
 	}
-	// forward runs one PortForward over a fresh runtime holding p, opening one
-	// connection per port (ids from 1), and returns the replies and daemon log.
-	forward := func(t *testing.T, p *pod, ports ...int32) ([]*runtimev1.PortForwardResponse, string) {
+	frame := func(id uint64, port int32, data string) *runtimev1.PortForwardRequest {
+		return &runtimev1.PortForwardRequest{PodId: podID, Port: port, ConnectionId: id, Data: []byte(data)}
+	}
+	// forward runs one PortForward of st's frames over a fresh runtime holding p,
+	// and returns the replies and the daemon log.
+	forward := func(t *testing.T, p *pod, st *scriptedPFStream) ([]*runtimev1.PortForwardResponse, string) {
 		t.Helper()
 		logs := &lockedBuffer{}
 		cfg := Config{Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))}
@@ -86,10 +98,7 @@ func TestPortForwardRefusesDeniedLocalPortOnLoopback(t *testing.T) {
 			defer rt.mu.Unlock()
 			delete(rt.pods, podID)
 		})
-		st := &scriptedPFStream{ctx: t.Context()}
-		for i, port := range ports {
-			st.reqs = append(st.reqs, &runtimev1.PortForwardRequest{PodId: podID, Port: port, ConnectionId: uint64(i + 1)})
-		}
+		st.ctx = t.Context()
 		if err := rt.PortForward(st); err != io.ErrUnexpectedEOF {
 			t.Fatalf("PortForward = %v, want the scripted end of stream", err)
 		}
@@ -146,7 +155,7 @@ func TestPortForwardRefusesDeniedLocalPortOnLoopback(t *testing.T) {
 			if !tc.refused {
 				return // the RPC would dial; the listener subtest below covers that
 			}
-			got, logs := forward(t, p, deniedPort)
+			got, logs := forward(t, p, &scriptedPFStream{reqs: []*runtimev1.PortForwardRequest{frame(1, deniedPort, "")}})
 			if len(got) != 1 {
 				t.Fatalf("got %d replies, want 1: %v", len(got), got)
 			}
@@ -157,9 +166,34 @@ func TestPortForwardRefusesDeniedLocalPortOnLoopback(t *testing.T) {
 		})
 	}
 
-	// The check is per connection, not per stream: an allowed port is dialed, and
-	// a denied one opened later on the same stream is still refused.
-	t.Run("allowed listener, then a denied port", func(t *testing.T) {
+	// A refused connection costs one log line and one reply however many frames
+	// follow it, whatever port they name. A close frees the id, and the next frame
+	// for it is a new connection with its own check.
+	t.Run("later frames of a refused connection", func(t *testing.T) {
+		closeFrame := frame(1, deniedPort, "")
+		closeFrame.Close = true
+		got, logs := forward(t, newPod("127.0.0.1", profile(deniedPort)), &scriptedPFStream{reqs: []*runtimev1.PortForwardRequest{
+			frame(1, deniedPort, "a"),
+			frame(1, deniedPort, "b"),
+			frame(1, deniedPort+1, "c"),
+			closeFrame,
+			frame(1, deniedPort, "d"),
+			frame(1, deniedPort, "e"),
+		}})
+		if len(got) != 2 {
+			t.Fatalf("got %d replies, want one per opened connection (2): %v", len(got), got)
+		}
+		for _, resp := range got {
+			wantRefusal(t, resp)
+		}
+		if n := strings.Count(logs, "port-forward refused"); n != 2 {
+			t.Errorf("daemon logged %d refusals, want 2: %s", n, logs)
+		}
+	})
+
+	// The check is per connection, not per stream: an allowed port carries bytes
+	// both ways while a denied one on the same stream is refused.
+	t.Run("allowed listener beside a denied port", func(t *testing.T) {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("listen: %v", err)
@@ -168,21 +202,75 @@ func TestPortForwardRefusesDeniedLocalPortOnLoopback(t *testing.T) {
 		open := ln.Addr().(*net.TCPAddr).Port
 		denied := open - 1 // any port but the listener's; it is never dialed
 
-		got, _ := forward(t, newPod("127.0.0.1", profile(uint32(denied))), int32(open), int32(denied))
+		drained := make(chan struct{}, 1) // the daemon relayed the pod's end of stream
+		var podSide net.Conn
+		st := &scriptedPFStream{
+			reqs: []*runtimev1.PortForwardRequest{
+				frame(1, int32(open), "ping"),
+				frame(2, int32(denied), "x"),
+				frame(2, int32(denied), "y"),
+			},
+			onSend: func(resp *runtimev1.PortForwardResponse) {
+				if resp.GetConnectionId() == 1 && resp.GetClose() {
+					select {
+					case drained <- struct{}{}:
+					default:
+					}
+				}
+			},
+		}
+		st.beforeEnd = func() {
+			// A connection of the test's own queues behind the daemon's, so Accept
+			// returns even when the daemon never dialed, and the peer address tells
+			// the two apart.
+			own, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatalf("dial the listener: %v", err)
+			}
+			defer own.Close()
+			podSide, err = ln.Accept()
+			if err != nil {
+				t.Fatalf("accept: %v", err)
+			}
+			if podSide.RemoteAddr().String() == own.LocalAddr().String() {
+				_ = podSide.Close()
+				t.Fatal("the daemon never dialed the allowed port")
+			}
+			if _, err := podSide.Write([]byte("pong")); err != nil {
+				t.Fatalf("write to the client: %v", err)
+			}
+			if err := podSide.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatalf("end the pod's stream: %v", err)
+			}
+			<-drained
+		}
+
+		got, logs := forward(t, newPod("127.0.0.1", profile(uint32(denied))), st)
+		defer podSide.Close()
+		// PortForward closed its side when it returned, so this read ends.
+		sent, err := io.ReadAll(podSide)
+		if err != nil || string(sent) != "ping" {
+			t.Errorf("the pod's listener read %q, %v; want %q", sent, err, "ping")
+		}
+		var back []byte
 		var refusals int
 		for _, resp := range got {
 			switch resp.GetConnectionId() {
 			case 1:
 				if resp.GetError() != nil {
-					t.Errorf("the allowed port was not dialed: %v", resp.GetError())
+					t.Errorf("the allowed port was refused: %v", resp.GetError())
 				}
+				back = append(back, resp.GetData()...)
 			case 2:
 				refusals++
 				wantRefusal(t, resp)
 			}
 		}
-		if refusals != 1 {
-			t.Errorf("got %d replies for the denied port, want 1", refusals)
+		if string(back) != "pong" {
+			t.Errorf("the client read %q through the forward, want %q", back, "pong")
+		}
+		if n := strings.Count(logs, "port-forward refused"); refusals != 1 || n != 1 {
+			t.Errorf("the denied port got %d replies and %d log lines, want 1 and 1", refusals, n)
 		}
 	})
 }

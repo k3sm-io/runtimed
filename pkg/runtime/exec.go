@@ -625,11 +625,16 @@ const portForwardRefusedSentence = "port-forward refused: this port is not avail
 //
 // A pod on a node with no pod network has the node's own loopback address, so a
 // dial to "the pod" can reach any host listener there, and the daemon is not
-// confined as the pod is. On a loopback or unspecified address (which the kernel
-// connects to loopback) the dial is therefore held to the ports the pod's own
-// sandbox profile denies it (sandbox.DeniedLocalPorts). It fails closed: a list
-// that cannot be read refuses the dial, and an address that does not parse is
-// treated as loopback. Any other address is the pod's own and is not checked.
+// confined as the pod is. Three kinds of pod address are checked against the
+// ports the pod's own sandbox profile denies it (sandbox.DeniedLocalPorts): a
+// loopback address, an unspecified one (the kernel connects it to loopback), and
+// one that does not parse. A list that cannot be read refuses the dial.
+//
+// No other address is checked, and that is narrower than the profile, whose
+// denies cover every address the host owns. A pod's address can be the node's
+// own (a hostNetwork pod, or a node given an address and no pod network), and a
+// denied port is not refused there. A listener on loopback that the list does
+// not name is not refused either.
 func checkPortForward(p *pod, port int32) error {
 	if addr, err := netip.ParseAddr(p.podIP); err == nil {
 		addr = addr.Unmap().WithZone("")
@@ -654,8 +659,9 @@ func checkPortForward(p *pod, port int32) error {
 // pod port and starts a reader that streams pod→client bytes; subsequent frames
 // carry client→pod bytes (or a close). All connections + their reader goroutines
 // are torn down when the stream ends (client close / context cancellation).
-// Every dial passes checkPortForward first; a refused one is answered on its own
-// connection_id and leaves the stream's other connections alone.
+// Every dial passes checkPortForward first. A refused one is logged and answered
+// once, on its own connection_id, and leaves the stream's other connections
+// alone; later frames for that id are dropped until the client closes it.
 func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error {
 	ctx := stream.Context()
 	first, err := stream.Recv()
@@ -683,6 +689,10 @@ func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error 
 	// conns is owned by this (single) recv loop; the per-connection reader
 	// goroutines only send (serialized via send) and never touch the map.
 	conns := make(map[uint64]net.Conn)
+	// refused holds the ids checkPortForward refused and the client has not closed,
+	// so the frames a client had in flight cost no second log line or reply. The
+	// recv loop owns it too.
+	refused := make(map[uint64]struct{})
 	var wg sync.WaitGroup
 	defer func() {
 		for _, c := range conns {
@@ -693,12 +703,19 @@ func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error 
 
 	handle := func(req *runtimev1.PortForwardRequest) {
 		id := req.GetConnectionId()
+		if _, ok := refused[id]; ok {
+			if req.GetClose() {
+				delete(refused, id)
+			}
+			return
+		}
 		conn, ok := conns[id]
 		if !ok {
 			if req.GetClose() {
 				return
 			}
 			if cerr := checkPortForward(p, req.GetPort()); cerr != nil {
+				refused[id] = struct{}{}
 				r.log.Warn("port-forward refused", "pod", first.GetPodId(), "err", failureLogText(cerr))
 				_ = send(&runtimev1.PortForwardResponse{
 					ConnectionId: id,
