@@ -31,7 +31,8 @@ import (
 
 // TestImagesServiceServesOnlyCacheVerbs pins the node store's surface: it is an
 // internal pull cache, so it serves the cache verbs (list, fs info, prune, the
-// warm pull, the artifact pull, inspect) and the read-only SaveImage export the one-time move into
+// warm pull, the artifact pull, inspect), the removal of an operator pin an
+// older daemon left (untag) and the read-only SaveImage export the one-time move into
 // the cluster registry reads, and it answers every verb that would write a user
 // name into the store with UNIMPLEMENTED naming the cluster-registry
 // replacement.
@@ -105,7 +106,7 @@ func TestImagesServiceServesOnlyCacheVerbs(t *testing.T) {
 			_, err := client.TagImage(ctx, &runtimev1.TagImageRequest{Reference: "example.com/app:v1", Digest: "sha256:" + hexOf("x")})
 			return err
 		}},
-		{"UntagImage", false, "k3sm image untag", func() error {
+		{"UntagImage", true, "", func() error {
 			_, err := client.UntagImage(ctx, &runtimev1.UntagImageRequest{Reference: "example.com/app:v1"})
 			return err
 		}},
