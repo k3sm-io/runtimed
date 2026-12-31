@@ -257,7 +257,8 @@ func (r *Runtime) podReapDir(podID string) (string, error) {
 // recordPodProc durably records a just-spawned container's process group before
 // the spawn is acknowledged to the caller (CreatePod's return). Write failure
 // fails the container start: an unrecorded pod process would be invisible to
-// the startup reap, which is exactly the orphan class this file closes.
+// the startup reap, which is exactly the orphan class this file closes. A pod at
+// the limit on its records is such a failure too (addPodProcRecord).
 //
 // profileSHA is the digest of the profile the group was spawned under
 // (profileDigest), recorded for AttachPod's identity check.
@@ -278,7 +279,7 @@ func (r *Runtime) recordPodProc(podID, container string, pgid int, profileSHA, s
 		start = 0
 	}
 	rec := podProcRecord{PodID: podID, Container: container, Pgid: pgid, StartUnixNano: start, RuntimeVersion: r.fingerprint, ProfileSHA256: profileSHA, ShimDir: shimDir}
-	return rec, r.writePodProcRecord(rec)
+	return rec, r.addPodProcRecord(rec)
 }
 
 // recordChild adds a resident shim's container identity to rec's file (the
@@ -289,32 +290,251 @@ func (r *Runtime) recordChild(rec podProcRecord, child int, childStart int64) (p
 	return rec, r.writePodProcRecord(rec)
 }
 
+// errPodReapRecordLimit is why addPodProcRecord records no new process group for
+// a pod. Its text names no path, uid or process group.
+var errPodReapRecordLimit = errors.New("runtime: the pod is at the limit of process records, and none of their process groups is seen empty")
+
+// addPodProcRecord writes the record of a process group that was just spawned.
+// First it removes the pod's records that name nothing alive
+// (prunePodReapRecordsLocked): a container whose group was not seen empty at
+// its exit leaves its record behind, so a pod that keeps restarting would
+// otherwise fill its directory with the daemon's own records.
+//
+// When the directory would still hold more than maxPodReapDirEntries, nothing is
+// written and the error is errPodReapRecordLimit. Both other answers are worse:
+//   - a record over the limit makes the next daemon start reap the whole pod
+//     instead of attaching it, its healthy containers included;
+//   - a process that runs with no record is one that start does not know of.
+//
+// The caller kills the group it could not record and fails that container's
+// start, so neither happens. A later start of the container prunes again, and
+// succeeds once one of the recorded groups is gone. The refusal is logged once
+// for each pod, until the pod's records are removed.
+func (r *Runtime) addPodProcRecord(rec podProcRecord) error {
+	r.reapStoreMu.Lock()
+	err := r.addPodProcRecordLocked(rec)
+	warn := errors.Is(err, errPodReapRecordLimit) && !r.reapLimitWarned[rec.PodID]
+	if warn {
+		if r.reapLimitWarned == nil {
+			r.reapLimitWarned = make(map[string]bool)
+		}
+		r.reapLimitWarned[rec.PodID] = true
+	}
+	r.reapStoreMu.Unlock()
+	if warn {
+		r.log.Warn("not starting a container: its pod has as many process records as the limit allows, and none of their process groups is seen empty (logged once for this pod)",
+			"pod", rec.PodID, "container", rec.Container, "recordDir", filepath.Join(r.podReapRoot(), rec.PodID), "limit", maxPodReapDirEntries)
+	}
+	return err
+}
+
+// addPodProcRecordLocked is addPodProcRecord without its log line. reapStoreMu
+// must be held.
+func (r *Runtime) addPodProcRecordLocked(rec podProcRecord) error {
+	d, err := r.makePodReapDir(rec.PodID)
+	if err != nil {
+		return fmt.Errorf("create reap record dir for pod %s: %w", rec.PodID, err)
+	}
+	defer func() { _ = d.Close() }() // a directory: nothing to lose on close
+	room, err := r.prunePodReapRecordsLocked(d, rec.PodID, podReapRecordName(rec.Pgid))
+	if err != nil {
+		return fmt.Errorf("read reap record dir for pod %s: %w", rec.PodID, err)
+	}
+	if !room {
+		return fmt.Errorf("write reap record for pod %s: %w", rec.PodID, errPodReapRecordLimit)
+	}
+	return writePodReapRecordFile(d, rec)
+}
+
+// prunePodReapRecordsLocked removes from d, podID's opened reap record
+// directory, every entry that is of no more use (podReapEntryDone), and reports
+// whether the record file name fits in it under maxPodReapDirEntries. An entry
+// called name is about to be replaced: it is neither judged nor counted. An
+// entry that cannot be removed counts as kept.
+//
+// A directory over the limit is read again for as long as a pass removes
+// something, so each pass is bounded and the entries behind the first ones are
+// reached. reapStoreMu must be held: it is what keeps a record from gaining
+// survivors between the look at it and its removal.
+func (r *Runtime) prunePodReapRecordsLocked(d *os.File, podID, name string) (room bool, err error) {
+	for {
+		if _, err := d.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		entries, over, err := readPodReapDirEntries(d)
+		if err != nil {
+			return false, err
+		}
+		kept, pruned := 0, 0
+		for _, e := range entries {
+			switch {
+			case e.Name() == name:
+			case r.podReapEntryDone(d, e, podID) && removePodReapEntry(d, e.Name(), 0) == nil:
+				pruned++
+			default:
+				kept++
+			}
+		}
+		if !over || pruned == 0 {
+			return !over && kept < maxPodReapDirEntries, nil
+		}
+	}
+}
+
+// podReapEntryDone reports whether the entry e of d, podID's opened reap record
+// directory, is of no more use. That is the tmp file of an interrupted write
+// (the caller holds reapStoreMu, so none is in flight), or a record whose
+// process group is seen empty, the test the startup reap drops a record on
+// (startupPodReapDecision), and none of whose survivors is alive under its
+// recorded start. Every doubt answers false: a group that cannot be inspected, a
+// record that cannot be read or disagrees with its place, an unknown entry.
+func (r *Runtime) podReapEntryDone(d *os.File, e fs.DirEntry, podID string) bool {
+	name := e.Name()
+	if !isPodReapRecordName(name) {
+		return e.Type().IsRegular() && strings.HasSuffix(name, podReapTmpSuffix)
+	}
+	data, err := readPodReapRecordFile(d, name)
+	if err != nil {
+		return false
+	}
+	var rec podProcRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return false
+	}
+	if err := checkPodReapRecordIdentity(rec, podID, name); err != nil {
+		return false
+	}
+	if members, ok := r.procGroup(rec.Pgid); !ok || len(members) > 0 {
+		return false
+	}
+	for _, s := range rec.Survivors {
+		if start, ok := r.procStart(s.Pid); ok && start == s.StartUnixNano {
+			return false
+		}
+	}
+	return true
+}
+
 // writePodProcRecord writes rec to <podreap>/<podID>/<pgid>.json through a tmp
-// file and a rename, so a reader sees the old record or the new one.
+// file and a rename, so a reader sees the old record or the new one. It applies
+// no limit: it is for a record that is already there, and for survivors
+// (retainPodProcRecord). A new group's record goes through addPodProcRecord.
 func (r *Runtime) writePodProcRecord(rec podProcRecord) error {
 	r.reapStoreMu.Lock()
 	defer r.reapStoreMu.Unlock()
-	podID, pgid := rec.PodID, rec.Pgid
-	dir, err := r.podReapDir(podID)
+	d, err := r.makePodReapDir(rec.PodID)
 	if err != nil {
-		return fmt.Errorf("reap record dir for pod %s: %w", podID, err)
+		return fmt.Errorf("create reap record dir for pod %s: %w", rec.PodID, err)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create reap record dir for pod %s: %w", podID, err)
+	defer func() { _ = d.Close() }() // a directory: nothing to lose on close
+	return writePodReapRecordFile(d, rec)
+}
+
+// podReapRecordName is the file name of process group pgid's record.
+func podReapRecordName(pgid int) string { return strconv.Itoa(pgid) + ".json" }
+
+// podReapEntryCall runs call, a system call on the entry name of the opened
+// directory d, again for as long as a signal interrupts it. Its error names op
+// and the entry's path.
+func podReapEntryCall(op string, d *os.File, name string, call func(dirfd int) error) error {
+	for {
+		err := call(int(d.Fd()))
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EINTR) {
+			return &fs.PathError{Op: op, Path: filepath.Join(d.Name(), name), Err: err}
+		}
 	}
+}
+
+// removePodReapEntry removes the entry name of the opened directory d. A symlink
+// is removed itself, never its target. flags is 0 for a file, or
+// unix.AT_REMOVEDIR for a directory, which must be empty. name must be a single
+// path component.
+func removePodReapEntry(d *os.File, name string, flags int) error {
+	return podReapEntryCall("unlinkat", d, name, func(dirfd int) error {
+		return unix.Unlinkat(dirfd, name, flags)
+	})
+}
+
+// makePodReapDir opens podID's reap record directory, creating it and the store
+// root when they are missing. Neither may be a symlink: the readers refuse one,
+// so a record written through it would never be read back.
+func (r *Runtime) makePodReapDir(podID string) (*os.File, error) {
+	if _, err := image.ParsePodID(podID); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(r.podReapRoot(), 0o700); err != nil {
+		return nil, err
+	}
+	root, err := openPodReapDir(r.podReapRoot())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }() // a directory: nothing to lose on close
+	err = podReapEntryCall("mkdirat", root, podID, func(dirfd int) error {
+		return unix.Mkdirat(dirfd, podID, 0o700)
+	})
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	return openPodReapEntry(root, podID, unix.O_DIRECTORY)
+}
+
+// writePodReapRecordFile writes rec's file in d, its pod's opened reap record
+// directory, through a tmp file and a rename. The tmp file is always a new one:
+// what an interrupted write left under that name is removed first, so nothing
+// that already exists is written through.
+func writePodReapRecordFile(d *os.File, rec podProcRecord) error {
 	data, err := json.Marshal(rec)
 	if err != nil {
-		return fmt.Errorf("marshal reap record for pod %s: %w", podID, err)
+		return fmt.Errorf("marshal reap record for pod %s: %w", rec.PodID, err)
 	}
-	final := filepath.Join(dir, strconv.Itoa(pgid)+".json")
+	final := podReapRecordName(rec.Pgid)
 	tmp := final + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("write reap record for pod %s: %w", podID, err)
+	_ = removePodReapEntry(d, tmp, 0) // one that is still there fails the create below
+	var fd int
+	err = podReapEntryCall("openat", d, tmp, func(dirfd int) error {
+		var err error
+		fd, err = unix.Openat(dirfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("write reap record for pod %s: %w", rec.PodID, err)
 	}
-	if err := os.Rename(tmp, final); err != nil {
-		return fmt.Errorf("commit reap record for pod %s: %w", podID, err)
+	f := os.NewFile(uintptr(fd), filepath.Join(d.Name(), tmp))
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return fmt.Errorf("write reap record for pod %s: %w", rec.PodID, err)
+	}
+	err = podReapEntryCall("renameat", d, final, func(dirfd int) error {
+		return unix.Renameat(dirfd, tmp, dirfd, final)
+	})
+	if err != nil {
+		return fmt.Errorf("commit reap record for pod %s: %w", rec.PodID, err)
 	}
 	return nil
+}
+
+// withPodReapDirLocked calls fn with the opened store root and podID's opened
+// reap record directory in it, and closes both. fn does not run when either is
+// missing or is not a real directory. reapStoreMu must be held.
+func (r *Runtime) withPodReapDirLocked(podID string, fn func(root, d *os.File)) {
+	if _, err := image.ParsePodID(podID); err != nil {
+		return // an unvalidated id never produced a record
+	}
+	root, err := openPodReapDir(r.podReapRoot())
+	if err != nil {
+		return
+	}
+	defer func() { _ = root.Close() }() // a directory: nothing to lose on close
+	d, err := openPodReapEntry(root, podID, unix.O_DIRECTORY)
+	if err != nil {
+		return
+	}
+	defer func() { _ = d.Close() }() // a directory: nothing to lose on close
+	fn(root, d)
 }
 
 // removePodProcRecord drops a container's process-group record once its group
@@ -322,14 +542,12 @@ func (r *Runtime) writePodProcRecord(rec podProcRecord) error {
 // identity check drops it unsignaled). The pod's directory goes with its last
 // record.
 func (r *Runtime) removePodProcRecord(podID string, pgid int) {
-	dir, err := r.podReapDir(podID)
-	if err != nil {
-		return // an unvalidated id never produced a record
-	}
 	r.reapStoreMu.Lock()
 	defer r.reapStoreMu.Unlock()
-	_ = os.Remove(filepath.Join(dir, strconv.Itoa(pgid)+".json"))
-	r.dropEmptyPodReapDirLocked(dir)
+	r.withPodReapDirLocked(podID, func(root, d *os.File) {
+		_ = removePodReapEntry(d, podReapRecordName(pgid), 0)
+		r.dropEmptyPodReapDirLocked(root, d, podID)
+	})
 }
 
 // podReapTmpSuffix is the suffix of a record write that has not been renamed
@@ -342,20 +560,14 @@ func isPodReapRecordName(name string) bool {
 	return filepath.Ext(name) == ".json"
 }
 
-// dropEmptyPodReapDirLocked removes a pod's reap directory when no committed
-// record is left in it. Every write holds reapStoreMu, which the caller holds
-// too, so a tmp file found here is the debris of an interrupted write, not one
-// in flight, and goes with the directory. Any other entry (a record, a
-// subdirectory, an unknown name) keeps the directory: this never removes
-// anything it cannot name. A directory the readers refuse (a symlink, or one
-// over maxPodReapDirEntries) is left as it is. Best-effort. reapStoreMu must be
-// held.
-func (r *Runtime) dropEmptyPodReapDirLocked(dir string) {
-	d, err := openPodReapDir(dir)
-	if err != nil {
-		return
-	}
-	defer func() { _ = d.Close() }() // read only: nothing to lose on close
+// dropEmptyPodReapDirLocked removes d, podID's reap directory in the opened store
+// root, when no committed record is left in it. d must be freshly opened. Every
+// write holds reapStoreMu, which the caller holds too, so a tmp file found here
+// is the debris of an interrupted write, not one in flight, and goes with the
+// directory. Any other entry (a record, a subdirectory, an unknown name) keeps
+// the directory: this never removes anything it cannot name. A directory over
+// maxPodReapDirEntries is left as it is. Best-effort. reapStoreMu must be held.
+func (r *Runtime) dropEmptyPodReapDirLocked(root, d *os.File, podID string) {
 	entries, over, err := readPodReapDirEntries(d)
 	if err != nil || over {
 		return
@@ -363,17 +575,19 @@ func (r *Runtime) dropEmptyPodReapDirLocked(dir string) {
 	var debris []string
 	for _, e := range entries {
 		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), podReapTmpSuffix) {
-			debris = append(debris, filepath.Join(dir, e.Name()))
+			debris = append(debris, e.Name())
 			continue
 		}
 		return
 	}
-	for _, f := range debris {
-		_ = os.Remove(f)
+	for _, name := range debris {
+		_ = removePodReapEntry(d, name, 0)
 	}
-	// os.Remove on a directory is rmdir: it refuses a non-empty one, so a file
-	// that appeared despite the lock is never deleted with it.
-	_ = os.Remove(dir)
+	// This is rmdir: it refuses a non-empty directory, so a file that appeared
+	// despite the lock is never deleted with it.
+	if removePodReapEntry(root, podID, unix.AT_REMOVEDIR) == nil {
+		delete(r.reapLimitWarned, podID)
+	}
 }
 
 // podHasReapRecord reports whether the pod-reap store holds a committed record
@@ -407,8 +621,12 @@ func (r *Runtime) podHasReapRecord(podID string) (has, ok bool) {
 // the reap dropped are gone, and also clears the empty directories earlier
 // builds left behind. Best-effort.
 func (r *Runtime) sweepEmptyPodReapDirs() {
-	root := r.podReapRoot()
-	entries, err := os.ReadDir(root)
+	root, err := openPodReapDir(r.podReapRoot())
+	if err != nil {
+		return
+	}
+	entries, err := root.ReadDir(-1)
+	_ = root.Close() // a directory: nothing to lose on close
 	if err != nil {
 		return
 	}
@@ -416,12 +634,12 @@ func (r *Runtime) sweepEmptyPodReapDirs() {
 		if !e.IsDir() {
 			continue
 		}
-		dir, err := r.podReapDir(e.Name())
-		if err != nil {
-			continue // not a pod id: never ours to remove
-		}
+		// A name that is not a pod id is never ours to remove, and is skipped.
+		podID := e.Name()
 		r.reapStoreMu.Lock()
-		r.dropEmptyPodReapDirLocked(dir)
+		r.withPodReapDirLocked(podID, func(root, d *os.File) {
+			r.dropEmptyPodReapDirLocked(root, d, podID)
+		})
 		r.reapStoreMu.Unlock()
 	}
 }
@@ -455,13 +673,18 @@ type keptSurvivors struct {
 // leader, and the create guard (recordedGroupAlive) would refuse the pod id for
 // as long as that process lives. It is never read from the process table here:
 // by now the pid may name another process. A start already in the file wins.
+//
+// The entry limit is not applied. The survivors already run, so refusing the
+// record would only lose their names, while a directory over the limit still has
+// the pod reaped at the next start. The record is normally there already, so
+// this seldom adds an entry.
 func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderStart int64, survivors []ReapSurvivor) error {
 	dir, err := r.podReapDir(podID)
 	if err != nil {
 		return err
 	}
 	var rec podProcRecord
-	name := strconv.Itoa(pgid) + ".json"
+	name := podReapRecordName(pgid)
 	data, err := readPodReapRecord(dir, name)
 	switch {
 	case err == nil:
@@ -501,21 +724,24 @@ func (r *Runtime) retirePodReapRecords(podID string, keep map[int]keptSurvivors)
 		r.removePodReapRecords(podID)
 		return
 	}
-	dir, err := r.podReapDir(podID)
-	if err != nil {
-		return
-	}
 	r.reapStoreMu.Lock()
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		pgid, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
-		if err == nil && filepath.Ext(e.Name()) == ".json" {
-			if _, kept := keep[pgid]; kept {
-				continue
+	delete(r.reapLimitWarned, podID)
+	r.withPodReapDirLocked(podID, func(_, d *os.File) {
+		entries, _ := d.ReadDir(-1)
+		for _, e := range entries {
+			pgid, err := strconv.Atoi(strings.TrimSuffix(e.Name(), ".json"))
+			if err == nil && filepath.Ext(e.Name()) == ".json" {
+				if _, kept := keep[pgid]; kept {
+					continue
+				}
 			}
+			flags := 0
+			if e.IsDir() {
+				flags = unix.AT_REMOVEDIR
+			}
+			_ = removePodReapEntry(d, e.Name(), flags)
 		}
-		_ = os.Remove(filepath.Join(dir, e.Name()))
-	}
+	})
 	// Released before the retains below: writePodProcRecord takes the lock
 	// itself, and recreates the directory if it has to.
 	r.reapStoreMu.Unlock()
@@ -535,6 +761,9 @@ func (r *Runtime) removePodReapRecords(podID string) {
 	}
 	r.reapStoreMu.Lock()
 	defer r.reapStoreMu.Unlock()
+	delete(r.reapLimitWarned, podID)
+	// By path for the store's parents only: RemoveAll removes a symlink itself,
+	// and works below a directory it has opened.
 	_ = os.RemoveAll(dir)
 }
 
@@ -1341,7 +1570,9 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	for _, f := range store.quarantine {
 		r.log.Warn("removing malformed reap record", "path", f)
 		r.reapStoreMu.Lock()
-		_ = os.Remove(f)
+		r.withPodReapDirLocked(filepath.Base(filepath.Dir(f)), func(_, d *os.File) {
+			_ = removePodReapEntry(d, filepath.Base(f), 0)
+		})
 		r.reapStoreMu.Unlock()
 	}
 	r.sweepEmptyPodReapDirs()

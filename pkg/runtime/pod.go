@@ -3052,7 +3052,11 @@ func shimDirStartError(name string, err error) error {
 // procRecordStartError is the start failure for container name whose process
 // group could not be recorded; err names the reap-record path.
 func procRecordStartError(name string, err error) error {
-	return withClientMessage(fmt.Sprintf("container %q could not be started: its process record could not be written; the daemon log has the cause", name),
+	why := "its process record could not be written"
+	if errors.Is(err, errPodReapRecordLimit) {
+		why = "too many earlier processes of the pod may still be running"
+	}
+	return withClientMessage(fmt.Sprintf("container %q could not be started: %s; the daemon log has the cause", name, why),
 		fmt.Errorf("record container %s process group: %w", name, err))
 }
 

@@ -53,7 +53,9 @@ func credentialScopeBox(rt *Runtime, podID string) *runtimev1.PodBox {
 func TestCredentialVolumeScopedToItsContainers(t *testing.T) {
 	be := &recordingExecBackend{}
 	w := newBlockingWaiter()
-	rt := newTestRuntime(t, Deps{Backend: be, Waiter: w, Resolver: fakeResolver{}})
+	// Both containers' groups are live: a start prunes the records of empty ones.
+	groups := fakeGroups{members: map[int][]supervisor.ProcMember{1001: {mem(1001, 1)}, 1002: {mem(1002, 1)}}}
+	rt := newTestRuntime(t, Deps{Backend: be, Waiter: w, Resolver: fakeResolver{}, ProcGroup: groups.inspect})
 	const podID = "pod-cred-scope"
 	mustCreatePod(t, rt, credentialScopeBox(rt, podID))
 	defer func() { w.release(1001); w.release(1002) }()

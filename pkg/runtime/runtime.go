@@ -591,9 +591,13 @@ type Runtime struct {
 	// reapStoreMu serializes every write and removal under the pod-reap store
 	// (<root>/podreap/<pod>/), so a pod's directory can be removed with its last
 	// record without racing a writer that has created the directory and not
-	// yet committed its file. It is a leaf lock: nothing else is acquired while
-	// it is held.
+	// yet committed its file. It is a leaf lock: no other lock of the runtime is
+	// acquired while it is held. procGroup and procStart may be called under it.
 	reapStoreMu sync.Mutex
+	// reapLimitWarned holds the pods whose full reap record directory has been
+	// logged (addPodProcRecord), until their records are removed. Guarded by
+	// reapStoreMu.
+	reapLimitWarned map[string]bool
 
 	// fingerprint identifies the build of this daemon (runtimeFingerprint). It
 	// is written into every podreap record and AttachPod adopts only records

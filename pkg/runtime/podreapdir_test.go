@@ -43,13 +43,18 @@ func reapDirExists(t *testing.T, rt *Runtime, podID string) bool {
 	return err == nil
 }
 
+// liveLeader reports every process group as its leader alone, alive.
+func liveLeader(pgid int) ([]supervisor.ProcMember, bool) {
+	return []supervisor.ProcMember{mem(pgid, 9)}, true
+}
+
 // TestPodReapDirRemovedWithLastRecord pins that a pod's reap-record directory
 // goes with its last record, on every path that removes records, so empty
 // podreap/<id> dirs no longer accumulate. It also pins that an empty dir left
 // by an older build no longer reads as a durable process record.
 func TestPodReapDirRemovedWithLastRecord(t *testing.T) {
 	t.Run("per-pgid removal keeps the dir until the last record", func(t *testing.T) {
-		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }})
+		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }, ProcGroup: liveLeader})
 		for _, pgid := range []int{100, 200} {
 			if _, err := rt.recordPodProc(reapDirPod, "c", pgid, "", ""); err != nil {
 				t.Fatalf("recordPodProc: %v", err)
@@ -66,7 +71,7 @@ func TestPodReapDirRemovedWithLastRecord(t *testing.T) {
 	})
 
 	t.Run("a stray tmp file does not keep the dir", func(t *testing.T) {
-		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }})
+		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }, ProcGroup: liveLeader})
 		if _, err := rt.recordPodProc(reapDirPod, "c", 100, "", ""); err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +86,7 @@ func TestPodReapDirRemovedWithLastRecord(t *testing.T) {
 	})
 
 	t.Run("retire with survivors keeps the dir, then the last removal drops it", func(t *testing.T) {
-		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }})
+		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }, ProcGroup: liveLeader})
 		for _, pgid := range []int{100, 200} {
 			if _, err := rt.recordPodProc(reapDirPod, "c", pgid, "", ""); err != nil {
 				t.Fatal(err)
@@ -154,7 +159,7 @@ func TestPodReapDirRemovedWithLastRecord(t *testing.T) {
 	})
 
 	t.Run("concurrent writes and removals never lose a committed record", func(t *testing.T) {
-		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }})
+		rt := newTestRuntime(t, Deps{ProcStartTime: func(int) (int64, bool) { return 9, true }, ProcGroup: liveLeader})
 		var wg sync.WaitGroup
 		errs := make(chan error, 200)
 		for i := range 100 {
