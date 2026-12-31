@@ -97,6 +97,16 @@ func TestExecRewriteFollowsShebangs(t *testing.T) {
 			[]string{"/usr/bin/time", "-l", "/bin/zsh", "-c", "x"}, dir + "/time", []string{"/usr/bin/time", "-l", "/bin/zsh", "-c", "x"}},
 		{"timeout in front of a build", dir, nil, "/usr/bin/timeout",
 			[]string{"/usr/bin/timeout", "60", "/bin/zsh", "-c", "x"}, dir + "/timeout", []string{"/usr/bin/timeout", "60", "/bin/zsh", "-c", "x"}},
+		{"nice in front of a build", dir, nil, "/usr/bin/nice",
+			[]string{"/usr/bin/nice", "-n", "5", "/bin/zsh", "-c", "x"}, dir + "/nice", []string{"/usr/bin/nice", "-n", "5", "/bin/zsh", "-c", "x"}},
+		{"nohup in front of a build", dir, nil, "/usr/bin/nohup",
+			[]string{"/usr/bin/nohup", "/bin/zsh", "-c", "x"}, dir + "/nohup", []string{"/usr/bin/nohup", "/bin/zsh", "-c", "x"}},
+		{"script in front of a build", dir, nil, "/usr/bin/script",
+			[]string{"/usr/bin/script", "-q", "/dev/null", "/bin/zsh", "-c", "x"}, dir + "/script", []string{"/usr/bin/script", "-q", "/dev/null", "/bin/zsh", "-c", "x"}},
+		{"stdbuf in front of a build", dir, nil, "/usr/bin/stdbuf",
+			[]string{"/usr/bin/stdbuf", "-oL", "/bin/zsh", "-c", "x"}, dir + "/stdbuf", []string{"/usr/bin/stdbuf", "-oL", "/bin/zsh", "-c", "x"}},
+		{"caffeinate in front of a build", dir, nil, "/usr/bin/caffeinate",
+			[]string{"/usr/bin/caffeinate", "-i", "/bin/zsh", "-c", "x"}, dir + "/caffeinate", []string{"/usr/bin/caffeinate", "-i", "/bin/zsh", "-c", "x"}},
 		{"argv0-dispatch alias keeps its name", dir, nil, "/usr/bin/zcat",
 			[]string{"zcat", "f.gz"}, dir + "/gunzip", []string{"zcat", "f.gz"}},
 		{"#!/usr/bin/awk -f script: the awk copy, kernel argv shape", dir, nil, "/opt/app/report.awk",
@@ -352,6 +362,48 @@ func TestShadowRewriteReachesTheSpawn(t *testing.T) {
 			t.Errorf("launch payload Argv0 = %+v, want none with the feature off", spec.Launch)
 		}
 	})
+}
+
+// TestShadowedLauncherKeepsTheShimVariable proves that a container started
+// under a launcher is handed both halves of what keeps the path shim loaded
+// below it: the launcher's re-signed copy as the exec file, and the insert
+// variable with the shadow directory in the environment. It does not exec
+// anything, so that dyld honours the variable in the copy is not shown here.
+func TestShadowedLauncherKeepsTheShimVariable(t *testing.T) {
+	const dir = "/Library/k3sm/shadow"
+	trusted := func(p string) (shadowexec.Stat, error) {
+		if p == dir {
+			return shadowexec.Stat{Mode: unix.S_IFDIR | 0o755}, nil
+		}
+		return shadowexec.Stat{Mode: unix.S_IFREG | 0o755}, nil
+	}
+	for _, name := range []string{"time", "timeout", "nice", "nohup", "script", "stdbuf", "caffeinate"} {
+		t.Run(name, func(t *testing.T) {
+			rt := newTestRuntimeCfg(t, Config{ShadowBinDir: dir, PathShimPath: testShim}, Deps{})
+			rt.shadowLstat = trusted
+			host := "/usr/bin/" + name
+			box := hostBinBox(rt, "pod-launcher")
+			c := box.GetContainers()[0]
+			c.Image = NativeImage
+			c.Command = []string{host, "/bin/zsh", "-c", "x"}
+
+			argv, argv0, gate := rt.hostExecPlan(box, c, box.GetSandboxProfile().GetDataVolumePath(),
+				resolvedBinary{path: host, argv: c.GetCommand(), program: host, hostBinary: true})
+			if want := []string{dir + "/" + name, "/bin/zsh", "-c", "x"}; !slices.Equal(argv, want) {
+				t.Errorf("exec argv = %q, want %q", argv, want)
+			}
+			if argv0 != host || gate != host {
+				t.Errorf("argv[0] = %q, gate path = %q, want %q for both", argv0, gate, host)
+			}
+			env := mustEnv(t, rt, box, c)
+			if got := mustEnvValue(t, env, dyldInsertEnv); got != testShim {
+				t.Errorf("%s = %q, want %q", dyldInsertEnv, got, testShim)
+			}
+			if got := mustEnvValue(t, env, shadowexec.DirEnv); got != dir {
+				t.Errorf("%s = %q, want %q", shadowexec.DirEnv, got, dir)
+			}
+		})
+	}
 }
 
 // TestShimInactiveConditionFromCodeSignFlags proves the detection's wiring:

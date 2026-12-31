@@ -28,7 +28,9 @@ limitations under the License.
 // neither restricted nor platform, so the interposers stay loaded.
 //
 // A program that only runs another one needs a copy as much as a shell does:
-// time and timeout are listed so a build started under either keeps the shim.
+// time, timeout, nice, nohup, script, stdbuf and caffeinate are listed so a
+// build started under any of them keeps the shim. arch is not: it chooses the
+// CPU slice of the program it runs, and a copy is not known to choose the same.
 //
 // # Three consumers, one list
 //
