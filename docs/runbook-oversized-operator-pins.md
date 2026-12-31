@@ -30,31 +30,35 @@ the text. If your daemon uses another, change it in each command. Every command
 checks its file first and prints `refused` when it is not usable. `refused`
 means stop, not try another way.
 
+**The only recovery you can run today is moving the whole record aside**, which
+drops every pin (below). The daemon has a call that drops one pin and keeps the
+others, `UntagImage`, but no shipped command uses it yet. `k3sm image untag` is
+something else: it removes a name from the cluster registry.
+
 ## List the pins
 
+Do this first, and keep the output: it is what you lose by moving the record.
+
 ```
-sudo /bin/sh -c 'if [ -f "$1" ] && [ ! -L "$1" ]; then /usr/bin/grep -oE "\"reference\":\"[^\"]*\",\"platform\":[{][^}]*[}]" "$1" | /bin/cat -v; else echo "refused, not a regular file: $1" >&2; exit 1; fi' sh '/var/lib/k3sm/operator/images.json'
+sudo /bin/sh -c 'if [ ! -f "$1" ] || [ -L "$1" ]; then echo "refused, not a regular file: $1" >&2; exit 1; fi; out=$(/usr/bin/grep -oE "\"reference\":\"[^\"]*\",\"platform\":[{][^}]*[}]" "$1" | /bin/cat -v); if [ -n "$out" ]; then printf "%s\n" "$out"; else echo "nothing found in the form the daemon writes; this does not prove that the record has no pins: $1"; fi' sh '/var/lib/k3sm/operator/images.json'
 ```
 
-## Drop one pin and keep the others
+It finds pins only in the form the daemon writes. When it finds nothing, or the
+log says that the record cannot be read, the record may still hold pins.
 
-Use this when the record is over its limits. The `UntagImage` call of the
-daemon's `Images` service removes the one pin its `reference` and `platform`
-name. It is the only call that reads a larger record, up to eight times each
-limit. Repeat it until the record is within the limits; the next prune then runs.
+The list does not show layer counts. When one image is over the layer limit, the
+daemon log line names it, in this form (a log may put a backslash before each
+quote):
 
-- Without a `platform` it removes the image's single pin. When there are pins for
-  several platforms it removes nothing and says so.
-- When one image has more than 4096 layers, remove that pin first. Any other
-  removal is refused while it is listed. With two such images, use the section
-  below.
-- It deletes no content. The next prune does, for what no pod uses.
+```
+image "<name>" (<os>/<architecture>) in the record is over the limit of 4096 layers
+```
 
-`k3sm image untag` is not this call: it removes a name from the cluster registry.
+The platform can have more parts, such as `darwin/arm64/v8`. The line names the
+first such image only, and cuts a name longer than 96 bytes.
 
 ## Move the whole record aside
 
-Use this when the record cannot be read, or when no pin in it is still wanted.
 **This drops every pin.** An image that no pod uses can then be deleted, and is
 pulled again when it is next needed. An image that a pod uses stays protected by
 the pod's own record.

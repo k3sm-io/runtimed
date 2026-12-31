@@ -48,12 +48,12 @@ type operatorPin struct {
 func newOperatorPin(ref, os string, n int) operatorPin {
 	layers := make([]string, n)
 	for i := range layers {
-		layers[i] = fmt.Sprintf("sha256:%064x", i)
+		layers[i] = "sha256:" + hexOf(fmt.Sprintf("%s %s %d", ref, os, i))
 	}
 	return operatorPin{
 		Reference: ref,
 		Platform:  map[string]string{"os": os, "architecture": "arm64", "variant": "v8"},
-		Config:    "sha256:" + hexOf(ref),
+		Config:    "sha256:" + hexOf(ref+" "+os),
 		Layers:    layers,
 	}
 }
@@ -78,30 +78,33 @@ func TestUntagImageRemovesOneOperatorPin(t *testing.T) {
 		refA = "example.com/pins:a"
 		refB = "example.com/pins:b"
 	)
-	two := operatorPinRecord(t, newOperatorPin(refA, "darwin", 1), newOperatorPin(refB, "darwin", 1))
-	multi := operatorPinRecord(t, newOperatorPin(refA, "darwin", 1), newOperatorPin(refA, "linux", 1))
+	pinA, pinB := newOperatorPin(refA, "darwin", 2), newOperatorPin(refB, "darwin", 3)
+	two := operatorPinRecord(t, pinA, pinB)
+	multi := operatorPinRecord(t, pinA, newOperatorPin(refA, "linux", 1))
+	upperA := newOperatorPin("example.com/pins:A", "darwin", 1)
+	untagged := newOperatorPin("example.com/pins", "darwin", 1)
+	latest := newOperatorPin("example.com/pins:latest", "darwin", 1)
+	// sameKey is pinA's key in another spelling, naming other content.
+	sameKey := newOperatorPin(refA, "darwin", 1)
+	sameKey.Platform = map[string]string{"os": "Darwin", "architecture": "arm64"}
 
 	// Each pin is at the layer limit and serializes to over 74 bytes a layer, so
 	// together they are over the 8 MiB limit of a normal read, and within it
 	// with any one of them gone.
 	var huge []operatorPin
-	var hugeLeft []string
 	for i := range (8<<20)/(74*image.MaxManifestLayers) + 1 {
 		ref := fmt.Sprintf("example.com/huge:v%02d", i)
 		huge = append(huge, newOperatorPin(ref, "darwin", image.MaxManifestLayers))
-		if i > 0 {
-			hugeLeft = append(hugeLeft, ref+" darwin")
-		}
 	}
-	deep := operatorPinRecord(t, newOperatorPin(refA, "darwin", image.MaxManifestLayers+1), newOperatorPin(refB, "darwin", 1))
+	deep := operatorPinRecord(t, newOperatorPin(refA, "darwin", image.MaxManifestLayers+1), pinB)
 
 	for _, tc := range []struct {
 		name   string
 		record []byte // nil: no record
 		req    *runtimev1.UntagImageRequest
 		want   codes.Code
-		// wantPins are the pins left after a removal.
-		wantPins []string
+		// wantPins are the pins left after a removal, content included.
+		wantPins []operatorPin
 		// wantLog is set for a record the normal read refuses: the detail that
 		// must be in the daemon log and in no reply.
 		wantLog string
@@ -111,17 +114,17 @@ func TestUntagImageRemovesOneOperatorPin(t *testing.T) {
 		{
 			name: "one of two pins", record: two,
 			req:  &runtimev1.UntagImageRequest{Reference: refA, Platform: &runtimev1.Platform{Os: "darwin", Architecture: "arm64"}},
-			want: codes.OK, wantPins: []string{refB + " darwin"},
+			want: codes.OK, wantPins: []operatorPin{pinB},
 		},
 		{
 			name: "no platform selects the single pin", record: two,
 			req:  &runtimev1.UntagImageRequest{Reference: refB},
-			want: codes.OK, wantPins: []string{refA + " darwin"},
+			want: codes.OK, wantPins: []operatorPin{pinA},
 		},
 		{
 			name: "one platform of two", record: multi,
 			req:  &runtimev1.UntagImageRequest{Reference: refA, Platform: &runtimev1.Platform{Os: "linux", Architecture: "arm64"}},
-			want: codes.OK, wantPins: []string{refA + " darwin"},
+			want: codes.OK, wantPins: []operatorPin{pinA},
 		},
 		{
 			name: "no platform and two pins", record: multi,
@@ -137,6 +140,31 @@ func TestUntagImageRemovesOneOperatorPin(t *testing.T) {
 			name: "a platform not pinned", record: two,
 			req:  &runtimev1.UntagImageRequest{Reference: refA, Platform: &runtimev1.Platform{Os: "linux", Architecture: "arm64"}},
 			want: codes.NotFound,
+		},
+		{
+			name: "a tag in another case is another pin", record: operatorPinRecord(t, pinA, upperA),
+			req:  &runtimev1.UntagImageRequest{Reference: refA},
+			want: codes.OK, wantPins: []operatorPin{upperA},
+		},
+		{
+			name: "a tag in another case not pinned", record: two,
+			req:  &runtimev1.UntagImageRequest{Reference: upperA.Reference},
+			want: codes.NotFound,
+		},
+		{
+			name: "the latest tag is not the untagged name", record: operatorPinRecord(t, untagged, latest),
+			req:  &runtimev1.UntagImageRequest{Reference: latest.Reference},
+			want: codes.OK, wantPins: []operatorPin{untagged},
+		},
+		{
+			name: "two entries of one key are one pin", record: operatorPinRecord(t, pinA, sameKey, pinB),
+			req:  &runtimev1.UntagImageRequest{Reference: refA},
+			want: codes.OK, wantPins: []operatorPin{pinB},
+		},
+		{
+			name: "a blank platform is not an unset one", record: two,
+			req:  &runtimev1.UntagImageRequest{Reference: refA, Platform: &runtimev1.Platform{Os: " ", Architecture: "\t"}},
+			want: codes.InvalidArgument,
 		},
 		{
 			name: "no record",
@@ -156,12 +184,12 @@ func TestUntagImageRemovesOneOperatorPin(t *testing.T) {
 		{
 			name: "one pin of an oversized record", record: operatorPinRecord(t, huge...),
 			req:  &runtimev1.UntagImageRequest{Reference: huge[0].Reference},
-			want: codes.OK, wantPins: hugeLeft, wantLog: "exceeds 8388608 bytes", tooLarge: true,
+			want: codes.OK, wantPins: huge[1:], wantLog: "exceeds 8388608 bytes", tooLarge: true,
 		},
 		{
 			name: "the pin over the layer limit", record: deep,
 			req:  &runtimev1.UntagImageRequest{Reference: refA},
-			want: codes.OK, wantPins: []string{refB + " darwin"}, wantLog: "limit of 4096 layers", tooLarge: true,
+			want: codes.OK, wantPins: []operatorPin{pinB}, wantLog: "example.com/pins:a", tooLarge: true,
 		},
 		{
 			name: "a pin beside one over the layer limit", record: deep,
@@ -271,12 +299,55 @@ func TestUntagImageRemovesOneOperatorPin(t *testing.T) {
 			if err != nil {
 				t.Fatalf("OperatorImageRoots after the removal: %v", err)
 			}
-			var pins []string
-			for _, r := range roots {
-				pins = append(pins, r.Reference+" "+r.Platform.OS)
+			if len(roots) != len(tc.wantPins) {
+				t.Fatalf("%d pins after the removal, want %d", len(roots), len(tc.wantPins))
 			}
-			if !slices.Equal(pins, tc.wantPins) {
-				t.Errorf("pins after the removal = %v, want %v", pins, tc.wantPins)
+			for i, want := range tc.wantPins {
+				got := roots[i]
+				if got.Reference != want.Reference || got.Platform.OS != want.Platform["os"] {
+					t.Errorf("pin %d after the removal is %s for %s, want %s for %s",
+						i, got.Reference, got.Platform, want.Reference, want.Platform["os"])
+				}
+				if got.Root.Config != want.Config || !slices.Equal(got.Root.Layers, want.Layers) {
+					t.Errorf("the content of pin %s changed in the removal of another", want.Reference)
+				}
+			}
+		})
+	}
+}
+
+// TestPullImageDiskPressureNamesNoHostPath pins that a pull refused for space
+// answers with constant text, and that the daemon log has the store's path.
+func TestPullImageDiskPressureNamesNoHostPath(t *testing.T) {
+	const hostPath = "/private/store"
+	for _, tc := range []struct {
+		name string
+		err  error
+		// want is the sentinel whose text the client reads.
+		want error
+	}{
+		{
+			name: "below the floor", want: image.ErrPullRefusedDiskPressure,
+			err: fmt.Errorf("pull: %w: 1 bytes free on %s, 2 required", image.ErrPullRefusedDiskPressure, hostPath),
+		},
+		{
+			name: "free space unknown", want: image.ErrFreeSpaceUnknown,
+			err: fmt.Errorf("pull: %w: %w on %s: EIO", image.ErrPullRefusedDiskPressure, image.ErrFreeSpaceUnknown, hostPath),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &lockedBuffer{}
+			rt := newTestRuntimeCfg(t, Config{Logger: slog.New(slog.NewTextHandler(logs, nil))}, Deps{Puller: &fakePuller{err: tc.err}})
+			_, err := (&imagesService{rt: rt}).PullImage(context.Background(), &runtimev1.PullImageRequest{Reference: "example.com/app:v1"})
+			if status.Code(err) != codes.ResourceExhausted {
+				t.Fatalf("PullImage = %v, want ResourceExhausted", err)
+			}
+			msg := status.Convert(err).Message()
+			if strings.Contains(msg, hostPath) || !strings.Contains(msg, tc.want.Error()) {
+				t.Errorf("PullImage answered %q, want %q and no host path", msg, tc.want)
+			}
+			if !strings.Contains(logs.String(), hostPath) {
+				t.Errorf("the daemon log does not name %s:\n%s", hostPath, logs)
 			}
 		})
 	}

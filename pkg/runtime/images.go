@@ -261,7 +261,7 @@ func operatorRecordError(err error) error {
 	switch {
 	case errors.Is(err, image.ErrOperatorReferencesTooLarge):
 		return withClientMessage("the operator image pin record is over its limits; "+
-			"untag a pin it lists or move the record out of the image store; the daemon log has the cause", err)
+			"to recover, move it out of the image store, which drops every pin; the daemon log has the cause", err)
 	case errors.Is(err, image.ErrOperatorReferencesUnreadable):
 		return withClientMessage("the operator image pin record cannot be read; the daemon log has the cause", err)
 	}
@@ -316,6 +316,10 @@ func (s *imagesService) PullImage(ctx context.Context, req *runtimev1.PullImageR
 	}
 	res, err := s.rt.puller.Pull(ctx, ref, nil, policy, req.GetPolicy())
 	if err != nil {
+		if errors.Is(err, image.ErrPullRefusedDiskPressure) {
+			// The client reads a fixed sentence, so the figures are logged here.
+			s.rt.log.Warn("image pull refused for disk pressure", "root", s.rt.cache.Root(), "err", failureLogText(err))
+		}
 		return nil, pullStatusError(err)
 	}
 	// Nothing names the pulled blobs, so they are reclaimable the moment the
@@ -410,6 +414,11 @@ func (s *imagesService) UntagImage(ctx context.Context, req *runtimev1.UntagImag
 	}
 	var platform image.Platform // zero: the reference's single pin
 	if p := requestedPlatform(req.GetPlatform()); p != nil {
+		if *p == (image.Platform{}) {
+			// Blank fields are not an unset platform: a removal acts only on
+			// what the request names.
+			return nil, status.Error(codes.InvalidArgument, "UntagImage: the platform is blank; nothing was removed")
+		}
 		platform = *p
 	}
 	removed, err := s.rt.cache.RemoveOperatorImage(ref, platform)
@@ -684,8 +693,14 @@ func pullStatusError(err error) error {
 		// round trip was made, so NOT_FOUND is a fact about this node.
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, image.ErrPullRefusedDiskPressure):
-		// The refusal can wrap why the reclaim pass before it refused.
-		return status.Error(codes.ResourceExhausted, imageErrorText(err))
+		// The refusal names the store's host path and can wrap why a reclaim
+		// pass refused, so only constant text is published; PullImage logs it.
+		message := image.ErrPullRefusedDiskPressure.Error()
+		if errors.Is(err, image.ErrFreeSpaceUnknown) {
+			message += ": " + image.ErrFreeSpaceUnknown.Error()
+		}
+		return status.Error(codes.ResourceExhausted,
+			imageErrorText(withClientMessage(message+"; the daemon log has the cause", err)))
 	case errors.Is(err, image.ErrSizeOverflow), errors.Is(err, image.ErrDeclaredSizeRejected):
 		// The serving registry's manifest declares sizes that wrap or exceed the
 		// volume's capacity: a verdict on the manifest, not on this node's free
