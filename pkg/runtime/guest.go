@@ -27,6 +27,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -1568,6 +1570,30 @@ func guestWroteStatus(code codes.Code) bool {
 	return false
 }
 
+// quoteGuestText quotes guest-written text to printable ASCII for a client. The
+// result, quotes and the "..." of a cut included, is at most
+// maxGuestMessageBytes long: one input byte can take four once escaped, so the
+// bound is on the escaped text, and a cut falls between two escapes, never in one.
+func quoteGuestText(msg string) string {
+	const cut = `"...`
+	var b strings.Builder
+	b.WriteByte('"')
+	kept := b.Len() // the longest prefix that leaves room for cut
+	for msg != "" {
+		_, size := utf8.DecodeRuneInString(msg)
+		quoted := strconv.QuoteToASCII(msg[:size])
+		b.WriteString(quoted[1 : len(quoted)-1])
+		msg = msg[size:]
+		if b.Len()+len(`"`) > maxGuestMessageBytes {
+			return b.String()[:kept] + cut
+		}
+		if b.Len()+len(cut) <= maxGuestMessageBytes {
+			kept = b.Len()
+		}
+	}
+	return b.String() + `"`
+}
+
 // guestFailureSentence is what a client reads for a failed guest-agent call: a
 // fixed sentence per kind of failure, so no transport or daemon text, which
 // names host paths, reaches it. The one text relayed is a refusal only the
@@ -1583,7 +1609,7 @@ func guestFailureSentence(verb string, err error) string {
 	}
 	st, ok := status.FromError(err)
 	if ok && guestWroteStatus(st.Code()) {
-		return "the guest refused the request: " + image.QuoteBounded(st.Message(), maxGuestMessageBytes)
+		return "the guest refused the request: " + quoteGuestText(st.Message())
 	}
 	switch {
 	case !ok || st.Code() == codes.Unavailable:

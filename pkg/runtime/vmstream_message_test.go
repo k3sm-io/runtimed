@@ -157,8 +157,9 @@ func TestVMStreamErrorsCarryNoNodeText(t *testing.T) {
 		guestErr   error
 		code       codes.Code
 		want       string
-		// logged is in the log record beside the pod; the socket path is too
-		// when the dial fails.
+		// logged is in the log record beside the daemon's own prefix, the pod and
+		// the code; the socket path is too when the dial fails. It never quotes a
+		// library's wording.
 		logged []string
 	}{
 		{
@@ -179,10 +180,10 @@ func TestVMStreamErrorsCarryNoNodeText(t *testing.T) {
 		{
 			name:      "the first frame cannot be sent",
 			container: "app\xff",
-			guestErr:  status.Error(codes.Internal, "not reached"),
-			code:      codes.Internal,
-			want:      "the request failed in the pod's guest agent or on the way to it" + inLog,
-			logged:    []string{"invalid UTF-8"},
+			// The guest's answer has another code, so reaching it fails the row.
+			guestErr: status.Error(codes.Aborted, "not reached"),
+			code:     codes.Internal,
+			want:     "the request failed in the pod's guest agent or on the way to it" + inLog,
 		},
 		{
 			name:     "the stream breaks",
@@ -223,7 +224,7 @@ func TestVMStreamErrorsCarryNoNodeText(t *testing.T) {
 			name:   "a frame over the bound",
 			code:   codes.ResourceExhausted,
 			want:   "the guest agent hit a limit of its own or sent a frame over the 1048576-byte bound" + inLog,
-			logged: []string{"larger than max"},
+			logged: []string{"sent a frame over the 1048576-byte bound"},
 		},
 		{
 			name:     "a refusal the guest wrote",
@@ -236,7 +237,7 @@ func TestVMStreamErrorsCarryNoNodeText(t *testing.T) {
 			name:     "a refusal over the text bound",
 			guestErr: status.Error(codes.NotFound, strings.Repeat("a", 4*maxGuestMessageBytes)),
 			code:     codes.NotFound,
-			want:     `the guest refused the request: "` + strings.Repeat("a", maxGuestMessageBytes) + `"...`,
+			want:     `the guest refused the request: "` + strings.Repeat("a", maxGuestMessageBytes-len(`""...`)) + `"...`,
 			logged:   []string{"aaaa"},
 		},
 	}
@@ -281,7 +282,8 @@ func TestVMStreamErrorsCarryNoNodeText(t *testing.T) {
 					t.Errorf("client text = %q, want %q", st.Message(), want)
 				}
 				assertNoNodeText(t, rt, st.Message())
-				logged := append([]string{"verb=" + verb.name, "pod=" + id, "code=" + tc.code.String()}, tc.logged...)
+				logged := append([]string{"verb=" + verb.name, "pod=" + id, "code=" + tc.code.String(),
+					verb.name + ": guest agent for pod " + id}, tc.logged...)
 				if tc.refuseDial && tc.podID == "" {
 					logged = append(logged, socketOf(t, rt))
 				}
@@ -376,6 +378,91 @@ func TestVMStreamErrorsCarryNoNodeText(t *testing.T) {
 			assertLogged(t, logs, record, logged)
 			if n := strings.Count(logs.String(), record); n != 1 {
 				t.Errorf("%d Warn records for one repeated outcome, want 1", n)
+			}
+		})
+	}
+}
+
+// TestGuestFailureSentenceRelaysAClosedCodeSet pins which failures may publish
+// guest text: exactly the seven codes the gRPC client never makes by itself.
+// Every other code can carry transport text, so its sentence is fixed: it does
+// not change with the error's text.
+func TestGuestFailureSentenceRelaysAClosedCodeSet(t *testing.T) {
+	relayed := map[codes.Code]bool{
+		codes.OK:                 false,
+		codes.Canceled:           false,
+		codes.Unknown:            false,
+		codes.InvalidArgument:    true,
+		codes.DeadlineExceeded:   false,
+		codes.NotFound:           true,
+		codes.AlreadyExists:      true,
+		codes.PermissionDenied:   false,
+		codes.ResourceExhausted:  false,
+		codes.FailedPrecondition: true,
+		codes.Aborted:            true,
+		codes.OutOfRange:         true,
+		codes.Unimplemented:      false,
+		codes.Internal:           false,
+		codes.Unavailable:        false,
+		codes.DataLoss:           true,
+		codes.Unauthenticated:    false,
+	}
+	// One past the last code gRPC defines: a guest can send any number.
+	const undefined = codes.Unauthenticated + 1
+	for code := codes.OK; code <= undefined; code++ {
+		want, listed := relayed[code]
+		if !listed && code != undefined {
+			t.Errorf("code %v has no row", code)
+		}
+		if got := guestWroteStatus(code); got != want {
+			t.Errorf("guestWroteStatus(%v) = %v, want %v", code, got, want)
+		}
+		if code == codes.OK {
+			continue // not an error
+		}
+		for _, verb := range []string{"exec", "attach", "restart"} {
+			first := guestFailureSentence(verb, status.Error(code, "planted-one"))
+			second := guestFailureSentence(verb, status.Error(code, "planted-two"))
+			if want {
+				if wantText := `the guest refused the request: "planted-one"`; first != wantText {
+					t.Errorf("%s with %v = %q, want %q", verb, code, first, wantText)
+				}
+				continue
+			}
+			if first != second || strings.Contains(first, "planted") {
+				t.Errorf("%s with %v = %q then %q, want one fixed sentence", verb, code, first, second)
+			}
+		}
+	}
+}
+
+// TestQuoteGuestTextBoundsTheEscapedText pins that the bound on relayed guest
+// text holds for what the client reads, not for what the guest sent, and that a
+// cut never leaves part of an escape.
+func TestQuoteGuestTextBoundsTheEscapedText(t *testing.T) {
+	const (
+		whole = maxGuestMessageBytes - len(`""`)    // content that fits uncut
+		cut   = maxGuestMessageBytes - len(`""...`) // content kept by a cut
+	)
+	for _, tc := range []struct {
+		name, in, want string
+	}{
+		{"empty", "", `""`},
+		{"exactly the bound", strings.Repeat("a", whole), `"` + strings.Repeat("a", whole) + `"`},
+		{"one byte over", strings.Repeat("a", whole+1), `"` + strings.Repeat("a", cut) + `"...`},
+		{"control bytes", strings.Repeat("\x00", 4096), `"` + strings.Repeat(`\x00`, cut/4) + `"...`},
+		{"quotes", strings.Repeat(`"`, 4096), `"` + strings.Repeat(`\"`, cut/2) + `"...`},
+		{"bidi overrides", strings.Repeat("\u202e", 4096), `"` + strings.Repeat(`\u202e`, cut/6) + `"...`},
+		{"runes outside the BMP", strings.Repeat("\U0001f600", 4096), `"` + strings.Repeat(`\U0001f600`, cut/10) + `"...`},
+		{"invalid UTF-8", strings.Repeat("\xff", 4096), `"` + strings.Repeat(`\xff`, cut/4) + `"...`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := quoteGuestText(tc.in)
+			if got != tc.want {
+				t.Errorf("quoteGuestText = %q, want %q", got, tc.want)
+			}
+			if len(got) > maxGuestMessageBytes {
+				t.Errorf("quoteGuestText is %d bytes, want at most %d", len(got), maxGuestMessageBytes)
 			}
 		})
 	}
