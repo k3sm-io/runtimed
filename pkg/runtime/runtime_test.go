@@ -929,6 +929,10 @@ func testDeps(t *testing.T, d Deps) Deps {
 			return sandbox.GPUProbeResult{Metal: sandbox.MetalStatus{Reason: sandbox.MetalReasonNoDevice}}
 		}
 	}
+	// Likewise the process-information scope, which is this host's macOS version.
+	if d.ProcessInfoScope == nil {
+		d.ProcessInfoScope = func() (sandbox.ProcessInfoScope, error) { return sandbox.ProcessInfoEnforced, nil }
+	}
 	// Default the process-group signal seam to a recording no-op. Left nil, New
 	// falls through to the real supervisor.SignalGroup, and every pgid a unit
 	// test holds is fake (the fake spawner's 1001, a seeded record's 100): a

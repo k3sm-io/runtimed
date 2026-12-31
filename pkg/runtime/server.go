@@ -1234,6 +1234,10 @@ func (r *Runtime) GetRuntimeInfo(ctx context.Context, _ *runtimev1.GetRuntimeInf
 	if c := pressureKillCondition(r.pressureKill); c != nil {
 		conditions = append(conditions, c)
 	}
+	// Likewise appended only while degraded, and not touching Healthy.
+	if c := r.processInfo.condition(); c != nil {
+		conditions = append(conditions, c)
+	}
 	// Likewise appended only while degraded, and not touching Healthy: pods
 	// still run; what stops is the release of the artifacts they held.
 	if c := r.artifactHoldsCondition(ctx); c != nil {

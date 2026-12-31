@@ -39,61 +39,131 @@ import (
 //   - Per-process reads follow the instance; table reads name no single process
 //     and are refused.
 //
-// Measured with sandbox-exec on macOS 27.2.
+// Measured with sandbox-exec on macOS 27.2. It has two halves, and a host that
+// compiles only one of them gets that one (decideProcessInfo).
 const podProcessInfo = ";; process information: this sandbox instance only.\n" +
-	"(deny process-info* process-info-codesignature)\n" +
-	"(allow process-info* process-info-codesignature (target same-sandbox))\n" +
-	"(deny sysctl-read (sysctl-name-prefix \"kern.proc.\") (sysctl-name-prefix \"kern.procargs\"))\n"
+	processInfoInstanceRule + processInfoSysctlRule
+
+const (
+	// processInfoInstanceRule is the half that scopes the process-info
+	// operations to the sandbox instance.
+	processInfoInstanceRule = "(deny process-info* process-info-codesignature)\n" +
+		"(allow process-info* process-info-codesignature (target same-sandbox))\n"
+	// processInfoSysctlRule is the half that refuses the process sysctls.
+	processInfoSysctlRule = "(deny sysctl-read (sysctl-name-prefix \"kern.proc.\") (sysctl-name-prefix \"kern.procargs\"))\n"
+	// processInfoPartialNote heads the tier of a host that compiles one half.
+	processInfoPartialNote = ";; process information: the one half of this tier that this macOS accepts.\n"
+)
 
 // processInfoMeasuredMajor is the first macOS major version podProcessInfo was
 // measured on.
 const processInfoMeasuredMajor = 27
 
-// ErrProcessInfoRule reports a macOS whose libsandbox does not compile
-// podProcessInfo although that version is expected to. No profile is rendered.
+// ErrProcessInfoRule reports a macOS whose libsandbox does not compile the whole
+// of podProcessInfo although that version is expected to. No profile is
+// rendered.
 var ErrProcessInfoRule = errors.New("sandbox: this macOS does not accept the pod profile's process-information rule")
 
-// decideProcessInfo returns the process-information tier for a host of the given
-// macOS major version whose libsandbox answers compiles: podProcessInfo wherever
-// it compiles.
+// ProcessInfoScope is how much of the process-information tier the pod profiles
+// of a host carry. The zero value is none of it.
+type ProcessInfoScope int
+
+const (
+	// ProcessInfoNotEnforced: the host compiles neither half.
+	ProcessInfoNotEnforced ProcessInfoScope = iota
+	// ProcessInfoInstanceOnly: only the process-info rule is in force; the
+	// process sysctls are not refused.
+	ProcessInfoInstanceOnly
+	// ProcessInfoSysctlOnly: only the sysctl-read rule is in force; the
+	// process-info operations are not scoped.
+	ProcessInfoSysctlOnly
+	// ProcessInfoEnforced: both halves are in force.
+	ProcessInfoEnforced
+)
+
+// String names the scope. A partial one names the half that is in force.
+func (s ProcessInfoScope) String() string {
+	switch s {
+	case ProcessInfoEnforced:
+		return "enforced"
+	case ProcessInfoInstanceOnly:
+		return "partial: process-info only"
+	case ProcessInfoSysctlOnly:
+		return "partial: sysctl-read only"
+	case ProcessInfoNotEnforced:
+		return "not enforced"
+	default:
+		return fmt.Sprintf("unknown (%d)", int(s))
+	}
+}
+
+// rules returns the profile text of the scope.
+func (s ProcessInfoScope) rules() string {
+	switch s {
+	case ProcessInfoEnforced:
+		return podProcessInfo
+	case ProcessInfoInstanceOnly:
+		return processInfoPartialNote + processInfoInstanceRule
+	case ProcessInfoSysctlOnly:
+		return processInfoPartialNote + processInfoSysctlRule
+	default:
+		return ""
+	}
+}
+
+// decideProcessInfo returns how much of the process-information tier a host of
+// the given macOS major version carries, when its libsandbox answers compiles.
+// Each half is compiled on its own.
 //
 // A profile with one rule libsandbox does not know applies to no pod at all. On
 // a supported macOS older than processInfoMeasuredMajor that would stop every
-// pod of the node, so there the tier is left out ("") and the daemon warns
-// (ProcessInfoScoped). From that version on, or when the version is unknown, the
-// rule is expected to compile, so a refusal is ErrProcessInfoRule and the pod
-// fails with that message.
+// pod of the node, so there only a half that does not compile is left out, and
+// the daemon warns (HostProcessInfoScope). From that version on, or when the
+// version is unknown, both halves are expected to compile, so a refusal of
+// either is ErrProcessInfoRule and the pod fails with that message.
+//
+// The sysctl half is compiled with the resident shim's group rule, because
+// ShimProfile adds that rule to every profile carrying the half.
 //
 // A libsandbox that does not compile even the bare baseline says nothing about
-// the rule (off darwin there is none), so the tier is rendered, and applying the
-// profile fails closed with libsandbox's own message.
-func decideProcessInfo(major func() (int, error), compiles func(string) bool) (string, error) {
+// the rule (off darwin there is none), so the whole tier is rendered, and
+// applying the profile fails closed with libsandbox's own message.
+func decideProcessInfo(major func() (int, error), compiles func(string) bool) (ProcessInfoScope, error) {
 	const baseline = "(version 1)\n(deny default)\n(import \"system.sb\")\n"
-	if compiles(baseline+podProcessInfo+nativepolicy.ForShimGroup(nativepolicy.ShimGroupRule, 1)) || !compiles(baseline) {
-		return podProcessInfo, nil
+	instance := compiles(baseline + processInfoInstanceRule)
+	sysctl := compiles(baseline + processInfoSysctlRule + nativepolicy.ForShimGroup(nativepolicy.ShimGroupRule, 1))
+	if (instance && sysctl) || !compiles(baseline) {
+		return ProcessInfoEnforced, nil
 	}
 	v, err := major()
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrProcessInfoRule, err)
+		return ProcessInfoNotEnforced, fmt.Errorf("%w: %w", ErrProcessInfoRule, err)
 	}
 	if v >= processInfoMeasuredMajor {
-		return "", fmt.Errorf("%w (macOS %d)", ErrProcessInfoRule, v)
+		return ProcessInfoNotEnforced, fmt.Errorf("%w (macOS %d)", ErrProcessInfoRule, v)
 	}
-	return "", nil
+	switch {
+	case instance:
+		return ProcessInfoInstanceOnly, nil
+	case sysctl:
+		return ProcessInfoSysctlOnly, nil
+	default:
+		return ProcessInfoNotEnforced, nil
+	}
 }
 
 // processInfoTier is decideProcessInfo for this host, decided once per process,
 // so every profile a daemon renders agrees. A variable so a test can stand in
 // for another host.
-var processInfoTier = sync.OnceValues(func() (string, error) {
+var processInfoTier = sync.OnceValues(func() (ProcessInfoScope, error) {
 	return decideProcessInfo(darwinMajorVersion, sbplCompiles)
 })
 
-// ProcessInfoScoped reports whether the pod profiles this process renders carry
-// the process-information tier. It is false with a nil error on a macOS older
-// than the one the rule was measured on that does not accept it; the caller logs
-// that. An error is what every Generate on this host returns.
-func ProcessInfoScoped() (bool, error) {
-	tier, err := processInfoTier()
-	return tier != "", err
+// HostProcessInfoScope reports how much of the process-information tier the pod
+// profiles this process renders carry. Less than ProcessInfoEnforced with a nil
+// error is a macOS older than the one the rule was measured on that does not
+// accept all of it; the caller reports that. An error is what every Generate on
+// this host returns.
+func HostProcessInfoScope() (ProcessInfoScope, error) {
+	return processInfoTier()
 }
