@@ -241,6 +241,60 @@ func TestShadowCopyTrust(t *testing.T) {
 	}
 }
 
+// TestShadowRefusedCopyHint pins the advice in the refused-copy warning: run
+// the install when it could make the copy, and say that the tool does not exist
+// on this macOS release when the host has no source to copy.
+func TestShadowRefusedCopyHint(t *testing.T) {
+	const dir = "/Library/k3sm/shadow"
+	const install, absent = "run sudo k3sm install", "does not exist on this macOS release"
+	regular := shadowexec.Stat{Mode: unix.S_IFREG | 0o755}
+	cases := []struct {
+		name   string
+		host   string
+		files  map[string]shadowexec.Stat // what the host has besides dir
+		srcErr error                      // the lstat error for a file not in files
+		want   string
+		not    string
+	}{
+		{"copy missing, tool present", "/usr/bin/timeout",
+			map[string]shadowexec.Stat{"/usr/bin/timeout": regular}, unix.ENOENT, install, absent},
+		{"copy missing, tool absent", "/usr/bin/timeout", nil, unix.ENOENT, absent, install},
+		{"copy damaged, tool present", "/usr/bin/timeout",
+			map[string]shadowexec.Stat{"/usr/bin/timeout": regular, dir + "/timeout": {UID: 501, Mode: unix.S_IFREG | 0o755}},
+			unix.ENOENT, install, absent},
+		{"tool unreadable is not absent", "/usr/bin/timeout", nil, unix.EACCES, install, absent},
+		{"the source decides, not the exec path", "/usr/bin/tar",
+			map[string]shadowexec.Stat{"/usr/bin/bsdtar": regular}, unix.ENOENT, install, absent},
+		{"an Xcode tool is not part of macOS", shadowset.XcodebuildSource, nil, unix.ENOENT, install, absent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			rt := newTestRuntimeCfg(t, Config{ShadowBinDir: dir, PathShimPath: testShim}, Deps{})
+			rt.log = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			rt.shadowLstat = func(p string) (shadowexec.Stat, error) {
+				if p == dir {
+					return shadowexec.Stat{Mode: unix.S_IFDIR | 0o755}, nil
+				}
+				if st, ok := tc.files[p]; ok {
+					return st, nil
+				}
+				return shadowexec.Stat{}, tc.srcErr
+			}
+			rb := resolvedBinary{path: tc.host, argv: []string{tc.host}, program: tc.host, hostBinary: true}
+			if got, ok := rt.shadowExecFor("pod-hint", "main", rb, nil); ok {
+				t.Fatalf("used a refused copy: %q", got.Path)
+			}
+			if n := strings.Count(logs.String(), "level=WARN"); n != 1 {
+				t.Errorf("%d warnings, want 1; log:\n%s", n, logs.String())
+			}
+			if !strings.Contains(logs.String(), tc.want) || strings.Contains(logs.String(), tc.not) {
+				t.Errorf("want a warning with %q and without %q; log:\n%s", tc.want, tc.not, logs.String())
+			}
+		})
+	}
+}
+
 // rootOwnedLstat is the production lstat with the owner forced to root: unit
 // tests cannot create root-owned files, and every other property stays real.
 func rootOwnedLstat(p string) (shadowexec.Stat, error) {
