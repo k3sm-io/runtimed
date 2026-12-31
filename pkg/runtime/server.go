@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -153,6 +154,12 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 // another DeletePod is still running waits for that teardown and returns its
 // result, or the request's ctx error if ctx ends first: never a success the
 // teardown has not earned yet. Its own grace period is not applied.
+//
+// A teardown that finished while something of the pod may still run answers
+// with a nil gRPC error and a response whose Error is set
+// (deletedWithSurvivors). It is the only structured error a DeletePodResponse
+// carries. The pod is forgotten all the same, so a later delete of the id is
+// the unknown-pod success and says nothing about those processes.
 func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
 	// Never let a reclaim request enter the normal live-pod teardown.
 	if token, ok := strings.CutPrefix(req.GetPodId(), files.ReclaimPrefix); ok {
@@ -249,14 +256,6 @@ func (r *Runtime) finishTeardown(podID string, td *podTeardown, resp *runtimev1.
 
 // teardownPod is DeletePod's teardown of p, which has already left r.pods.
 func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
-	// Stop the memory sampler: the pod is going away. The read takes p.mu —
-	// memCancel is REPLACED at arbitrary runtime by armMemorySampler (a
-	// RestartContainer re-exec re-arms it), so an unsynchronized read here is a
-	// data race that can cancel a stale sampler and strand the live one on a
-	// deleted pod. armMemorySampler's own guard closes the other side: the
-	// r.pods delete above already happened, so a concurrent arm is refused, and
-	// p.cancel below tears down any sampler that slipped through (it is rooted at
-	// p.supCtx).
 	p.mu.Lock()
 	// Close the pod to new process groups BEFORE anything is snapshotted. Every
 	// spawn path re-checks this flag under p.mu immediately before it installs
@@ -264,12 +263,12 @@ func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.Delete
 	// that is already in flight kills its own process group instead of adding an
 	// untracked one to a pod whose teardown has already decided what it will
 	// signal.
+	//
+	// The memory sampler is NOT stopped here: the containers may run for the
+	// whole grace, and the pod's limit holds for as long as they do.
+	// stopHostPod cancels it once they have stopped. A vm pod has none.
 	p.stopping = true
-	memCancel := p.memCancel
 	p.mu.Unlock()
-	if memCancel != nil {
-		memCancel()
-	}
 
 	grace := resolveGrace(req)
 
@@ -313,11 +312,27 @@ func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.Delete
 		if p.cancel != nil {
 			p.cancel()
 		}
-		if err := r.vmBackend.StopVM(ctx, req.GetPodId(), grace); err != nil {
+		// Read before the stop, which drops the backend's handle.
+		helperDone, held := r.vmBackend.VMDone(req.GetPodId())
+		stopErr := r.vmBackend.StopVM(ctx, req.GetPodId(), grace)
+		if stopErr != nil {
 			// Log and continue, exactly as the host path treats a failed stop: a
 			// pod that will not die must never wedge its own deletion, and the
 			// helper's record is kept for the next startup sweep.
-			r.log.Warn("stop the vm host helper", "pod", req.GetPodId(), "err", err)
+			r.log.Warn("stop the vm host helper", "pod", req.GetPodId(), "err", stopErr)
+		}
+		// The helper's exit edge decides whether the guest is gone, not the
+		// error: a stop whose SIGKILL was sent but whose exit was never seen
+		// returns nil, and one that failed to signal a helper that exited anyway
+		// returns an error.
+		guestMayRun := stopErr != nil
+		if held {
+			select {
+			case <-helperDone:
+				guestMayRun = false
+			default:
+				guestMayRun = true
+			}
 		}
 		r.finishGuestLogFollowers(p, r.guestStopLogDrainBound(grace-time.Since(stopBegan)))
 		st := r.podStatus(p)
@@ -329,6 +344,10 @@ func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.Delete
 		r.closeContainerLogs(p)
 		r.removePodDirOrWarn(req.GetPodId())
 		r.releasePodArtifacts(ctx, p.box, 0)
+		if guestMayRun {
+			r.log.Warn("a deleted vm pod's guest may still be running; reporting the delete as incomplete", "pod", req.GetPodId())
+			return deletedWithSurvivors("the pod was deleted, but its virtual machine may still be running"), nil
+		}
 		return &runtimev1.DeletePodResponse{}, nil
 	}
 
@@ -341,7 +360,7 @@ func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.Delete
 	p.mu.Unlock()
 	var commitXcodeCache func()
 
-	r.stopHostPod(ctx, p, hostStop{
+	survivors := r.stopHostPod(ctx, p, hostStop{
 		grace: grace,
 		swept: func() {
 			st := r.podStatus(p)
@@ -382,7 +401,24 @@ func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.Delete
 	shimDirs := p.shimDirs
 	p.mu.Unlock()
 	removeShimDirs(shimDirs)
+	if survivors > 0 {
+		r.log.Warn("processes of a deleted pod may still be running; reporting the delete as incomplete",
+			"pod", req.GetPodId(), "processes", survivors)
+		return deletedWithSurvivors("the pod was deleted, but %d of its processes may still be running", survivors), nil
+	}
 	return &runtimev1.DeletePodResponse{}, nil
+}
+
+// deletedWithSurvivors builds the DeletePodResponse of a teardown that ran to
+// its end while a process or the guest of the pod may still be alive. It is a
+// structured error in a successful RPC, not a gRPC error: the pod is gone from
+// this runtime, so the delete must not be retried as one that did not happen.
+// The message can reach the pod's status, so it names no pid and no host path.
+func deletedWithSurvivors(format string, args ...any) *runtimev1.DeletePodResponse {
+	return &runtimev1.DeletePodResponse{
+		Error:         rpcStatus(codes.Internal, format, args...),
+		FailureReason: runtimev1.FailureReason_FAILURE_REASON_INTERNAL,
+	}
 }
 
 // hostStop configures stopHostPod for its caller.
@@ -405,15 +441,20 @@ type hostStop struct {
 // refused create (unwindRefusedCreate) both run, in this order: the mains, and
 // a plain init container still running, are graceful-stopped concurrently
 // with the pod's grace, then the native sidecars in reverse start
-// order with the budget's remainder; supervision is cancelled; any process
-// group that appeared since the snapshot is SIGKILLed; the exec sessions end;
+// order with the budget's remainder; the memory sampler and then supervision
+// are cancelled; any process group that appeared since the snapshot is
+// SIGKILLed; the exec sessions end;
 // every container's process tree is swept; the log tails are drained and the
 // writers closed; and the reap records are retired, keeping any that name
 // survivors of the sweep. The order is load-bearing, and each step says why.
 //
 // It sets p.stopping and p.sidecarTeardown under p.mu before the snapshot of
 // what it will signal.
-func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
+//
+// It returns how many of the pod's processes may still be running: the
+// survivors of the two sweeps, and a container's process whose exit was never
+// observed and that the process table does not show gone.
+func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	podID := p.box.GetPodId()
 
 	// The ONE pod-level grace budget: anchor its deadline BEFORE the
@@ -474,6 +515,10 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 	// effective grace window. GracefulStop only OBSERVES proc.Done (the kqueue
 	// reaper stays the sole reaper) — an early voluntary exit skips the SIGKILL.
 	var wg sync.WaitGroup
+	// unobserved are the processes whose stop ended with no exit observed.
+	// Phase 1's goroutines append under unobservedMu.
+	var unobservedMu sync.Mutex
+	var unobserved []*supervisor.Process
 	for _, proc := range mains {
 		pid := proc.PID()
 		if pid <= 0 {
@@ -502,6 +547,9 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 			if !observed {
 				r.log.Warn("pod container exit not observed before teardown deadline",
 					"pod", podID, "pid", pid, "bound", r.exitObservationGrace().String())
+				unobservedMu.Lock()
+				unobserved = append(unobserved, proc)
+				unobservedMu.Unlock()
 			}
 		}(proc, pid)
 	}
@@ -514,7 +562,27 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 	// where a main's post-SIGKILL exit-observation wait ran past the budget: the
 	// grace window is the workload's promise, and a main that had to be killed
 	// and then waited for has already spent it.
-	r.stopSidecars(ctx, podID, sidecars, deadline)
+	unobserved = append(unobserved, r.stopSidecars(ctx, podID, sidecars, deadline)...)
+
+	// An exit that came after its own bound counts as observed. Read before the
+	// cancel below, which closes Done for a process that still runs.
+	unobserved = slices.DeleteFunc(unobserved, procDone)
+
+	// Stop the memory sampler only now: until here a container could still be
+	// running within its grace, and the pod's limit has to hold for it. The read
+	// takes p.mu because armMemorySampler REPLACES memCancel at arbitrary runtime
+	// (a RestartContainer re-exec re-arms it), so an unsynchronized read is a
+	// data race that can cancel a stale sampler and strand the live one on a
+	// deleted pod. armMemorySampler's own guard closes the other side: the pod
+	// has left r.pods, so a concurrent arm is refused, and p.cancel below tears
+	// down any sampler that slipped through (it is rooted at p.supCtx). It is nil
+	// for a refused create, which never armed one.
+	p.mu.Lock()
+	memCancel := p.memCancel
+	p.mu.Unlock()
+	if memCancel != nil {
+		memCancel()
+	}
 
 	// End the pod-lifetime supervision context AFTER the graceful stop: the reapers
 	// have collected the real exits — GracefulStop now WAITS for each observation
@@ -562,6 +630,9 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 			termSignal, killSignal, proc.StopSignal(r.signalGroup), r.exitObservationGrace()); err != nil {
 			r.log.Warn("sigkill a late pod group", "pod", podID, "pid", pid, "err", err)
 		}
+		// Supervision is already cancelled, so an observed exit here proves
+		// nothing: the process table decides below.
+		unobserved = append(unobserved, proc)
 	}
 
 	// The pod's process trees must be empty when the pod is. macOS has no pid
@@ -570,11 +641,19 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 	// reparented to launchd and lives on. Each container's tree was swept when
 	// its leader exited; sweep again unconditionally here (the exit sweep does
 	// not run on a wait the cancel above cut short), after ending the exec
-	// sessions, which lead their own groups. DeletePod cancelled the memory
-	// sampler before this, and a refused pod never had one armed, so no kill
-	// here can be read as an OOM.
+	// sessions, which lead their own groups. The memory sampler was cancelled
+	// above, and a refused pod never had one armed, so no kill here can be read
+	// as an OOM.
 	r.endExecSessions(p)
 	survivors := r.sweepPodTrees(podID, p)
+	// left is every process that may still run, by pid: a leader that ignores
+	// SIGKILL is both unobserved and a survivor of its own tree's sweep.
+	left := map[int]struct{}{}
+	for _, k := range survivors {
+		for _, m := range k.survivors {
+			left[m.Pid] = struct{}{}
+		}
+	}
 	// The group signals and the tree sweep above cannot reach a process that
 	// called setsid and whose parent then exited: launchd is its parent and it
 	// leads its own group. It still runs under this pod's Seatbelt policy, which
@@ -600,7 +679,15 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 			q, live := r.pods[podID]
 			return (!live || q == p) && r.creating[podID] <= own
 		},
+		survived: func(members []podMember) {
+			for _, m := range members {
+				left[m.pid] = struct{}{}
+			}
+		},
 	})
+	for _, pid := range r.notShownGone(unobserved) {
+		left[pid] = struct{}{}
+	}
 
 	if s.swept != nil {
 		s.swept()
@@ -624,6 +711,31 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) {
 	// not touch them) have served their purpose, except a record whose
 	// container's tree left survivors, which is kept naming them.
 	r.retirePodReapRecords(podID, survivors)
+	return len(left)
+}
+
+// notShownGone returns the pids of procs that a fresh read of the process table
+// does not show gone. A table that is not wired or cannot be read shows
+// nothing, so every pid is returned. A zombie is gone.
+func (r *Runtime) notShownGone(procs []*supervisor.Process) []int {
+	if len(procs) == 0 {
+		return nil
+	}
+	var entries []supervisor.ProcEntry
+	readable := false
+	if r.procTable != nil {
+		entries, readable = r.procTable()
+	}
+	var out []int
+	for _, proc := range procs {
+		pid := proc.PID()
+		if !readable || slices.ContainsFunc(entries, func(e supervisor.ProcEntry) bool {
+			return e.Pid == pid && !e.Zombie
+		}) {
+			out = append(out, pid)
+		}
+	}
+	return out
 }
 
 // sweepPodTrees sweeps the process tree of every container process p holds

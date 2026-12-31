@@ -1622,6 +1622,12 @@ func (r *Runtime) oomKill(p *pod, footprint uint64) {
 	live := liveContainersLocked(p)
 	procs := make([]*supervisor.Process, 0, len(live))
 	for _, cp := range live {
+		// A reaped leader whose exit is not recorded yet (its log tail is still
+		// draining) is skipped for the same reason. The sampler runs beside a pod
+		// stop, where that is common.
+		if procDone(cp.proc) {
+			continue
+		}
 		procs = append(procs, cp.proc)
 	}
 	p.mu.Unlock()
@@ -2550,10 +2556,12 @@ type terminalTeardown struct {
 // per pod — the sidecars to stop. The once-only claim (p.sidecarTeardown, guarded
 // by p.mu) means concurrent main exits initiate the sidecar stop exactly once, and
 // DeletePod claims it up front so a delete-driven main exit defers to the delete's
-// own two-phase stop. A non-terminal pod yields the zero value (a no-op).
+// own two-phase stop. A non-terminal pod yields the zero value (a no-op), and so
+// does one being stopped (p.stopping): its last main's exit comes while its
+// sidecars may still run, and stopHostPod stops both them and the sampler.
 // Caller holds p.mu.
 func claimTerminalTeardownLocked(p *pod) terminalTeardown {
-	if !trulyTerminalLocked(p) {
+	if p.stopping || !trulyTerminalLocked(p) {
 		return terminalTeardown{}
 	}
 	td := terminalTeardown{cancel: p.memCancel}
