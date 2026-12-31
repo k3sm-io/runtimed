@@ -54,7 +54,7 @@ func assertDeleteReply(t *testing.T, rt *Runtime, podID, wantMsg string) {
 	}
 	wantCode, wantReason := codes.OK, runtimev1.FailureReason_FAILURE_REASON_UNSPECIFIED
 	if wantMsg != "" {
-		wantCode, wantReason = codes.Internal, runtimev1.FailureReason_FAILURE_REASON_INTERNAL
+		wantCode, wantReason = codes.Internal, runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS
 	}
 	if got := codes.Code(resp.GetError().GetCode()); got != wantCode {
 		t.Errorf("reply error code = %v, want %v", got, wantCode)
@@ -175,6 +175,58 @@ func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
 			mustCreatePod(t, rt, vmPodBox(rt, podID, 9))
 
 			assertDeleteReply(t, rt, podID, tc.want)
+		})
+	}
+}
+
+// TestDeleteReplyWithSurvivorsCarriesTheSurvivorsReason pins the pair a caller
+// reads off the reply, for a process and for a vm helper left behind: the reason
+// STOP_SURVIVORS with the code Internal, and no gRPC error.
+func TestDeleteReplyWithSurvivorsCarriesTheSurvivorsReason(t *testing.T) {
+	const podID = "pod-reason"
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) (*Runtime, *runtimev1.PodBox)
+	}{
+		{name: "a process survives", setup: func(t *testing.T) (*Runtime, *runtimev1.PodBox) {
+			g := newLiveGroups(t)
+			g.deaf = true
+			rt := newTestRuntime(t, Deps{
+				Spawner:     g,
+				Waiter:      g,
+				SignalGroup: g.signal,
+				ProcGroup:   g.procGroup,
+				KillProcess: g.killProcess,
+				ProcTable:   g.procTable,
+				Footprinter: runtimeFakeFootprinter{bytes: 1 << 20},
+			})
+			rt.drainGrace = 50 * time.Millisecond
+			rt.exitObsGrace = 50 * time.Millisecond
+			// Registered after the runtime, so it runs before rt.Close.
+			t.Cleanup(g.exitAll)
+			return rt, hostBinBox(rt, podID)
+		}},
+		{name: "the vm helper survives", setup: func(t *testing.T) (*Runtime, *runtimev1.PodBox) {
+			rt := newTestRuntime(t, Deps{
+				VMBackend: &scriptedStopVM{fakeVMBackend: &fakeVMBackend{available: true, bootOK: true}},
+				Network:   &guestNetworkerNetwork{cfg: testGuestNetwork(), ok: true},
+				Resolver:  fakeResolver{},
+			})
+			return rt, vmPodBox(rt, podID, 9)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, box := tc.setup(t)
+			mustCreatePod(t, rt, box)
+
+			resp, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID})
+			if err != nil {
+				t.Fatalf("DeletePod: %v, want no gRPC error", err)
+			}
+			reason, code := resp.GetFailureReason(), codes.Code(resp.GetError().GetCode())
+			if reason != runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS || code != codes.Internal {
+				t.Errorf("reply reason and code = %v, %v, want FAILURE_REASON_STOP_SURVIVORS, Internal", reason, code)
+			}
 		})
 	}
 }

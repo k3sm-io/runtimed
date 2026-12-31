@@ -413,11 +413,12 @@ func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.Delete
 // its end while a process or the guest of the pod may still be alive. It is a
 // structured error in a successful RPC, not a gRPC error: the pod is gone from
 // this runtime, so the delete must not be retried as one that did not happen.
+// The reason, STOP_SURVIVORS, tells it from any other error; the code is Internal.
 // The message can reach the pod's status, so it names no pid and no host path.
 func deletedWithSurvivors(format string, args ...any) *runtimev1.DeletePodResponse {
 	return &runtimev1.DeletePodResponse{
 		Error:         rpcStatus(codes.Internal, format, args...),
-		FailureReason: runtimev1.FailureReason_FAILURE_REASON_INTERNAL,
+		FailureReason: runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS,
 	}
 }
 
