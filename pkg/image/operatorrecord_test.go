@@ -279,44 +279,65 @@ func TestOversizedOperatorRecordKeepsItsBounds(t *testing.T) {
 	}
 }
 
-// TestOperatorRecordLayersAreCounted pins the layer limit of one image, on the
-// normal read and on the larger one a removal falls back to.
+// TestOperatorRecordLayersAreCounted pins the layer limits of one image: the one
+// of a normal read, the larger one a removal reads with, and the one of what a
+// removal writes back, which is the normal one. So an image over the normal
+// limit can be removed, and nothing else can be removed beside it.
 func TestOperatorRecordLayersAreCounted(t *testing.T) {
 	t.Parallel()
 
-	image := func(layers int) operatorRootEntry {
-		return operatorRootEntry{Reference: "deep:v1", Platform: toIndexPlatform(darwinPlatform), Layers: operatorLayers(layers)}
+	image := func(ref string, layers int) operatorRootEntry {
+		return operatorRootEntry{Reference: ref, Platform: toIndexPlatform(darwinPlatform), Layers: operatorLayers(layers)}
 	}
 	for _, tc := range []struct {
 		name    string
 		entries []operatorRootEntry
-		// wantRead and wantRemove are whether each call is refused as too large.
-		wantRead, wantRemove bool
+		remove  string
+		// wantRead is whether a normal read is refused as too large.
+		wantRead bool
+		// wantRemove is what the refusal of the removal says, "" when it works.
+		wantRemove string
 	}{
-		{name: "at the limit", entries: []operatorRootEntry{image(MaxManifestLayers)}},
-		{name: "one over", entries: []operatorRootEntry{image(MaxManifestLayers + 1)}, wantRead: true, wantRemove: true},
-		{name: "oversized record, at the limit", entries: append(oversizedOperatorEntries(), image(MaxManifestLayers)), wantRead: true},
-		{name: "oversized record, one over", entries: append(oversizedOperatorEntries(), image(MaxManifestLayers+1)), wantRead: true, wantRemove: true},
+		{name: "at the limit", entries: []operatorRootEntry{image("deep:v1", MaxManifestLayers)}, remove: "deep:v1"},
+		{name: "one over", entries: []operatorRootEntry{image("deep:v1", MaxManifestLayers+1)}, remove: "deep:v1", wantRead: true},
+		{
+			name:    "one over, removing another image",
+			entries: []operatorRootEntry{image("deep:v1", MaxManifestLayers+1), image("small:v1", 1)}, remove: "small:v1",
+			wantRead: true, wantRemove: fmt.Sprintf("exceeds the limit of %d", MaxManifestLayers),
+		},
+		{
+			name:    "one over the removal's limit",
+			entries: []operatorRootEntry{image("deep:v1", operatorRepairLimits.layers+1)}, remove: "deep:v1",
+			wantRead: true, wantRemove: fmt.Sprintf("image \"deep:v1\" (darwin/arm64/v8) in the record is over the limit of %d layers", operatorRepairLimits.layers),
+		},
+		{name: "oversized record, at the limit", entries: append(oversizedOperatorEntries(), image("deep:v1", MaxManifestLayers)), remove: "deep:v1", wantRead: true},
+		{name: "oversized record, one over", entries: append(oversizedOperatorEntries(), image("deep:v1", MaxManifestLayers+1)), remove: "deep:v1", wantRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cache := cacheWithOperatorRecord(t, marshalOperatorRecord(t, tc.entries))
+			body := marshalOperatorRecord(t, tc.entries)
+			cache := cacheWithOperatorRecord(t, body)
+
 			_, readErr := cache.OperatorImageRoots()
-			_, removeErr := cache.RemoveOperatorImage("deep:v1", darwinPlatform)
-			for _, got := range []struct {
-				call string
-				err  error
-				want bool
-			}{{"OperatorImageRoots", readErr, tc.wantRead}, {"RemoveOperatorImage", removeErr, tc.wantRemove}} {
-				if !got.want && got.err != nil {
-					t.Errorf("%s = %v, want the record accepted", got.call, got.err)
-				}
-				if got.want && (!errors.Is(got.err, ErrOperatorReferencesTooLarge) || !errors.Is(got.err, ErrRootsIncomplete)) {
-					t.Errorf("%s = %v, want ErrRootsIncomplete and ErrOperatorReferencesTooLarge", got.call, got.err)
-				}
+			if !tc.wantRead && readErr != nil {
+				t.Errorf("OperatorImageRoots = %v, want the record accepted", readErr)
 			}
-			if tc.wantRemove && !strings.Contains(removeErr.Error(), fmt.Sprintf("limit of %d layers", MaxManifestLayers)) {
-				t.Errorf("RemoveOperatorImage = %v, want it to name the layer limit", removeErr)
+			if tc.wantRead && (!errors.Is(readErr, ErrOperatorReferencesTooLarge) || !errors.Is(readErr, ErrRootsIncomplete)) {
+				t.Errorf("OperatorImageRoots = %v, want ErrRootsIncomplete and ErrOperatorReferencesTooLarge", readErr)
+			}
+
+			removed, err := cache.RemoveOperatorImage(tc.remove, darwinPlatform)
+			if tc.wantRemove == "" {
+				if err != nil || !removed {
+					t.Errorf("RemoveOperatorImage = (%v, %v), want (true, nil)", removed, err)
+				}
+				return
+			}
+			if removed || !errors.Is(err, ErrOperatorReferencesTooLarge) || !strings.Contains(err.Error(), tc.wantRemove) {
+				t.Errorf("RemoveOperatorImage = (%v, %v), want ErrOperatorReferencesTooLarge saying %q", removed, err, tc.wantRemove)
+			}
+			if b, err := os.ReadFile(cache.operatorRecordPath()); err != nil || !bytes.Equal(b, body) {
+				t.Errorf("record after the refusal = (%d bytes, %v), want the %d bytes it held", len(b), err, len(body))
 			}
 		})
 	}
@@ -365,8 +386,9 @@ func FuzzDecodeOperatorRecord(f *testing.F) {
 	f.Add([]byte(`{"schema":1}`))
 	f.Add([]byte(`{"schema":1,"images":null}`))
 	f.Add([]byte(`{"schema":1,"images":[` + strings.Repeat(minimalOperatorEntry+`,`, maxImages) + minimalOperatorEntry + `]}`))
+	limits := operatorRecordLimits{images: maxImages, layers: MaxManifestLayers}
 	f.Fuzz(func(t *testing.T, buf []byte) {
-		images, err := decodeOperatorRecord(buf, maxImages)
+		images, err := decodeOperatorRecord(buf, limits)
 		if err != nil {
 			if !errors.Is(err, ErrRootsIncomplete) || images != nil {
 				t.Fatalf("refusal = (%v, %v), want no images and ErrRootsIncomplete", images, err)
@@ -391,7 +413,7 @@ func FuzzDecodeOperatorRecord(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		again, err := decodeOperatorRecord(out, maxImages)
+		again, err := decodeOperatorRecord(out, limits)
 		if err != nil || len(again) != len(images) {
 			t.Fatalf("re-encoded record = (%d images, %v), want %d", len(again), err, len(images))
 		}

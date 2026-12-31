@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"strconv"
 	"strings"
@@ -30,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/sandbox"
 
 	guestv1 "k3sm.io/apis/guest/v1"
@@ -585,10 +585,12 @@ const guestEventResubscribeDelay = time.Second
 // host-side event. The kubelet analog is a container runtime noticing its own
 // child exited; here the child IS the machine.
 //
-// It reports the pod failed with the helper's retained output, which is the same
-// evidence a pre-ready failure would have carried — read while the handle is
-// still registered, because StopVM drops it. A clean daemon shutdown does not
-// come through here: Close cancels supCtx first, and the ctx arm wins.
+// It reports the pod failed with a fixed sentence (vmHostExitedMessage). The
+// helper's retained output, the same evidence a pre-ready failure would have
+// carried, goes to the daemon log only: its lines name host paths. It is read
+// while the handle is still registered, because StopVM drops it. A clean daemon
+// shutdown does not come through here: Close cancels supCtx first, and the ctx
+// arm wins.
 func (r *Runtime) watchVMHelperExit(ctx context.Context, p *pod) {
 	podID := p.box.GetPodId()
 	done, ok := r.vmBackend.VMDone(podID)
@@ -617,11 +619,26 @@ func (r *Runtime) watchVMHelperExit(ctx context.Context, p *pod) {
 	if refused {
 		return
 	}
-	output := r.vmBackend.VMHelperOutput(podID)
 	r.log.Error("the vm host helper exited while its pod was running; the guest is gone",
-		"pod", podID, "helper_output", output)
-	r.failVMPod(p, "VMHostExited",
-		fmt.Sprintf("the vm host helper for pod %s exited unexpectedly, so its guest is gone; helper output: %s", podID, output))
+		"pod", podID, "helper_output", helperOutputLogText(r.vmBackend.VMHelperOutput(podID)))
+	r.failVMPod(p, "VMHostExited", vmHostExitedMessage)
+}
+
+// vmHostExitedMessage is what a client reads, on the pod and on each container
+// it ended, when a vm pod's host helper exits under it.
+const vmHostExitedMessage = "the vm host helper exited unexpectedly, so the pod's guest is gone; the daemon log has the cause"
+
+// helperOutputLogCap bounds the helper output one daemon log line carries.
+const helperOutputLogCap = 8 << 10
+
+// helperOutputLogText bounds and quotes a vm host helper's output for the daemon
+// log, so it stays one line. An output over helperOutputLogCap keeps its end,
+// marked "..." in front: the last lines say why the helper died.
+func helperOutputLogText(output string) string {
+	if len(output) <= helperOutputLogCap {
+		return image.QuoteBounded(output, helperOutputLogCap)
+	}
+	return "..." + image.QuoteBounded(output[len(output)-helperOutputLogCap:], helperOutputLogCap)
 }
 
 // failVMPod transitions a running vm pod to Failed and publishes the change.
