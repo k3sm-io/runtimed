@@ -185,8 +185,10 @@ const maxPodReapRecordBytes = 1 << 20
 // reap record directory, of any kind. The daemon keeps one record for
 // each running container, and one for each stopped container whose tree left
 // survivors or whose process group was not seen empty at its exit, until
-// DeletePod or the next startup reap retires it. That is far fewer than this in
-// practice, but nothing prunes those records in between, so it is not impossible.
+// DeletePod or the next startup reap retires it, or a later container start in
+// the pod finds its processes gone. That start is refused when the directory is
+// full (addPodProcRecord). The writes that apply no limit (writePodProcRecord)
+// seldom add an entry, so the daemon's own records all but never go over it.
 // The create guard refuses the pod id over it; the startup reap acts on as many
 // entries as this and leaves the rest.
 const maxPodReapDirEntries = 256
