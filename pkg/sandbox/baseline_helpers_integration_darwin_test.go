@@ -96,6 +96,8 @@ type baselineEnv struct {
 	// is the pod's data volume under it and podLogs the container-log root.
 	workDir, dataVol, podLogs string
 	podUID                    string
+	// writePaths are the pod's read-write volumes outside its data volume.
+	writePaths []string
 	// informational names the rows run so far that assert their control but not
 	// their confined answer. logInformational reports them.
 	informational []string
@@ -202,9 +204,10 @@ func (e *baselineEnv) profile(t *testing.T, network bool) string {
 			APIServerVIP: "10.43.0.1",
 			PodLogsDir:   e.podLogs,
 		},
-		PodIP:    "127.0.0.1",
-		PodUID:   e.podUID,
-		UserDirs: UserDirs{Temp: temp, Cache: cache},
+		PodIP:      "127.0.0.1",
+		PodUID:     e.podUID,
+		UserDirs:   UserDirs{Temp: temp, Cache: cache},
+		WritePaths: e.writePaths,
 	})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)

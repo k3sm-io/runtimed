@@ -22,16 +22,21 @@ limitations under the License.
  *   RESULT <stage> <errno>    the call that failed
  *   RESULT done 0             everything worked
  *
+ * Lines that start with NOTE come before it and say what a call beside the
+ * measured one answered.
+ *
  * An errno of -1 means the calls worked and the data or the state was wrong. The
  * stage "reply" means the request had already left this process. It exits 0
  * whenever it printed that line, and 2 on a usage error.
  *
  *   inet <tcp|udp|icmp> <4|6|m> <op> <ip> <port> <scope> <reply|send>
- *        op: socket listen bind connect connectx sendto sendmsg unspec
+ *        op: socket listen bind connect connectx sendto sendmsg unspec reconnect
+ *        (reconnect: a connect with family AF_UNSPEC, then a plain one)
  *        (family m is an IPv6 socket and a v4-mapped destination)
  *   join <4|6> <interface index>          join a multicast group on loopback
  *   sys <control|event|route|vsock>       create the socket, nothing more
- *   stream <fresh|received|pair> <connect|connectx|disconnectx> <path> <endpoint>
+ *   stream <state> <connect|connectx|disconnectx> <path> <endpoint>
+ *        state: fresh received pair peer-closed peer-shutdown own-shutdown
  *   dgram <connect|sendto|sendmsg|sendfd> <path>
  *   received <op> <endpoint>              use a descriptor the endpoint hands out
  *        op: readwrite shutdown sizes rcvtimeo sndtimeo fork exec descriptor
@@ -40,7 +45,8 @@ limitations under the License.
  *   loop <path>                           both ends in one process
  *   ubind <path>                          bind, then unlink
  *   alias <symlink|link|rename> <target> <alias>   make it, connect, undo it
- *   make  <symlink|link|rename> <target> <alias>   make it and leave it
+ *   move <rename|link|swap> <from> <to>            do it, connect to <to>, leave it
+ *   unlink <path>
  *   dirbind <folder> <link> <name>        bind through a symlink to a folder
  *   mk <file|dir|fifo> <path>             create it, then remove it
  *   self <rmdir|rename|replace|chmod|chown|chflags|acl> <path> [other path]
@@ -219,7 +225,8 @@ static int inet_probe(char **a) {
         /* The test's receiver joined the group on loopback only. */
         struct in_addr loop = {.s_addr = htonl(INADDR_LOOPBACK)};
         if (setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &loop, sizeof(loop)) != 0) {
-            printf("NOTE multicast-if %d\n", errno);
+            /* The datagram would leave on a real interface. */
+            return fail("multicast-if");
         }
     }
 
@@ -235,9 +242,14 @@ static int inet_probe(char **a) {
         iov.iov_len = sizeof(echo_request);
     }
 
-    if (is(op, "connect") || is(op, "unspec")) {
-        if (is(op, "unspec")) {
+    if (is(op, "connect") || is(op, "unspec") || is(op, "reconnect")) {
+        sa_family_t named = ss.ss_family;
+        if (!is(op, "connect")) {
             ss.ss_family = AF_UNSPEC;
+        }
+        if (is(op, "reconnect")) {
+            printf("NOTE unspec-connect %d\n", connect(fd, to, len) == 0 ? 0 : errno);
+            ss.ss_family = named;
         }
         if (connect(fd, to, len) != 0) {
             return fail("connect");
@@ -511,6 +523,15 @@ static int stream_probe(const char *state, const char *op, const char *path, con
         fd = receive(endpoint, 'u');
     } else if (is(state, "pair")) {
         fd = receive(endpoint, 'p');
+    } else if (is(state, "peer-closed")) {
+        fd = receive(endpoint, 'c');
+    } else if (is(state, "peer-shutdown")) {
+        fd = receive(endpoint, 'x');
+    } else if (is(state, "own-shutdown")) {
+        fd = receive(endpoint, 'p');
+        if (shutdown(fd, SHUT_RDWR) != 0) {
+            return fail("shutdown");
+        }
     } else {
         return usage();
     }
@@ -608,7 +629,9 @@ static int serve(const char *path) {
     return write(conn, buf, sizeof(buf)) != (ssize_t)sizeof(buf) ? fail("write") : ok();
 }
 
-/* dial retries until the other process listens, for about ten seconds. */
+/* dial retries until the other process listens, for about ten seconds. A name
+ * that does not exist yet may answer EPERM under a profile, so that is retried
+ * too; a lasting refusal is still reported. */
 static int dial(const char *path) {
     for (int tries = 0;; tries++) {
         int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -619,7 +642,7 @@ static int dial(const char *path) {
             timeout(fd, SO_RCVTIMEO, 5000);
             return echo_result(fd);
         }
-        if ((errno != ENOENT && errno != ECONNREFUSED) || tries >= 500) {
+        if ((errno != ENOENT && errno != ECONNREFUSED && errno != EPERM) || tries >= 500) {
             return fail("connect");
         }
         close(fd);
@@ -671,6 +694,9 @@ static int make_alias(const char *how, const char *target, const char *alias) {
     if (is(how, "rename")) {
         return rename(target, alias);
     }
+    if (is(how, "swap")) {
+        return renamex_np(target, alias, RENAME_SWAP);
+    }
     return usage();
 }
 
@@ -682,9 +708,24 @@ static int alias_probe(const char *how, const char *target, const char *alias) {
     int err = fd < 0 || unix_connect(fd, alias) != 0 ? errno : 0;
     int undone = is(how, "rename") ? rename(alias, target) : unlink(alias);
     if (undone != 0) {
-        printf("NOTE undo %d\n", errno);
+        /* Later probes need the target where it was. */
+        int undo = errno;
+        printf("NOTE connect %d\n", err);
+        return report("undo", undo);
     }
     return err != 0 ? report("connect", err) : ok();
+}
+
+/* move leaves its result in place: the caller gives every run its own sockets. */
+static int move(const char *how, const char *from, const char *to) {
+    if (make_alias(how, from, to) != 0) {
+        return fail(how);
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return fail("socket");
+    }
+    return unix_connect(fd, to) != 0 ? fail("connect") : ok();
 }
 
 static int dirbind(const char *folder, const char *alias, const char *name) {
@@ -801,8 +842,11 @@ static int dispatch(int n, char **a) {
     if (is(cmd, "alias") && n == 4) {
         return alias_probe(a[1], a[2], a[3]);
     }
-    if (is(cmd, "make") && n == 4) {
-        return make_alias(a[1], a[2], a[3]) != 0 ? fail(a[1]) : ok();
+    if (is(cmd, "move") && n == 4) {
+        return move(a[1], a[2], a[3]);
+    }
+    if (is(cmd, "unlink") && n == 2) {
+        return unlink(a[1]) != 0 ? fail("unlink") : ok();
     }
     if (is(cmd, "dirbind") && n == 4) {
         return dirbind(a[1], a[2], a[3]);
