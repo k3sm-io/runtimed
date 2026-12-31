@@ -82,7 +82,7 @@ import (
 //
 // The confinement profile IS rebuilt: it is recompiled from the spec and this
 // daemon's posture, through the pure halves of the create-time volume work
-// (mount.ScopeFor, volume.Binder.Plan), and the pod is adopted only when
+// (mount.ScopeFor, volume.Binder.Inspect), and the pod is adopted only when
 // that compilation, narrowed to each adopted container's own mounts
 // (containerProfile), hashes to the digest that container recorded at
 // spawn (PodReapRecord.ProfileSHA256). A pod whose profile drifted — a changed
@@ -543,7 +543,7 @@ func attachableContainers(box *runtimev1.PodBox) []*runtimev1.Container {
 
 // boxProfile compiles a host-process pod's SBPL profile from its spec alone,
 // through the pure halves of the create-time volume work: mount.ScopeFor
-// for the read-only sub-scope, volume.Binder.Plan for the PV
+// for the read-only sub-scope, volume.Binder.Inspect for the PV
 // read/write scope and the image volumes' links for their view grants
 // (linkedImageViews) and volume.PlanExposures for the exposure leaves, then
 // compileProfile — the derivation createPod feeds from
@@ -559,11 +559,10 @@ func (r *Runtime) boxProfile(box *runtimev1.PodBox) (string, error) {
 			return "", err
 		}
 	}
-	bindings, err := r.binder.Plan(box)
+	bindings, err := r.binder.Inspect(box)
 	if err != nil {
 		return "", err
 	}
-	pvWrite, pvRead := claimScope(bindings)
 	views, err := r.linkedImageViews(box, rootfs)
 	if err != nil {
 		return "", err
@@ -572,7 +571,7 @@ func (r *Runtime) boxProfile(box *runtimev1.PodBox) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return r.compileProfile(box, rootfs, box.GetPodIp(), roScope, pvWrite, pvRead, views, exposes)
+	return r.compileProfile(box, rootfs, box.GetPodIp(), roScope, claimScope(bindings), views, exposes)
 }
 
 // isSidecarSpec reports whether an init-list container is a native sidecar

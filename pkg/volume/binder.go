@@ -86,7 +86,11 @@ type Binding struct {
 	// subPath, only the subdirectories this volume's mounts select. They are the
 	// union over the pod's containers, not one container's reach (planGrants).
 	GrantDirs []string
-	// ReadOnly is the claim's read-only intent: GrantDirs get a read-only SBPL scope
+	// GrantFiles are the subPaths among them that name a regular file, each to be
+	// granted by its literal path. Bind and Inspect move them here; Plan, which
+	// reads no disk, leaves them in GrantDirs.
+	GrantFiles []string
+	// ReadOnly is the claim's read-only intent: the grants get a read-only SBPL scope
 	// (no write allow) rather than read+write.
 	ReadOnly bool
 	// Seeded is true iff this call seeded the dir from a template (first create);
@@ -170,7 +174,7 @@ func (b *Binder) Provision(ctx context.Context, box *runtimev1.PodBox) ([]Bindin
 // no PVC volumes returns nil.
 //
 // It is the pure half of Provision and Bind, which call it and then do the I/O,
-// so the GrantDirs a caller derives from the spec alone (a daemon re-deriving a
+// so the DataDir a caller derives from the spec alone (a daemon re-deriving a
 // pod's SBPL read/write scope after a restart) is the one the bind produced, by
 // construction. A claim name the class cannot map to a dir is ErrInvalid, and so
 // is a claim mount whose subPath is absolute or has a ".." segment.
@@ -193,6 +197,22 @@ func (b *Binder) Plan(box *runtimev1.PodBox) ([]Binding, error) {
 		})
 	}
 	if err := planGrants(box, bindings); err != nil {
+		return nil, err
+	}
+	return bindings, nil
+}
+
+// Inspect is Plan followed by the one question the spec cannot answer: which
+// subPaths name a regular file in their claim. It creates and changes nothing.
+// Bind asks the same question the same way, so a daemon that re-derives a pod's
+// SBPL scope after a restart gets the scope the create compiled, as long as each
+// of those files is still a file.
+func (b *Binder) Inspect(box *runtimev1.PodBox) ([]Binding, error) {
+	bindings, err := b.Plan(box)
+	if err != nil {
+		return nil, err
+	}
+	if err := splitFileGrants(bindings); err != nil {
 		return nil, err
 	}
 	return bindings, nil
@@ -223,11 +243,12 @@ func (b *Binder) provision(ctx context.Context, box *runtimev1.PodBox) ([]Bindin
 
 // Bind is Provision plus the host-process spine's linking half: it symlinks each
 // container mount of a bound volume into rootfs so the confined pod reaches the
-// persistent dir at its mount path. The returned bindings' GrantDirs are the SBPL
-// read/write scope the caller widens the profile with.
+// persistent dir at its mount path. The returned bindings' GrantDirs and
+// GrantFiles are the SBPL read/write scope the caller widens the profile with.
 //
-// A mount with a subPath is linked, at its mount path, to that subdirectory of
-// the claim, which is created when it is missing (ensureSubPath). Two mounts at
+// A mount with a subPath is linked, at its mount path, to that subdirectory or
+// regular file of the claim; a missing one is created as a directory
+// (ensureSubPath). Two mounts at
 // one path with different targets are CheckNesting's to refuse: here the last
 // link wins.
 //
@@ -275,6 +296,9 @@ func (b *Binder) Bind(ctx context.Context, box *runtimev1.PodBox, rootfs string)
 			}
 			bindings[idx].Links = append(bindings[idx].Links, link)
 		}
+	}
+	if err := splitFileGrants(bindings); err != nil {
+		return nil, err
 	}
 	return bindings, nil
 }

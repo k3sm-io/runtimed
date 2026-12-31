@@ -714,14 +714,14 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// the pod rootfs, and collect its dir as the SBPL read/write scope. The dir
 	// lives outside the pod tree, so DeletePod's removePodDir never touches it
 	// (ReclaimPolicy Retain).
-	var pvWritePaths, pvReadPaths []string
+	var claims claimGrants
 	if hasPersistentVolume(box) {
 		bindings, berr := r.binder.Bind(ctx, box, rootfs)
 		if berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
 				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimBind(box, rootfs, berr))
 		}
-		pvWritePaths, pvReadPaths = claimScope(bindings)
+		claims = claimScope(bindings)
 	}
 
 	// Bind the authorized exposures: each leaf is created empty under
@@ -758,7 +758,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 
 	// Generate the SBPL after materialization + PV binding so the credential mounts
 	// get the read-only sub-scope and the PV mount roots get the read/write scope.
-	profile, err := r.compileProfile(box, rootfs, ip, roScope, pvWritePaths, pvReadPaths, viewPaths, exposeLeaves)
+	profile, err := r.compileProfile(box, rootfs, ip, roScope, claims, viewPaths, exposeLeaves)
 	if err != nil {
 		var fault *hostFaultError
 		switch {
@@ -944,22 +944,32 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 	r.stopHostPod(ctx, p, hostStop{grace: podDefaultGrace(0, p), ownCreate: true})
 }
 
-// claimScope returns the directories a pod's claims add to its profile, those
-// it may write and those it may only read. createPod and boxProfile both use it,
-// so a create and a re-attach grant the same.
+// claimGrants is what a pod's claims add to its profile: the directories and the
+// single files (a subPath that names one) it may write, and those it may only
+// read.
+type claimGrants struct {
+	writeDirs, readDirs   []string
+	writeFiles, readFiles []string
+}
+
+// claimScope returns the grants of a pod's claims. createPod and boxProfile both
+// use it, so a create and a re-attach grant the same.
 //
 // The scope is the pod's. A claim the pod mounts only through subPaths adds
-// those subdirectories, but every container may reach all of them: this does not
+// those subPaths, but every container may reach all of them: this does not
 // confine one container to its own mounts.
-func claimScope(bindings []volume.Binding) (write, read []string) {
+func claimScope(bindings []volume.Binding) claimGrants {
+	var g claimGrants
 	for _, bd := range bindings {
 		if bd.ReadOnly {
-			read = append(read, bd.GrantDirs...)
+			g.readDirs = append(g.readDirs, bd.GrantDirs...)
+			g.readFiles = append(g.readFiles, bd.GrantFiles...)
 		} else {
-			write = append(write, bd.GrantDirs...)
+			g.writeDirs = append(g.writeDirs, bd.GrantDirs...)
+			g.writeFiles = append(g.writeFiles, bd.GrantFiles...)
 		}
 	}
-	return write, read
+	return g
 }
 
 // compileProfile compiles a host-process pod's SBPL profile from its spec and
@@ -970,7 +980,7 @@ func claimScope(bindings []volume.Binding) (write, read []string) {
 // is the materialized mounts' write scope (mount.ScopeFor): its read-only
 // roots get the read-only sub-scope, and a writable root nested under one of
 // them gets its write back;
-// pvWrite and pvRead are the pod's claim directories (claimScope); views are the
+// claims are the grants of the pod's claims (claimScope); views are the
 // artifact view directories its image mounts link to (mount.LinkImageVolumes),
 // each granted read-only and no-exec; exposes are the pod's exposure leaves
 // (volume.PlanExposures), each granted read+write after the exposures-root
@@ -979,7 +989,7 @@ func claimScope(bindings []volume.Binding) (write, read []string) {
 // An underived data volume and a hostPath volume the node does not share are
 // errInvalidPodBox (wrapped); host shares the node cannot load are a
 // hostFaultError; any other failure is the generator's.
-func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roScope mount.ReadOnlyScope, pvWrite, pvRead, views, exposes []string) (string, error) {
+func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roScope mount.ReadOnlyScope, claims claimGrants, views, exposes []string) (string, error) {
 	// The data volume the profile is about to re-allow read+write must be one this
 	// runtime derived for this pod. Checked here, immediately before the
 	// only call that consumes it: sandbox.Generate emits it after the protected
@@ -1049,8 +1059,10 @@ func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roSco
 		ReadOnlyPaths: roScope.ReadOnly,
 		// A writable mount nested under a read-only one keeps its write.
 		WritableMountPaths: roScope.Writable,
-		WritePaths:         pvWrite,
-		ReadPaths:          pvRead,
+		WritePaths:         claims.writeDirs,
+		ReadPaths:          claims.readDirs,
+		WriteFiles:         claims.writeFiles,
+		ReadFiles:          claims.readFiles,
 		// Each image volume's view: read, never write, exec or map executable.
 		ArtifactViewPaths: views,
 		// The pod's own exposure leaves, re-allowed after the exposures-root

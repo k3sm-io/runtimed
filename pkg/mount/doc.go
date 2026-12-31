@@ -197,7 +197,7 @@ limitations under the License.
 // parity). subPathExpr (env-var-expanded subPath) is not yet implemented.
 //
 // A persistentVolumeClaim is not staged or cloned: pkg/volume links the mount
-// path to the subdirectory in the claim itself (see its package comment).
+// path to the subdirectory or file in the claim itself (see its package comment).
 //
 // # vm-RuntimeClass pods
 //

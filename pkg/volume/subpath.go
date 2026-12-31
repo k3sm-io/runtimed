@@ -31,12 +31,12 @@ import (
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
-// ErrSubPathNotPlain reports that a component of a claim mount's subPath exists
-// in the claim as a symlink or as anything but a directory. An error that wraps
-// it also wraps ErrInvalid.
+// ErrSubPathNotPlain reports that a claim mount's subPath leads through a symlink
+// or anything else that is not a directory, or ends at something other than a
+// directory or a regular file. An error that wraps it also wraps ErrInvalid.
 var ErrSubPathNotPlain = errors.New("subPath does not lead through plain directories in the claim")
 
-// claimSubPath returns the subdirectory of its claim that m selects, clean and
+// claimSubPath returns the part of its claim that m selects, clean and
 // relative, or "" for the whole claim. A subPath that is absolute or has a ".."
 // segment is ErrInvalid.
 func claimSubPath(m *runtimev1.VolumeMount) (string, error) {
@@ -50,7 +50,8 @@ func claimSubPath(m *runtimev1.VolumeMount) (string, error) {
 }
 
 // planGrants fills in the GrantDirs of bindings, box's claim volumes, from the
-// mounts of its containers.
+// mounts of its containers. It reads no disk, so a subPath that names a file is
+// listed as a directory until splitFileGrants.
 //
 // The decision is per claim, not per volume, because two volumes may name one
 // claim. When every mount of a claim has a subPath, each of its volumes grants
@@ -104,16 +105,82 @@ func planGrants(box *runtimev1.PodBox, bindings []Binding) error {
 	return nil
 }
 
-// ensureSubPath makes sub, a clean relative path, a directory of the claim at
-// dataDir, creating the components that are missing with the claim directory's
-// owner, group and permission bits, as the kubelet does.
+// splitFileGrants moves each of the bindings' GrantDirs that is a regular file in
+// its claim to GrantFiles. It follows no link and changes nothing on disk. An
+// entry that is missing, or is anything but a regular file, stays a directory
+// grant.
+func splitFileGrants(bindings []Binding) error {
+	for i := range bindings {
+		bd := &bindings[i]
+		var dirs, files []string
+		for _, p := range bd.GrantDirs {
+			rel, err := filepath.Rel(bd.DataDir, p)
+			if err != nil {
+				return fmt.Errorf("claim %s: %w", bd.ClaimName, err)
+			}
+			file := false
+			if rel != "." {
+				if file, err = isClaimFile(bd.DataDir, rel); err != nil {
+					return fmt.Errorf("inspect subPath %q of claim %s: %w", rel, bd.ClaimName, err)
+				}
+			}
+			if file {
+				files = append(files, p)
+			} else {
+				dirs = append(dirs, p)
+			}
+		}
+		bd.GrantDirs, bd.GrantFiles = dirs, files
+	}
+	return nil
+}
+
+// isClaimFile reports whether sub, a clean relative path, is a regular file in
+// the claim at dataDir, reached through plain directories.
+func isClaimFile(dataDir, sub string) (bool, error) {
+	claim, err := unix.Open(dataDir, pathsafe.DirFlags, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("open the claim directory: %w", err)
+	}
+	defer unix.Close(claim)
+	parent, err := pathsafe.OpenDirFrom(claim, ".", filepath.Dir(sub), false, 0)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, pathsafe.ErrSymlinkedPath) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(parent)
+	return isRegularAt(parent, filepath.Base(sub))
+}
+
+// isRegularAt reports whether name in the open directory dirfd is a regular
+// file, without following a link. A missing name is false.
+func isRegularAt(dirfd int, name string) (bool, error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(dirfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, err
+	}
+	return uint32(st.Mode)&unix.S_IFMT == unix.S_IFREG, nil
+}
+
+// ensureSubPath makes sure sub, a clean relative path, is a directory or a
+// regular file of the claim at dataDir. A regular file is accepted as the last
+// component only, and is left as it is. Missing components, the last included,
+// are created as directories with the claim directory's owner, group and
+// permission bits, as the kubelet does.
 //
 // What is in a claim was written by pods, so the path is walked one descriptor
 // at a time and no link in it is followed. A component that is a link is refused
 // (ErrSubPathNotPlain) wherever it points, inside the claim too: the profile
-// names the subdirectory by path, and the kernel judges an access by the path a
-// link resolves to, so only a path without links is the directory the profile
-// grants. Another pod on the claim may still replace a component afterwards.
+// names the subPath by path, and the kernel judges an access by the path a
+// link resolves to, so only a path without links is the one the profile grants. Another pod on the claim may still replace a component afterwards.
 // That redirects the link, not the grant: the pod is judged by what its own
 // profile allows at the new target.
 //
@@ -128,10 +195,20 @@ func ensureSubPath(dataDir, sub string) error {
 	if err := unix.Fstat(dir, &claim); err != nil {
 		return fmt.Errorf("inspect the claim directory: %w", err)
 	}
-	for _, name := range strings.Split(sub, string(filepath.Separator)) {
+	names := strings.Split(sub, string(filepath.Separator))
+	for i, name := range names {
 		next, err := openOrCreateDir(dir, name, &claim)
 		if err != nil {
 			if errors.Is(err, pathsafe.ErrSymlinkedPath) {
+				if i == len(names)-1 {
+					file, statErr := isRegularAt(dir, name)
+					if statErr != nil {
+						return fmt.Errorf("subPath %q: %w", sub, statErr)
+					}
+					if file {
+						return nil
+					}
+				}
 				return fmt.Errorf("%w: %w: subPath %q: %w", ErrInvalid, ErrSubPathNotPlain, sub, err)
 			}
 			return fmt.Errorf("subPath %q: %w", sub, err)

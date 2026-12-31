@@ -39,17 +39,23 @@ limitations under the License.
 // RPC and root-rmdir would bypass the pod SBPL deny-set (Retain only). The PV dir
 // is added to the pod's SBPL write-scope by the caller (pkg/runtime → pkg/sandbox).
 //
-// A claim mount with a subPath is linked to that subdirectory of the claim. A
-// missing one is created with the claim directory's owner, group and permission
-// bits. A subPath that is absolute, has a ".." segment, or leads through a
-// symlink or a file in the claim is refused, even when the symlink stays
-// inside the claim (ErrSubPathNotPlain for a symlink or a file). The kubelet
-// follows such a link, and also accepts a subPath that names a file.
+// A claim mount with a subPath is linked to that subdirectory or regular file of
+// the claim. A missing one is created as a directory with the claim directory's
+// owner, group and permission bits. A subPath that is absolute, has a ".."
+// segment, or crosses a symlink in the claim is refused (ErrSubPathNotPlain for
+// the symlink), even when the symlink stays inside the claim. The kubelet
+// follows such a link.
 //
-// When every mount of a claim in the pod has a subPath, only those subdirectories
+// A file is granted by its literal path, not as an open file. The pod cannot
+// replace it by rename: it may not create a file beside it, nor remove or
+// re-create its entry. When a writer outside the pod replaces it by rename, the
+// link and the grant name the new file, where a kubelet bind mount keeps the
+// old one; a descriptor the pod already holds stays on the old file.
+//
+// When every mount of a claim in the pod has a subPath, only those subPaths
 // join the pod's SBPL scope; one mount of the whole claim, in any container,
 // grants the whole claim. The scope is the pod's, not a container's: every
-// container reaches every subdirectory the pod mounts. Data that containers must
+// container reaches every subPath the pod mounts. Data that containers must
 // be kept from belongs on another claim, mounted by another pod.
 //
 // A link is placed without following one: every directory between the pod rootfs

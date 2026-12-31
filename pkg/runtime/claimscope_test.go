@@ -17,6 +17,8 @@ limitations under the License.
 package runtime
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -92,6 +94,76 @@ func TestClaimSubPathProfileScope(t *testing.T) {
 						t.Errorf("%s is allowed on %s, which covers the whole claim\n%s", op, p, profile)
 					}
 				}
+			}
+		})
+	}
+}
+
+// TestClaimSubPathFileProfileScope pins the grant of a claim subPath that names a
+// regular file: the literal path, read and (unless the claim is read-only)
+// write, and no tree in the claim. A file replaced by rename leaves the profile
+// as it was, so a re-attach still matches the digest of the create.
+func TestClaimSubPathFileProfileScope(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readOnly=%v", readOnly), func(t *testing.T) {
+			rt := newTestRuntime(t, Deps{})
+			box := hostBinBox(rt, "pod-claimfile")
+			claim := pvcVolume()
+			claim.PersistentVolumeClaim.ReadOnly = readOnly
+			box.Volumes = []*runtimev1.Volume{claim}
+			box.Containers[0].VolumeMounts = []*runtimev1.VolumeMount{{Name: "data", MountPath: "/etc/app.conf", SubPath: "conf/app.conf"}}
+			dataDir, err := rt.binder.Class().DataDir(box.GetNamespace(), "pgdata")
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dataDir, "conf", "app.conf")
+			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte("old"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			profile, err := rt.boxProfile(box)
+			if err != nil {
+				t.Fatalf("boxProfile: %v", err)
+			}
+			literal := map[string]bool{}
+			for _, s := range parseStanzas(profile) {
+				if !strings.HasPrefix(s.head, "(allow") {
+					continue
+				}
+				for _, op := range []string{"file-read*", "file-write*"} {
+					if !strings.Contains(s.head, op) {
+						continue
+					}
+					for _, f := range s.paths {
+						if f.kind == "literal" && f.path == file {
+							literal[op] = true
+						}
+						if f.kind == "subpath" && (reaches(f, dataDir) || reaches(f, file)) {
+							t.Errorf("%s is allowed on the tree %s in or above the claim\n%s", op, f.path, profile)
+						}
+					}
+				}
+			}
+			if !literal["file-read*"] || literal["file-write*"] == readOnly {
+				t.Errorf("literal grants on %s = %v with readOnly=%v\n%s", file, literal, readOnly, profile)
+			}
+
+			next := file + ".next"
+			if err := os.WriteFile(next, []byte("new"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(next, file); err != nil {
+				t.Fatal(err)
+			}
+			again, err := rt.boxProfile(box)
+			if err != nil {
+				t.Fatalf("boxProfile after the rename: %v", err)
+			}
+			if again != profile {
+				t.Errorf("the profile changed when the file was replaced:\nbefore:\n%s\nafter:\n%s", profile, again)
 			}
 		})
 	}

@@ -588,6 +588,13 @@ type GenerateOptions struct {
 	// mount roots, chosen as WritePaths' are. Default-deny then blocks writes to
 	// them.
 	ReadPaths []string
+	// WriteFiles and ReadFiles are WritePaths and ReadPaths for a claim subPath
+	// that names a regular file: the same access and the same checks, on the
+	// literal path alone, so neither opens anything beside or below it. A pod
+	// can write a WriteFiles entry in place but not remove, rename or re-create
+	// it, so it cannot replace the file by rename.
+	WriteFiles []string
+	ReadFiles  []string
 	// ArtifactViewPaths are the read-only artifact view directories the pod's
 	// image volumes link to, each exactly
 	// <WorkDir>/artifacts/<manifest-hex>/<path-set-key>. They lie under the
@@ -772,14 +779,14 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	}
 	if err := validateKeystoreReach(keystoreRoots(filepath.Dir(podsRoot), opts.Posture.DataRoot, opts.Posture.StateDir),
 		sp.GetExtraReadPaths(), sp.GetExtraWritePaths(), opts.ReadOnlyPaths, opts.WritePaths, opts.ReadPaths,
-		sharePaths, opts.ExposePaths, opts.ArtifactViewPaths, []string{sp.GetXcodeToolchainDir()}); err != nil {
+		opts.WriteFiles, opts.ReadFiles, sharePaths, opts.ExposePaths, opts.ArtifactViewPaths, []string{sp.GetXcodeToolchainDir()}); err != nil {
 		return "", err
 	}
 
 	// Validate every caller-supplied path before emitting any allow: a path under
 	// the protected deny-set is rejected outright (fail closed). The pod's own
 	// data volume is carved out (it is re-allowed by design below).
-	if err := validateExtraPaths(dataVol, protectedPrefixes, sp.GetExtraReadPaths(), sp.GetExtraWritePaths(), opts.ReadOnlyPaths, opts.WritePaths, opts.ReadPaths); err != nil {
+	if err := validateExtraPaths(dataVol, protectedPrefixes, sp.GetExtraReadPaths(), sp.GetExtraWritePaths(), opts.ReadOnlyPaths, opts.WritePaths, opts.ReadPaths, opts.WriteFiles, opts.ReadFiles); err != nil {
 		return "", err
 	}
 	// A writable mount root re-allows write after the read-only denies, so it
@@ -840,6 +847,8 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	}, readExtra...))
 	// Write scope: extra write paths + the read-write PV mount roots.
 	writePaths := dedupeSorted(append(append([]string{}, sp.GetExtraWritePaths()...), opts.WritePaths...))
+	writeFiles := dedupeSorted(opts.WriteFiles)
+	readFiles := dedupeSorted(append(append([]string{}, opts.ReadFiles...), opts.WriteFiles...))
 	shadowDir := opts.Posture.ShadowBinDir
 	if shadowDir != "" && (!filepath.IsAbs(shadowDir) || filepath.Clean(shadowDir) != shadowDir || shadowDir == "/") {
 		return "", fmt.Errorf("%w: %q", ErrInvalidShadowBinDir, shadowDir)
@@ -917,6 +926,7 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	b.WriteString(";; read: OS + frameworks + validated extra read paths.\n")
 	b.WriteString("(allow file-read*\n")
 	writeFirmlinkSubpaths(&b, readPaths)
+	writeFirmlinkLiterals(&b, readFiles)
 	b.WriteString("  (literal \"/dev/null\") (literal \"/dev/zero\")\n")
 	b.WriteString("  (literal \"/dev/random\") (literal \"/dev/urandom\"))\n")
 	if shadowDir != "" {
@@ -975,6 +985,7 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	b.WriteString(";; data volume is re-allowed below, after the protected denies.\n")
 	b.WriteString("(allow file-write*\n")
 	writeFirmlinkSubpaths(&b, writePaths)
+	writeFirmlinkLiterals(&b, writeFiles)
 	b.WriteString("  (literal \"/dev/null\"))\n")
 
 	// Pseudo-terminals the pod allocates itself (podPTY): a TUI, an in-pod
@@ -1151,6 +1162,7 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	// would grant metadata on the whole filesystem.
 	reallowed := append([]string{dataVol}, opts.WritePaths...)
 	reallowed = append(reallowed, opts.ReadPaths...)
+	reallowed = append(reallowed, readFiles...)
 	reallowed = append(reallowed, viewPaths...)
 	reallowed = append(reallowed, exposePaths...)
 	for _, sh := range shares {
@@ -1219,7 +1231,7 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	// owner, flags, ACL, xattrs and times, which workloads set on a volume root.
 	// A rename is an unlink at its source and a create at its target, so these
 	// two operations cover moving the root away and moving something onto it.
-	if pvRoots := dedupeSorted(opts.WritePaths); len(pvRoots) > 0 {
+	if pvRoots := dedupeSorted(append(append([]string{}, opts.WritePaths...), opts.WriteFiles...)); len(pvRoots) > 0 {
 		b.WriteString(";; read-write volume roots: the directory entry itself is not removed,\n")
 		b.WriteString(";; renamed or re-created; everything inside it stays writable.\n")
 		b.WriteString("(deny file-write-unlink file-write-create\n")

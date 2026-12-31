@@ -25,16 +25,18 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"k3sm.io/runtimed/pkg/image"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
 // TestNativeSubPathLinksTheSubdirectory pins the source side of a claim mount's
-// subPath: the link at the mount path itself points at the subdirectory of the
-// claim, which is created with the claim directory's permission bits when it is
-// missing, and a subPath that is not a path of plain directories in the claim is
-// refused with nothing created, nothing linked and no host path in the error.
+// subPath: the link at the mount path itself points at the subdirectory or
+// regular file of the claim, a missing one is created as a directory with the
+// claim directory's permission bits, and a subPath that crosses a link, or a
+// file on the way, is refused with nothing created, nothing linked and no host path in the error.
 func TestNativeSubPathLinksTheSubdirectory(t *testing.T) {
 	const mountPath = "/srv/jobs"
 	const claimPerm = 0o750
@@ -43,8 +45,10 @@ func TestNativeSubPathLinksTheSubdirectory(t *testing.T) {
 		subPath string
 		// setup lays out the claim; outside is a directory beside it.
 		setup func(t *testing.T, claim, outside string)
-		// want is the subdirectory linked, for a mount that is admitted.
+		// want is what is linked, for a mount that is admitted; file is set when
+		// it is a regular file.
 		want string
+		file bool
 		// created are the directories of the claim the bind must have made.
 		created []string
 		wantErr []error
@@ -57,6 +61,10 @@ func TestNativeSubPathLinksTheSubdirectory(t *testing.T) {
 			mustMkdirAll(t, filepath.Join(claim, "jobs"))
 		}},
 		{name: "unclean spelling", subPath: "./jobs//x/", want: "jobs/x", created: []string{"jobs", "jobs/x"}},
+		{name: "regular file", subPath: "conf/app.conf", want: "conf/app.conf", file: true, setup: func(t *testing.T, claim, _ string) {
+			mustMkdirAll(t, filepath.Join(claim, "conf"))
+			mustWriteFile(t, filepath.Join(claim, "conf/app.conf"))
+		}},
 		{name: "the claim itself", subPath: "./", want: "."},
 
 		{name: "link to a directory outside the claim", subPath: "jobs", wantErr: []error{ErrInvalid, ErrSubPathNotPlain}, setup: func(t *testing.T, claim, outside string) {
@@ -75,8 +83,15 @@ func TestNativeSubPathLinksTheSubdirectory(t *testing.T) {
 			mustMkdirAll(t, filepath.Join(claim, "v1"))
 			mustSymlink(t, "v1", filepath.Join(claim, "current"))
 		}},
-		{name: "regular file", subPath: "jobs", wantErr: []error{ErrInvalid, ErrSubPathNotPlain}, setup: func(t *testing.T, claim, _ string) {
-			if err := os.WriteFile(filepath.Join(claim, "jobs"), nil, 0o644); err != nil {
+		{name: "link to a regular file inside the claim", subPath: "app.conf", wantErr: []error{ErrInvalid, ErrSubPathNotPlain}, setup: func(t *testing.T, claim, _ string) {
+			mustWriteFile(t, filepath.Join(claim, "real.conf"))
+			mustSymlink(t, "real.conf", filepath.Join(claim, "app.conf"))
+		}},
+		{name: "regular file on the way", subPath: "jobs/x", wantErr: []error{ErrInvalid, ErrSubPathNotPlain}, setup: func(t *testing.T, claim, _ string) {
+			mustWriteFile(t, filepath.Join(claim, "jobs"))
+		}},
+		{name: "fifo", subPath: "pipe", wantErr: []error{ErrInvalid, ErrSubPathNotPlain}, setup: func(t *testing.T, claim, _ string) {
+			if err := unix.Mkfifo(filepath.Join(claim, "pipe"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -130,11 +145,15 @@ func TestNativeSubPathLinksTheSubdirectory(t *testing.T) {
 			if dst, err := os.Readlink(link); err != nil || dst != want {
 				t.Errorf("link -> %q (%v), want %q", dst, err, want)
 			}
-			if !slices.Equal(got[0].GrantDirs, []string{want}) {
-				t.Errorf("GrantDirs = %q, want [%s]", got[0].GrantDirs, want)
+			wantDirs, wantFiles := []string{want}, []string(nil)
+			if tc.file {
+				wantDirs, wantFiles = wantFiles, wantDirs
 			}
-			if fi, err := os.Lstat(want); err != nil || !fi.IsDir() {
-				t.Fatalf("%s is not a directory (%v)", want, err)
+			if !slices.Equal(got[0].GrantDirs, wantDirs) || !slices.Equal(got[0].GrantFiles, wantFiles) {
+				t.Errorf("grants = dirs %q, files %q; want dirs %q, files %q", got[0].GrantDirs, got[0].GrantFiles, wantDirs, wantFiles)
+			}
+			if fi, err := os.Lstat(want); err != nil || fi.IsDir() == tc.file || fi.Mode().IsRegular() != tc.file {
+				t.Fatalf("%s: file = %v wanted, got %v (%v)", want, tc.file, fi, err)
 			}
 			for _, d := range tc.created {
 				fi, err := os.Lstat(filepath.Join(claim, d))
@@ -149,8 +168,15 @@ func TestNativeSubPathLinksTheSubdirectory(t *testing.T) {
 	}
 }
 
-// TestPlanGrantDirs pins which directories each claim volume adds to the pod's
-// profile: the selected subdirectories only when every mount of the claim, in
+func mustWriteFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPlanGrantDirs pins what each claim volume adds to the pod's profile, as
+// Inspect derives it: the selected subdirectories and files only when every mount of the claim, in
 // every container and through every volume that names it, has a subPath.
 func TestPlanGrantDirs(t *testing.T) {
 	vol := func(name, claim string, ro bool) *runtimev1.Volume {
@@ -163,9 +189,15 @@ func TestPlanGrantDirs(t *testing.T) {
 		name       string
 		volumes    []*runtimev1.Volume
 		init, main []*runtimev1.VolumeMount
-		// want is, per volume, the grants relative to its claim.
+		// want is, per volume, the grants relative to its claim. Claim "one"
+		// holds the regular file f; an entry that names it must be a file grant.
 		want [][]string
 	}{
+		{"a file and a directory", []*runtimev1.Volume{vol("a", "one", false)}, nil,
+			[]*runtimev1.VolumeMount{vm("a", "/a", "f"), vm("a", "/b", "x")}, [][]string{{"f", "x"}}},
+		{"a file, and the whole claim elsewhere", []*runtimev1.Volume{vol("a", "one", false)},
+			[]*runtimev1.VolumeMount{vm("a", "/i", "")},
+			[]*runtimev1.VolumeMount{vm("a", "/a", "f")}, [][]string{{"."}}},
 		{"whole claim", []*runtimev1.Volume{vol("a", "one", false)}, nil,
 			[]*runtimev1.VolumeMount{vm("a", "/a", "")}, [][]string{{"."}}},
 		{"union over containers, once each", []*runtimev1.Volume{vol("a", "one", false)},
@@ -185,26 +217,41 @@ func TestPlanGrantDirs(t *testing.T) {
 			[]*runtimev1.VolumeMount{vm("a", "/a", "x"), vm("b", "/b", "")}, [][]string{{"x"}, {"."}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := NewBinder(testClass(t.TempDir()), image.ByteCopier{}, nil, nil)
-			got, err := b.Plan(&runtimev1.PodBox{
+			class := testClass(t.TempDir())
+			one, err := class.DataDir("prod", "one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustMkdirAll(t, one)
+			mustWriteFile(t, filepath.Join(one, "f"))
+			before := snapshot(t, class.BasePath)
+			b := NewBinder(class, image.ByteCopier{}, nil, nil)
+			got, err := b.Inspect(&runtimev1.PodBox{
 				Namespace:      "prod",
 				Volumes:        tc.volumes,
 				InitContainers: []*runtimev1.Container{{Name: "init", VolumeMounts: tc.init}},
 				Containers:     []*runtimev1.Container{{Name: "main", VolumeMounts: tc.main}},
 			})
 			if err != nil {
-				t.Fatalf("Plan: %v", err)
+				t.Fatalf("Inspect: %v", err)
 			}
 			if len(got) != len(tc.want) {
-				t.Fatalf("Plan = %+v, want %d bindings", got, len(tc.want))
+				t.Fatalf("Inspect = %+v, want %d bindings", got, len(tc.want))
+			}
+			if after := snapshot(t, class.BasePath); after != before {
+				t.Errorf("Inspect changed the claims:\nbefore:\n%safter:\n%s", before, after)
 			}
 			for i, bd := range got {
-				var want []string
+				var dirs, files []string
 				for _, rel := range tc.want[i] {
-					want = append(want, filepath.Join(bd.DataDir, rel))
+					if rel == "f" {
+						files = append(files, filepath.Join(bd.DataDir, rel))
+					} else {
+						dirs = append(dirs, filepath.Join(bd.DataDir, rel))
+					}
 				}
-				if !slices.Equal(bd.GrantDirs, want) {
-					t.Errorf("volume %s grants %q, want %q", bd.VolumeName, bd.GrantDirs, want)
+				if !slices.Equal(bd.GrantDirs, dirs) || !slices.Equal(bd.GrantFiles, files) {
+					t.Errorf("volume %s grants dirs %q, files %q; want dirs %q, files %q", bd.VolumeName, bd.GrantDirs, bd.GrantFiles, dirs, files)
 				}
 			}
 		})
