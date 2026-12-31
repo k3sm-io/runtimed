@@ -150,6 +150,10 @@ func TestIntegrationAdHocSignAMFI(t *testing.T) {
 	if err := CheckSignaturePolicy(ctx, insp, runtimev1.SignaturePolicy_SIGNATURE_POLICY_REQUIRE_SIGNED, bin); err == nil {
 		t.Fatal("REQUIRE_SIGNED accepted an ad-hoc binary; want rejection")
 	}
+	// It must ADMIT a binary whose signature names an authority.
+	if err := CheckSignaturePolicy(ctx, insp, runtimev1.SignaturePolicy_SIGNATURE_POLICY_REQUIRE_SIGNED, "/bin/ls"); err != nil {
+		t.Fatalf("REQUIRE_SIGNED rejected an authority-signed binary: %v", err)
+	}
 }
 
 func statInode(t *testing.T, path string) uint64 {

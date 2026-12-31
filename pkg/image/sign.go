@@ -52,6 +52,8 @@ type SignatureInspector interface {
 	// including ad-hoc).
 	Signed(ctx context.Context, path string) (bool, error)
 	// AdHoc reports whether path's signature is ad-hoc (no real authority).
+	// false with a nil error states that the signature names a real authority;
+	// an implementation that cannot establish that must return an error.
 	AdHoc(ctx context.Context, path string) (bool, error)
 	// Notarized reports whether path passes Gatekeeper notarization assessment.
 	Notarized(ctx context.Context, path string) (bool, error)
@@ -62,7 +64,8 @@ type SignatureInspector interface {
 // (never run). The mapping:
 //
 //   - ADHOC_OK         — any valid signature passes (ad-hoc included).
-//   - REQUIRE_SIGNED   — a valid, non-ad-hoc signature is required.
+//   - REQUIRE_SIGNED   — a valid signature that names a real authority is
+//     required. An inspection that cannot tell is an error, never a pass.
 //   - REQUIRE_NOTARIZED— a notarized signature is required.
 //
 // A binary that fails returns ErrSignatureRejected. This is enforced before exec.
