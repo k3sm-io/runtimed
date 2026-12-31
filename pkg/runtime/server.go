@@ -446,8 +446,9 @@ type hostStop struct {
 // are cancelled; any process group that appeared since the snapshot is
 // SIGKILLed; the exec sessions end;
 // every container's process tree is swept; the log tails are drained and the
-// writers closed; and the reap records are retired, keeping any that name
-// survivors of the sweep. The order is load-bearing, and each step says why.
+// writers closed; and the reap records are retired, keeping one for every
+// process counted below (keepSurvivorRecords). The order is load-bearing, and
+// each step says why.
 //
 // It sets p.stopping and p.sidecarTeardown under p.mu before the snapshot of
 // what it will signal.
@@ -466,7 +467,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// Closed to new process groups before the snapshot. DeletePod has already
 	// set it, at its top; a refused create sets it here.
 	p.stopping = true
-	signalled := make(map[*supervisor.Process]struct{}, len(p.containers))
+	signalled := make(map[*supervisor.Process]*containerProc, len(p.containers))
 	mains := make([]*supervisor.Process, 0, len(p.containers))
 	for _, cp := range p.containers {
 		// Native sidecars are stopped in phase 2 below, in reverse start order
@@ -482,7 +483,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 		// once the grace runs out), as the kubelet's pod kill stops every
 		// running container, init containers included, and an ended one is
 		// never signalled.
-		signalled[cp.proc] = struct{}{}
+		signalled[cp.proc] = cp
 		// A process that is already Done is never signalled, however it
 		// ended: a StopContainer concluded it, it ran to completion on its own
 		// (a finished Job container, a completed init), or it exited before a
@@ -501,7 +502,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	sidecars := sidecarsLocked(p)
 	for _, cp := range sidecars {
 		if cp.proc != nil {
-			signalled[cp.proc] = struct{}{}
+			signalled[cp.proc] = cp
 		}
 	}
 	// Claim the sidecar teardown for THIS stop: the main exits phase 1 induces
@@ -617,6 +618,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	for _, cp := range liveContainersLocked(p) {
 		if _, ok := signalled[cp.proc]; !ok {
 			late = append(late, cp.proc)
+			signalled[cp.proc] = cp
 		}
 	}
 	p.mu.Unlock()
@@ -666,6 +668,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	if remaining < 0 {
 		remaining = 0
 	}
+	var descendants []podMember
 	r.sweepPodDescendants(ctx, podID, podSweep{
 		grace: remaining,
 		mayProceed: func() bool {
@@ -681,14 +684,17 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 			return (!live || q == p) && r.creating[podID] <= own
 		},
 		survived: func(members []podMember) {
+			descendants = members
 			for _, m := range members {
 				left[m.pid] = struct{}{}
 			}
 		},
 	})
-	for _, pid := range r.notShownGone(unobserved) {
+	leaders := r.notShownGone(unobserved)
+	for _, pid := range leaders {
 		left[pid] = struct{}{}
 	}
+	r.keepSurvivorRecords(podID, survivors, signalled, leaders, descendants)
 
 	if s.swept != nil {
 		s.swept()
@@ -709,8 +715,8 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	}
 	// Drop the pod's reap records: its groups were just SIGKILL-escalated above,
 	// so the durable records (stored outside the pod dir, so removePodDir does
-	// not touch them) have served their purpose, except a record whose
-	// container's tree left survivors, which is kept naming them.
+	// not touch them) have served their purpose, except those that lead the
+	// next startup reap to a process that may still run (keepSurvivorRecords).
 	r.retirePodReapRecords(podID, survivors)
 	return len(left)
 }
@@ -772,6 +778,94 @@ func (r *Runtime) sweepPodTrees(podID string, p *pod) map[int]keptSurvivors {
 		r.log.Warn("a deleted pod's process tree has survivors; their reap records are kept for the next sweep", "pod", podID, "containers", len(keep))
 	}
 	return keep
+}
+
+// keepSurvivorRecords adds to keep, the tree sweep's survivors by the pgid of
+// their record, what the pod stop's other two checks found, so the retirement
+// keeps a record of each and the next startup reap finishes the job:
+//
+//   - leaders are the pids of container processes whose exit was not observed.
+//     Each is its group's leader, so its own record, with the leader start
+//     written at spawn, already names it. One whose group is seen empty is gone
+//     after all, and gets no record: watchContainerExit drops it on the same
+//     evidence.
+//   - descendants run under the pod's policy in no group or tree of its
+//     containers, so nothing says which container started them. They are named
+//     as survivors in one record: the lowest-numbered one already kept, else
+//     that of the container with the lowest pgid. They must be named, not left
+//     to the startup reap's own policy sweep, which needs the pod dir this stop
+//     is about to remove.
+//
+// A descendant whose session cannot be read is recorded with none. The reap
+// signals no such process, but the create guard still refuses beside it.
+//
+// procs are the pod's container processes. It must run before the pod dir and
+// the records are removed.
+func (r *Runtime) keepSurvivorRecords(podID string, keep map[int]keptSurvivors, procs map[*supervisor.Process]*containerProc, leaders []int, descendants []podMember) {
+	byPgid := make(map[int]*containerProc, len(procs))
+	for proc, cp := range procs {
+		if pgid := proc.PID(); pgid > 1 {
+			byPgid[pgid] = cp
+		}
+	}
+	for _, pgid := range leaders {
+		cp, known := byPgid[pgid]
+		if _, kept := keep[pgid]; kept || !known {
+			continue
+		}
+		if members, ok := r.procGroup(pgid); ok && len(members) == 0 {
+			continue
+		}
+		keep[pgid] = keptSurvivors{container: cp.name, leaderStart: cp.leaderStart}
+	}
+
+	named := map[podMember]bool{}
+	for _, k := range keep {
+		for _, s := range k.survivors {
+			named[podMember{pid: s.Pid, start: s.StartUnixNano}] = true
+		}
+	}
+	var add []ReapSurvivor
+	for _, m := range descendants {
+		if named[m] {
+			continue
+		}
+		// The reap re-checks the start and the session before it signals, so a
+		// pid reused since the sweep is never a target.
+		sid, ok := r.procSession(m.pid)
+		if !ok {
+			sid = 0
+		}
+		add = append(add, ReapSurvivor{Pid: m.pid, StartUnixNano: m.start, Sid: sid})
+	}
+	if len(add) == 0 {
+		return
+	}
+	pgid := 0
+	for id := range keep {
+		if pgid == 0 || id < pgid {
+			pgid = id
+		}
+	}
+	if pgid == 0 {
+		for id := range byPgid {
+			if pgid == 0 || id < pgid {
+				pgid = id
+			}
+		}
+	}
+	if pgid == 0 {
+		r.log.Warn("no container process group to record a deleted pod's surviving processes under; the next daemon start will not find them",
+			"pod", podID, "count", len(add))
+		return
+	}
+	k, kept := keep[pgid]
+	if !kept {
+		cp := byPgid[pgid]
+		k = keptSurvivors{container: cp.name, leaderStart: cp.leaderStart}
+	}
+	k.survivors = append(k.survivors, add...)
+	keep[pgid] = k
 }
 
 // closeContainerLogs closes every container's CRI log file handle. It is called
