@@ -23,10 +23,12 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -39,6 +41,7 @@ import (
 	"k3sm.io/runtimed/pkg/execsession"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/pathsafe"
+	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -612,6 +615,38 @@ func (r *Runtime) Attach(stream runtimev1.Runtime_AttachServer) error {
 	}
 }
 
+// portForwardRefusedSentence is the reply for a port-forward checkPortForward
+// refused. It is fixed: which ports the profile denies, and why the check failed,
+// are in the daemon log only.
+const portForwardRefusedSentence = "port-forward refused: this port is not available through this pod; the daemon log has the cause"
+
+// checkPortForward reports why the daemon must not dial port on p's address for
+// a client, or nil when it may.
+//
+// A pod on a node with no pod network has the node's own loopback address, so a
+// dial to "the pod" can reach any host listener there, and the daemon is not
+// confined as the pod is. On a loopback or unspecified address (which the kernel
+// connects to loopback) the dial is therefore held to the ports the pod's own
+// sandbox profile denies it (sandbox.DeniedLocalPorts). It fails closed: a list
+// that cannot be read refuses the dial, and an address that does not parse is
+// treated as loopback. Any other address is the pod's own and is not checked.
+func checkPortForward(p *pod, port int32) error {
+	if addr, err := netip.ParseAddr(p.podIP); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if !addr.IsLoopback() && !addr.IsUnspecified() {
+			return nil
+		}
+	}
+	denied, err := sandbox.DeniedLocalPorts(p.box.GetSandboxProfile())
+	if err != nil {
+		return fmt.Errorf("dial %s port %d: read the pod's denied local ports: %w", p.podIP, port, err)
+	}
+	if slices.Contains(denied, uint32(port)) {
+		return fmt.Errorf("dial %s port %d: the pod's sandbox profile denies this local port", p.podIP, port)
+	}
+	return nil
+}
+
 // PortForward proxies bytes between the client and a pod-local TCP port
 // (`kubectl port-forward`). The pod IP is the darwin-net lo0 alias, so the dial
 // is a loopback connection on this node. One stream multiplexes multiple
@@ -619,6 +654,8 @@ func (r *Runtime) Attach(stream runtimev1.Runtime_AttachServer) error {
 // pod port and starts a reader that streams pod→client bytes; subsequent frames
 // carry client→pod bytes (or a close). All connections + their reader goroutines
 // are torn down when the stream ends (client close / context cancellation).
+// Every dial passes checkPortForward first; a refused one is answered on its own
+// connection_id and leaves the stream's other connections alone.
 func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error {
 	ctx := stream.Context()
 	first, err := stream.Recv()
@@ -659,6 +696,15 @@ func (r *Runtime) PortForward(stream runtimev1.Runtime_PortForwardServer) error 
 		conn, ok := conns[id]
 		if !ok {
 			if req.GetClose() {
+				return
+			}
+			if cerr := checkPortForward(p, req.GetPort()); cerr != nil {
+				r.log.Warn("port-forward refused", "pod", first.GetPodId(), "err", failureLogText(cerr))
+				_ = send(&runtimev1.PortForwardResponse{
+					ConnectionId: id,
+					Close:        true,
+					Error:        rpcStatus(codes.PermissionDenied, "%s", portForwardRefusedSentence),
+				})
 				return
 			}
 			addr := net.JoinHostPort(podIP, strconv.Itoa(int(req.GetPort())))

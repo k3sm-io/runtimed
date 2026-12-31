@@ -1117,6 +1117,7 @@ provider side was already fake-proven in M2).
   code returns as `ExecResult` (signal → `128+signo`).
 - ✅ `PortForward` dials the pod's **lo0 pod IP** (darwin-net M2 alias; loopback on-node) at
   the requested port and proxies bytes both ways, multiplexing by `connection_id` with clean teardown.
+  When the pod's address is loopback, a port its sandbox profile denies (`denied_local_ports`) is refused.
   `Attach` follows a **running** container's live output (live-only since 2026-09-13; the
   retention moved to the on-disk CRI log files written by `pkg/crilog`) and delivers the exit code; interactive
   **stdin/tty attach is `Unimplemented`** (native pods are `posix_spawn`'d with stdin **not retained** —
