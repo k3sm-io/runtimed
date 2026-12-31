@@ -217,6 +217,14 @@ var entries = []Entry{
 	// timeout; the installer makes no copy of a source that is absent.
 	{Copy: "time", Source: "/usr/bin/time", Hosts: []string{"/usr/bin/time"}},
 	{Copy: "timeout", Source: "/usr/bin/timeout", Hosts: []string{"/usr/bin/timeout"}},
+	// The other launchers, for the same reason. /usr/bin/arch is left out: it
+	// chooses the CPU slice of the program it runs and looks up its own exec
+	// path, so a copy under another path is not known to behave as it does.
+	{Copy: "nice", Source: "/usr/bin/nice", Hosts: []string{"/usr/bin/nice"}},
+	{Copy: "nohup", Source: "/usr/bin/nohup", Hosts: []string{"/usr/bin/nohup"}},
+	{Copy: "script", Source: "/usr/bin/script", Hosts: []string{"/usr/bin/script"}},
+	{Copy: "stdbuf", Source: "/usr/bin/stdbuf", Hosts: []string{"/usr/bin/stdbuf"}},
+	{Copy: "caffeinate", Source: "/usr/bin/caffeinate", Hosts: []string{"/usr/bin/caffeinate"}},
 	{Copy: "cut", Source: "/usr/bin/cut", Hosts: []string{"/usr/bin/cut"}},
 	{Copy: "tr", Source: "/usr/bin/tr", Hosts: []string{"/usr/bin/tr"}},
 	{Copy: "touch", Source: "/usr/bin/touch", Hosts: []string{"/usr/bin/touch"}},

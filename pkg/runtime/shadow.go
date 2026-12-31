@@ -17,6 +17,8 @@ limitations under the License.
 package runtime
 
 import (
+	"errors"
+	"io/fs"
 	"path/filepath"
 
 	runtimev1 "k3sm.io/apis/runtime/v1"
@@ -30,7 +32,8 @@ import (
 // a damaged or tampered one) gets a Warn naming the path and the property, and
 // the exec falls through to the next rule, ending at the host binary exactly as
 // before this feature: never the unverified copy. The restricted-main-process
-// detection then reports the lost shim.
+// detection then reports the lost shim. The Warn advises an install only when
+// one could help: not for a tool this macOS release does not have.
 //
 // rebase is the container's mount rebase (shadowexec.MountRebaser), or nil.
 func (r *Runtime) shadowExecFor(podID, container string, rb resolvedBinary, rebase func(string) string) (shadowexec.Exec, bool) {
@@ -44,6 +47,11 @@ func (r *Runtime) shadowExecFor(podID, container string, rb resolvedBinary, reba
 		Rebase:   rebase,
 		Admit: func(copyPath string) bool {
 			if err := shadowexec.Verify(r.cfg.ShadowBinDir, copyPath, lstat); err != nil {
+				if tool, absent := absentSystemTool(copyPath, lstat); absent {
+					r.log.Warn("shadow copy not used; the tool does not exist on this macOS release",
+						"pod", podID, "container", container, "path", rb.path, "tool", tool, "copy", copyPath, "err", err)
+					return false
+				}
 				r.log.Warn("shadow copy not used; running the host binary (run sudo k3sm install)",
 					"pod", podID, "container", container, "path", rb.path, "copy", copyPath, "err", err)
 				return false
@@ -51,6 +59,22 @@ func (r *Runtime) shadowExecFor(podID, container string, rb resolvedBinary, reba
 			return true
 		},
 	})
+}
+
+// absentSystemTool returns the host file the copy at copyPath is made from, and
+// whether it is a macOS tool that this host does not have, so that no install
+// can make the copy. Only a not-found lstat counts as absent. A Relink entry
+// is never reported: it comes from the Xcode install, not from macOS.
+func absentSystemTool(copyPath string, lstat func(string) (shadowexec.Stat, error)) (string, bool) {
+	name := filepath.Base(copyPath)
+	for _, e := range shadowset.Entries() {
+		if e.Copy != name {
+			continue
+		}
+		_, err := lstat(e.Source)
+		return e.Source, !e.Relink && errors.Is(err, fs.ErrNotExist)
+	}
+	return "", false
 }
 
 // hostExecPlan decides, for a host-binary container, the exec argv handed to

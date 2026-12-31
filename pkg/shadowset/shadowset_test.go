@@ -87,6 +87,12 @@ func TestLookups(t *testing.T) {
 		{"/usr/bin/awk", "awk", false},
 		{"/usr/bin/time", "time", false},
 		{"/usr/bin/timeout", "timeout", false},
+		{"/usr/bin/nice", "nice", false},
+		{"/usr/bin/nohup", "nohup", false},
+		{"/usr/bin/script", "script", false},
+		{"/usr/bin/stdbuf", "stdbuf", false},
+		{"/usr/bin/caffeinate", "caffeinate", false},
+		{"/usr/bin/arch", "", false},
 		{"/usr/bin/xcrun", "xcrun", false},
 		{"/usr/bin/xcodebuild", "", false},
 		{XcodebuildSource, "xcodebuild", false},
@@ -160,6 +166,13 @@ func TestEntriesCoverTheDocumentedFamily(t *testing.T) {
 		{"/usr/bin/xargs", "xargs"},
 		{"/usr/bin/sort", "sort"},
 		{"/usr/bin/tar", "tar"},
+		{"/usr/bin/time", "time"},
+		{"/usr/bin/timeout", "timeout"},
+		{"/usr/bin/nice", "nice"},
+		{"/usr/bin/nohup", "nohup"},
+		{"/usr/bin/script", "script"},
+		{"/usr/bin/stdbuf", "stdbuf"},
+		{"/usr/bin/caffeinate", "caffeinate"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.copy, func(t *testing.T) {
