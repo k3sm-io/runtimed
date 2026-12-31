@@ -57,6 +57,7 @@ var clientSafeCauseCases = []struct {
 	{"sub path missing", errSubPathNotFound, "volume: a volume mount has a subPath that is not in its volume"},
 	{"mount path not plain", volume.ErrMountPathNotPlain, "mount path does not lead through plain directories"},
 	{"claim dir not plain", volume.ErrClaimDirNotPlain, "claim directory is not a plain directory"},
+	{"sub path not plain", volume.ErrSubPathNotPlain, "subPath does not lead through plain directories in the claim"},
 	{"claim binding", volume.ErrInvalid, "volume: invalid persistent-volume binding"},
 }
 

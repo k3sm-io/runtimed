@@ -591,8 +591,8 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 
 	// A mount below a volume that is linked into place is refused here for the
 	// same reason: nothing exists yet to unwind. mount.Materialize refuses the
-	// plainest form again; this one also counts a claim's subPath and compares
-	// without regard to case (volume.CheckNesting).
+	// plainest form again; this one compares without regard to case, and also
+	// refuses two different claim subPaths at one path (volume.CheckNesting).
 	if err := volume.CheckNesting(box); err != nil {
 		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
 			fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
@@ -721,13 +721,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
 				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimBind(box, rootfs, berr))
 		}
-		for _, bd := range bindings {
-			if bd.ReadOnly {
-				pvReadPaths = append(pvReadPaths, bd.DataDir)
-			} else {
-				pvWritePaths = append(pvWritePaths, bd.DataDir)
-			}
-		}
+		pvWritePaths, pvReadPaths = claimScope(bindings)
 	}
 
 	// Bind the authorized exposures: each leaf is created empty under
@@ -950,6 +944,24 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 	r.stopHostPod(ctx, p, hostStop{grace: podDefaultGrace(0, p), ownCreate: true})
 }
 
+// claimScope returns the directories a pod's claims add to its profile, those
+// it may write and those it may only read. createPod and boxProfile both use it,
+// so a create and a re-attach grant the same.
+//
+// The scope is the pod's. A claim the pod mounts only through subPaths adds
+// those subdirectories, but every container may reach all of them: this does not
+// confine one container to its own mounts.
+func claimScope(bindings []volume.Binding) (write, read []string) {
+	for _, bd := range bindings {
+		if bd.ReadOnly {
+			read = append(read, bd.GrantDirs...)
+		} else {
+			write = append(write, bd.GrantDirs...)
+		}
+	}
+	return write, read
+}
+
 // compileProfile compiles a host-process pod's SBPL profile from its spec and
 // this daemon's node posture: the one derivation createPod and AttachPod share,
 // so a pod re-attached after a daemon restart runs its restarted containers
@@ -958,7 +970,7 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 // is the materialized mounts' write scope (mount.ScopeFor): its read-only
 // roots get the read-only sub-scope, and a writable root nested under one of
 // them gets its write back;
-// pvWrite and pvRead are the bound PV dirs (volume.Binder.Plan); views are the
+// pvWrite and pvRead are the pod's claim directories (claimScope); views are the
 // artifact view directories its image mounts link to (mount.LinkImageVolumes),
 // each granted read-only and no-exec; exposes are the pod's exposure leaves
 // (volume.PlanExposures), each granted read+write after the exposures-root
@@ -2900,6 +2912,7 @@ var clientSafeCauses = []error{
 	errSubPathNotFound,
 	volume.ErrMountPathNotPlain,
 	volume.ErrClaimDirNotPlain,
+	volume.ErrSubPathNotPlain,
 	volume.ErrInvalid,
 }
 
@@ -3588,17 +3601,14 @@ type resolvedBinary struct {
 // one rootfs they share. Persistent volumes, image volumes and the aliases of a
 // volume mounted twice are links there, placed before any image is materialized,
 // so the materialize skips a link at any of these paths instead of writing
-// through it. That is any link, one the pod put there included. A persistent
-// volume's link sits at mount path plus sub path, so both forms are listed.
+// through it. That is any link, one the pod put there included. A subPath
+// selects what is mounted, never where, so only mount paths are listed.
 func volumeMountPaths(box *runtimev1.PodBox) []string {
 	var out []string
 	for _, cs := range [][]*runtimev1.Container{box.GetInitContainers(), box.GetContainers()} {
 		for _, c := range cs {
 			for _, vm := range c.GetVolumeMounts() {
 				out = append(out, vm.GetMountPath())
-				if sub := vm.GetSubPath(); sub != "" {
-					out = append(out, filepath.Join(vm.GetMountPath(), sub))
-				}
 			}
 		}
 	}

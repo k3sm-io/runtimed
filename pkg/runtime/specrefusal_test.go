@@ -218,6 +218,20 @@ func TestSpecRefusalsReachTheClientWithoutHostPaths(t *testing.T) {
 			cause: volume.ErrClaimDirNotPlain, reason: rootfsSetup,
 		},
 		{
+			name: "claim subPath through a link",
+			setup: func(t *testing.T, rt *Runtime, box *runtimev1.PodBox) {
+				dir := filepath.Join(rt.binder.Class().BasePath, "default", "pgdata")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(t.TempDir(), filepath.Join(dir, "jobs")); err != nil {
+					t.Fatal(err)
+				}
+				mounts(box, []*runtimev1.Volume{pvcVolume()}, &runtimev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "jobs"})
+			},
+			cause: volume.ErrSubPathNotPlain, reason: rootfsSetup,
+		},
+		{
 			// An emptyDir already holds the claim's mount path.
 			name: "claim mount path taken",
 			setup: func(_ *testing.T, _ *Runtime, box *runtimev1.PodBox) {

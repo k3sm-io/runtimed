@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"k3sm.io/runtimed/pkg/image"
@@ -29,8 +30,8 @@ import (
 )
 
 // TestPlanIsBindWithoutIO pins Plan as the pure half of Bind: for every box
-// shape it returns exactly the (VolumeName, ClaimName, DataDir, ReadOnly) Bind
-// then produces, and it touches nothing on disk — the property a daemon that
+// shape it returns exactly the (VolumeName, ClaimName, DataDir, GrantDirs,
+// ReadOnly) Bind then produces, and it touches nothing on disk, the property a daemon that
 // re-derives a pod's SBPL PV scope after a restart relies on.
 func TestPlanIsBindWithoutIO(t *testing.T) {
 	twoClaims := pvcBox("ns1", "data", "db", "/var/data", false)
@@ -49,6 +50,7 @@ func TestPlanIsBindWithoutIO(t *testing.T) {
 		{name: "no volumes", box: &runtimev1.PodBox{PodId: "p", Namespace: "ns1", Containers: []*runtimev1.Container{{Name: "main"}}}},
 		{name: "one read-write claim", box: pvcBox("ns1", "data", "db", "/var/data", false), want: 1},
 		{name: "one read-only claim", box: pvcBox("ns1", "data", "db", "/var/data", true), want: 1},
+		{name: "subPath mounts", box: claimsBox(claimMount{"db", "/a", "x/y"}, claimMount{"db", "/b", "z"}), want: 1},
 		{name: "two claims beside a non-PVC volume", box: twoClaims, want: 2},
 	}
 	for _, tc := range cases {
@@ -79,7 +81,7 @@ func TestPlanIsBindWithoutIO(t *testing.T) {
 			}
 			for i := range plan {
 				p, g := plan[i], bound[i]
-				if p.VolumeName != g.VolumeName || p.ClaimName != g.ClaimName || p.DataDir != g.DataDir || p.ReadOnly != g.ReadOnly {
+				if p.VolumeName != g.VolumeName || p.ClaimName != g.ClaimName || p.DataDir != g.DataDir || p.ReadOnly != g.ReadOnly || !slices.Equal(p.GrantDirs, g.GrantDirs) {
 					t.Fatalf("binding %d: Plan %+v, Bind %+v", i, p, g)
 				}
 			}

@@ -75,6 +75,11 @@ never talks to the control plane directly.
   read-only is protected: the common pattern of an init container populating an emptyDir that
   later containers mount read-only leaves it writable. Ephemeral containers are added after the
   profile is built and are not counted; they run under whatever the Pod's profile already says.
+  A PersistentVolumeClaim mounted with a `subPath` shows that subdirectory of the claim at the mount
+  path, created if it is missing; a `subPath` that leads through a symlink or a file in the claim is
+  refused. When every mount of the claim in the Pod has a `subPath`, the sandbox profile grants only
+  those subdirectories. The grant is per Pod, so each container can still reach the subdirectories
+  the other containers mount. Use separate claims and separate Pods to keep data apart.
 - **`runtime`**: the in-process runtime server that implements the `apis` runtime gRPC contract.
   It wires together `image`, `sandbox`, and `supervisor` behind the Pod-level API a caller
   actually talks to.

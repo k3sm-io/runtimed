@@ -574,7 +574,10 @@ type GenerateOptions struct {
 	// writable through the data volume already and render nothing.
 	WritableMountPaths []string
 	// WritePaths get a read+write allow: the read-write persistent-volume mount
-	// roots. A PVC-backed dir lives outside the pod data volume on the APFS
+	// roots, each a claim's directory or, for a claim the pod mounts only through
+	// subPaths, one of the subdirectories they select. The profile is the pod's,
+	// so they are the union over its containers and confine none of them to its
+	// own mounts. A PVC-backed dir lives outside the pod data volume on the APFS
 	// storage root (so it survives pod teardown — ReclaimPolicy Retain), so unlike
 	// the pod's own data volume it needs an explicit allow. Validated against the
 	// protected deny-set exactly like the extra paths; a read-only PVC uses
@@ -582,7 +585,8 @@ type GenerateOptions struct {
 	// may not remove, rename or re-create it, only what is inside it.
 	WritePaths []string
 	// ReadPaths get a read-only allow (no write): the read_only persistent-volume
-	// mount roots. Default-deny then blocks writes to them.
+	// mount roots, chosen as WritePaths' are. Default-deny then blocks writes to
+	// them.
 	ReadPaths []string
 	// ArtifactViewPaths are the read-only artifact view directories the pod's
 	// image volumes link to, each exactly

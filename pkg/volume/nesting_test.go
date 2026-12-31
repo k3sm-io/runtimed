@@ -25,7 +25,8 @@ import (
 )
 
 // TestCheckNesting pins which pods the plan-time check refuses: any mount below a
-// linked volume, at the path the link is really placed at and whatever the case.
+// linked volume, at the path the link is really placed at and whatever the case,
+// and two different parts of the pod's claims at one path.
 func TestCheckNesting(t *testing.T) {
 	volumes := []*runtimev1.Volume{
 		{Name: "claim", PersistentVolumeClaim: &runtimev1.PersistentVolumeClaimVolumeSource{ClaimName: "one"}},
@@ -41,36 +42,42 @@ func TestCheckNesting(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// a is the init container's mount, b the main container's.
-		a, b    *runtimev1.VolumeMount
-		refused bool
+		a, b *runtimev1.VolumeMount
+		want error // nil means admitted
 	}{
-		{"claim, and its subPath at the same mount path", vm("claim", "/data", ""), vm("claim", "/data", "x"), true},
-		{"the same, in the other order", vm("claim", "/data", "x"), vm("claim", "/data", ""), true},
-		{"claim, and another claim's subPath", vm("claim", "/data", ""), vm("other", "/data", "x/y"), true},
-		{"one subPath below another", vm("claim", "/data", "a"), vm("claim", "/data", "a/b"), true},
-		{"mount path below a subPath", vm("claim", "/data", "a"), vm("other", "/data/a/b", ""), true},
-		{"case-variant mount path", vm("claim", "/data", ""), vm("claim", "/DATA/x/y", ""), true},
-		{"case-variant subPath", vm("claim", "/data", "Logs"), vm("claim", "/data", "logs/old"), true},
-		{"non-ASCII case variant", vm("claim", "/donn\u00e9es", ""), vm("claim", "/DONN\u00c9ES/x", ""), true},
-		{"emptyDir below a claim, case variant", vm("claim", "/data", ""), vm("scratch", "/Data/tmp", ""), true},
-		{"claim below an exposure, case variant", vm("share", "/run/s", ""), vm("claim", "/Run/s/x", ""), true},
-		{"claim below an image volume, case variant", vm("model", "/model", ""), vm("claim", "/Model/x", ""), true},
-		{"below a claim at the root", vm("claim", "/", ""), vm("scratch", "/tmp", ""), true},
+		{"claim, and its subPath at the same mount path", vm("claim", "/data", ""), vm("claim", "/data", "x"), ErrMountPathConflict},
+		{"the same, in the other order", vm("claim", "/data", "x"), vm("claim", "/data", ""), ErrMountPathConflict},
+		{"claim, and another claim's subPath", vm("claim", "/data", ""), vm("other", "/data", "x/y"), ErrMountPathConflict},
+		{"one subPath below another", vm("claim", "/data", "a"), vm("claim", "/data", "a/b"), ErrMountPathConflict},
+		{"mount path below a subPath", vm("claim", "/data", "a"), vm("other", "/data/a/b", ""), ErrNestedMount},
+		{"case-variant mount path", vm("claim", "/data", ""), vm("claim", "/DATA/x/y", ""), ErrNestedMount},
+		{"case-variant subPath", vm("claim", "/data", "Logs"), vm("claim", "/data", "logs/old"), ErrMountPathConflict},
+		{"non-ASCII case variant", vm("claim", "/donn\u00e9es", ""), vm("claim", "/DONN\u00c9ES/x", ""), ErrNestedMount},
+		{"emptyDir below a claim, case variant", vm("claim", "/data", ""), vm("scratch", "/Data/tmp", ""), ErrNestedMount},
+		{"claim below an exposure, case variant", vm("share", "/run/s", ""), vm("claim", "/Run/s/x", ""), ErrNestedMount},
+		{"claim below an image volume, case variant", vm("model", "/model", ""), vm("claim", "/Model/x", ""), ErrNestedMount},
+		{"below a claim at the root", vm("claim", "/", ""), vm("scratch", "/tmp", ""), ErrNestedMount},
 
-		{"sibling subPaths", vm("claim", "/data", "a"), vm("claim", "/data", "b"), false},
-		{"a longer name is not below", vm("claim", "/data", ""), vm("claim", "/database/x", ""), false},
-		{"the same claim at the same path", vm("claim", "/data", ""), vm("claim", "/data", ""), false},
-		{"the same claim at two paths", vm("claim", "/a", ""), vm("claim", "/b", ""), false},
-		{"claim in an emptyDir", vm("scratch", "/work", ""), vm("claim", "/work/data", ""), false},
-		{"an emptyDir's subPath is not part of its path", vm("claim", "/data/x", ""), vm("scratch", "/data", "x/y"), false},
-		{"host path below a claim", vm("claim", "/data", ""), vm("host", "/data/x", ""), false},
-		{"undefined volume", vm("claim", "/data", ""), vm("missing", "/data/x", ""), false},
+		{"sibling subPaths at one path", vm("claim", "/data", "a"), vm("claim", "/data", "b"), ErrMountPathConflict},
+		{"sibling subPaths, case-variant mount path", vm("claim", "/data", "a"), vm("claim", "/DATA", "b"), ErrMountPathConflict},
+
+		{"sibling subPaths at two paths", vm("claim", "/a", "a"), vm("claim", "/b", "b"), nil},
+		{"one subPath at one path, two spellings", vm("claim", "/data", "a/b"), vm("claim", "/data", "./a//b/"), nil},
+		{"a subPath that is the whole claim", vm("claim", "/data", "."), vm("claim", "/data", ""), nil},
+		{"a claim's subPath is not part of its path", vm("claim", "/data", "a"), vm("scratch", "/a", ""), nil},
+		{"a longer name is not below", vm("claim", "/data", ""), vm("claim", "/database/x", ""), nil},
+		{"the same claim at the same path", vm("claim", "/data", ""), vm("claim", "/data", ""), nil},
+		{"the same claim at two paths", vm("claim", "/a", ""), vm("claim", "/b", ""), nil},
+		{"claim in an emptyDir", vm("scratch", "/work", ""), vm("claim", "/work/data", ""), nil},
+		{"an emptyDir's subPath is not part of its path", vm("claim", "/data/x", ""), vm("scratch", "/data", "x/y"), nil},
+		{"host path below a claim", vm("claim", "/data", ""), vm("host", "/data/x", ""), nil},
+		{"undefined volume", vm("claim", "/data", ""), vm("missing", "/data/x", ""), nil},
 		// Not folded here; placeLink refuses the second link where the filesystem
 		// treats the spellings as one (TestNestedMountDoesNotFollowALinkInClaimContent).
-		{"composed and decomposed accents", vm("claim", "/donn\u00e9es", ""), vm("claim", "/donne\u0301es/x", ""), false},
+		{"composed and decomposed accents", vm("claim", "/donn\u00e9es", ""), vm("claim", "/donne\u0301es/x", ""), nil},
 		// Current behaviour: admitted, and the last link wins (TestBindTwoClaimsAtOnePath).
-		{"two claims at one path", vm("claim", "/data", ""), vm("other", "/data", ""), false},
-		{"empty mount path", vm("claim", "/data", ""), vm("other", "", "data/x"), false},
+		{"two claims at one path", vm("claim", "/data", ""), vm("other", "/data", ""), nil},
+		{"empty mount path", vm("claim", "/data", ""), vm("other", "", "data/x"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := CheckNesting(&runtimev1.PodBox{
@@ -78,14 +85,14 @@ func TestCheckNesting(t *testing.T) {
 				InitContainers: []*runtimev1.Container{{Name: "init", VolumeMounts: []*runtimev1.VolumeMount{tc.a}}},
 				Containers:     []*runtimev1.Container{{Name: "main", VolumeMounts: []*runtimev1.VolumeMount{tc.b}}},
 			})
-			if !tc.refused {
+			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("CheckNesting = %v, want nil", err)
 				}
 				return
 			}
-			if !errors.Is(err, ErrNestedMount) || !errors.Is(err, ErrInvalid) {
-				t.Fatalf("CheckNesting = %v, want ErrNestedMount and ErrInvalid", err)
+			if !errors.Is(err, tc.want) || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("CheckNesting = %v, want %v and ErrInvalid", err, tc.want)
 			}
 		})
 	}

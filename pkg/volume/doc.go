@@ -34,10 +34,23 @@ limitations under the License.
 // and SEEDs-once from a StorageClass template only when one is configured, via the
 // pkg/image Cloner (clonefile-CoW). It then symlinks each container mount of the
 // claim into the pod rootfs so the confined pod reaches the persistent dir at its
-// mount path; the symlink lives in the pod dir (removed on teardown) while its
+// mount path, or that container's subPath of it; the symlink lives in the pod dir (removed on teardown) while its
 // target does not. The Binder never deletes a PV dir — there is no volume-delete
 // RPC and root-rmdir would bypass the pod SBPL deny-set (Retain only). The PV dir
 // is added to the pod's SBPL write-scope by the caller (pkg/runtime → pkg/sandbox).
+//
+// A claim mount with a subPath is linked to that subdirectory of the claim. A
+// missing one is created with the claim directory's owner, group and permission
+// bits. A subPath that is absolute, has a ".." segment, or leads through a
+// symlink or a file in the claim is refused, even when the symlink stays
+// inside the claim (ErrSubPathNotPlain for a symlink or a file). The kubelet
+// follows such a link, and also accepts a subPath that names a file.
+//
+// When every mount of a claim in the pod has a subPath, only those subdirectories
+// join the pod's SBPL scope; one mount of the whole claim, in any container,
+// grants the whole claim. The scope is the pod's, not a container's: every
+// container reaches every subdirectory the pod mounts. Data that containers must
+// be kept from belongs on another claim, mounted by another pod.
 //
 // A link is placed without following one: every directory between the pod rootfs
 // and the mount path is opened relative to the one above it, and a symlink on the

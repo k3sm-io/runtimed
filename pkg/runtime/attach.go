@@ -559,18 +559,11 @@ func (r *Runtime) boxProfile(box *runtimev1.PodBox) (string, error) {
 			return "", err
 		}
 	}
-	var pvWrite, pvRead []string
 	bindings, err := r.binder.Plan(box)
 	if err != nil {
 		return "", err
 	}
-	for _, bd := range bindings {
-		if bd.ReadOnly {
-			pvRead = append(pvRead, bd.DataDir)
-		} else {
-			pvWrite = append(pvWrite, bd.DataDir)
-		}
-	}
+	pvWrite, pvRead := claimScope(bindings)
 	views, err := r.linkedImageViews(box, rootfs)
 	if err != nil {
 		return "", err

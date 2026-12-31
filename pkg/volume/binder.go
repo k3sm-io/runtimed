@@ -79,18 +79,22 @@ type Binding struct {
 	// ClaimName is the PersistentVolumeClaim name (in the pod's namespace).
 	ClaimName string
 	// DataDir is the stable on-APFS dir (storagev1 DataDir) the claim resolves to.
-	// It lives outside the pod tree and SURVIVES pod teardown (Retain). It is the
-	// path the caller adds to the pod's SBPL read/write scope.
+	// It lives outside the pod tree and SURVIVES pod teardown (Retain).
 	DataDir string
-	// ReadOnly is the claim's read-only intent: the dir gets a read-only SBPL scope
+	// GrantDirs are the dirs the caller adds to the pod's SBPL scope for this
+	// volume: DataDir, or, when every mount of the claim in the pod has a
+	// subPath, only the subdirectories this volume's mounts select. They are the
+	// union over the pod's containers, not one container's reach (planGrants).
+	GrantDirs []string
+	// ReadOnly is the claim's read-only intent: GrantDirs get a read-only SBPL scope
 	// (no write allow) rather than read+write.
 	ReadOnly bool
 	// Seeded is true iff this call seeded the dir from a template (first create);
 	// false on empty-create and on every reuse (seed-once).
 	Seeded bool
 	// Links are the symlink paths created inside the pod rootfs (one per container
-	// mount of the volume) that point at DataDir, so the confined pod reaches the
-	// persistent dir at its mount path.
+	// mount of the volume) that point at DataDir, or at the mount's subPath in it,
+	// so the confined pod reaches the persistent dir at its mount path.
 	Links []string
 }
 
@@ -161,14 +165,15 @@ func (b *Binder) Provision(ctx context.Context, box *runtimev1.PodBox) ([]Bindin
 }
 
 // Plan returns one Binding per PVC-backed volume in box — VolumeName,
-// ClaimName, DataDir and ReadOnly — without touching the filesystem: no dir is
+// ClaimName, DataDir, GrantDirs and ReadOnly, without touching the filesystem: no dir is
 // created, stat'ed or seeded, and Seeded and Links are always zero. A box with
 // no PVC volumes returns nil.
 //
 // It is the pure half of Provision and Bind, which call it and then do the I/O,
-// so the DataDir a caller derives from the spec alone (a daemon re-deriving a
+// so the GrantDirs a caller derives from the spec alone (a daemon re-deriving a
 // pod's SBPL read/write scope after a restart) is the one the bind produced, by
-// construction. A claim name the class cannot map to a dir is ErrInvalid.
+// construction. A claim name the class cannot map to a dir is ErrInvalid, and so
+// is a claim mount whose subPath is absolute or has a ".." segment.
 func (b *Binder) Plan(box *runtimev1.PodBox) ([]Binding, error) {
 	var bindings []Binding
 	for _, v := range box.GetVolumes() {
@@ -186,6 +191,9 @@ func (b *Binder) Plan(box *runtimev1.PodBox) ([]Binding, error) {
 			DataDir:    dataDir,
 			ReadOnly:   pvc.GetReadOnly(),
 		})
+	}
+	if err := planGrants(box, bindings); err != nil {
+		return nil, err
 	}
 	return bindings, nil
 }
@@ -215,8 +223,13 @@ func (b *Binder) provision(ctx context.Context, box *runtimev1.PodBox) ([]Bindin
 
 // Bind is Provision plus the host-process spine's linking half: it symlinks each
 // container mount of a bound volume into rootfs so the confined pod reaches the
-// persistent dir at its mount path. The returned bindings' DataDirs are the SBPL
+// persistent dir at its mount path. The returned bindings' GrantDirs are the SBPL
 // read/write scope the caller widens the profile with.
+//
+// A mount with a subPath is linked, at its mount path, to that subdirectory of
+// the claim, which is created when it is missing (ensureSubPath). Two mounts at
+// one path with different targets are CheckNesting's to refuse: here the last
+// link wins.
 //
 // Bind never deletes anything: a PV dir is lifecycle-decoupled from the pod
 // (ReclaimPolicy Retain), so a pod restart / delete leaves it intact and the next
@@ -245,7 +258,18 @@ func (b *Binder) Bind(ctx context.Context, box *runtimev1.PodBox, rootfs string)
 			if !ok {
 				continue // not a PVC mount (configMap/secret/etc. handled by pkg/mount)
 			}
-			link, err := linkInto(rootfs, vm.GetMountPath(), vm.GetSubPath(), bindings[idx].DataDir)
+			sub, err := claimSubPath(vm)
+			if err != nil {
+				return nil, err
+			}
+			target := bindings[idx].DataDir
+			if sub != "" {
+				if err := ensureSubPath(target, sub); err != nil {
+					return nil, fmt.Errorf("prepare pvc %q: %w", vm.GetName(), err)
+				}
+				target = filepath.Join(target, sub)
+			}
+			link, err := linkInto(rootfs, vm.GetMountPath(), target)
 			if err != nil {
 				return nil, fmt.Errorf("link pvc %q into pod: %w", vm.GetName(), err)
 			}
@@ -446,27 +470,27 @@ func stagingName(leaf string) string {
 }
 
 // linkInto creates a symlink at the pod's (rebased) mount path that points to
-// dataDir and returns the link's path. Because k3sm has no mount namespace, an
+// target and returns the link's path. Because k3sm has no mount namespace, an
 // absolute mountPath is interpreted relative to the pod rootfs (mirroring
 // pkg/mount); a path that would escape the rootfs is rejected. The link is placed
 // by placeLink, which follows no link below rootfs and says what an existing
 // entry at the path means.
-func linkInto(rootfs, mountPath, subPath, dataDir string) (string, error) {
+func linkInto(rootfs, mountPath, target string) (string, error) {
 	if strings.TrimSpace(mountPath) == "" {
 		return "", fmt.Errorf("%w: empty mount path", ErrInvalid)
 	}
-	target := filepath.Join(rootfs, mountPath, subPath)
-	if !isUnder(target, rootfs) {
-		return "", fmt.Errorf("%w: mount path %q escapes the pod rootfs", ErrInvalid, filepath.Join(mountPath, subPath))
+	link := filepath.Join(rootfs, mountPath)
+	if !isUnder(link, rootfs) {
+		return "", fmt.Errorf("%w: mount path %q escapes the pod rootfs", ErrInvalid, filepath.Clean(mountPath))
 	}
-	rel, err := filepath.Rel(rootfs, target)
+	rel, err := filepath.Rel(rootfs, link)
 	if err != nil {
-		return "", fmt.Errorf("%w: mount path %q: %w", ErrInvalid, filepath.Join(mountPath, subPath), err)
+		return "", fmt.Errorf("%w: mount path %q: %w", ErrInvalid, filepath.Clean(mountPath), err)
 	}
-	if err := placeLink(rootfs, rel, dataDir); err != nil {
+	if err := placeLink(rootfs, rel, target); err != nil {
 		return "", err
 	}
-	return target, nil
+	return link, nil
 }
 
 // isUnder reports whether path is base or a descendant of it (both cleaned).

@@ -196,6 +196,9 @@ limitations under the License.
 // except for an emptyDir, whose missing subPath directory is created (kubelet
 // parity). subPathExpr (env-var-expanded subPath) is not yet implemented.
 //
+// A persistentVolumeClaim is not staged or cloned: pkg/volume links the mount
+// path to the subdirectory in the claim itself (see its package comment).
+//
 // # vm-RuntimeClass pods
 //
 // A pod that runs in a Linux guest has no rebased host tree: its volumes reach
