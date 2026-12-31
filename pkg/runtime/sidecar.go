@@ -59,8 +59,10 @@ func liveSidecarsLocked(p *pod) []*containerProc {
 // (the mains are stopped first against the full budget, so the sidecars get
 // what is left — see resolveGrace) and by the voluntary-completion teardown in
 // watchContainerExit (the mains exited on their own, so the sidecars start with
-// the whole budget). A never-spawned or already-reaped sidecar is skipped.
-func (r *Runtime) stopSidecars(ctx context.Context, podID string, sidecars []*containerProc, deadline time.Time) {
+// the whole budget). A never-spawned or already-reaped sidecar is skipped. It
+// returns the sidecars whose exit was not observed, which may still run.
+func (r *Runtime) stopSidecars(ctx context.Context, podID string, sidecars []*containerProc, deadline time.Time) []*supervisor.Process {
+	var unobserved []*supervisor.Process
 	for i := len(sidecars) - 1; i >= 0; i-- {
 		cp := sidecars[i]
 		// A sidecar that never spawned (its start failed before the process
@@ -82,9 +84,14 @@ func (r *Runtime) stopSidecars(ctx context.Context, podID string, sidecars []*co
 		if remaining < 0 {
 			remaining = 0
 		}
-		if _, _, err := supervisor.GracefulStop(ctx, pid, remaining, cp.proc.Done(),
-			termSignal, killSignal, cp.proc.StopSignal(r.signalGroup), r.exitObservationGrace()); err != nil {
+		_, observed, err := supervisor.GracefulStop(ctx, pid, remaining, cp.proc.Done(),
+			termSignal, killSignal, cp.proc.StopSignal(r.signalGroup), r.exitObservationGrace())
+		if err != nil {
 			r.log.Warn("graceful stop sidecar", "pod", podID, "container", cp.name, "pid", pid, "err", err)
 		}
+		if !observed {
+			unobserved = append(unobserved, cp.proc)
+		}
 	}
+	return unobserved
 }

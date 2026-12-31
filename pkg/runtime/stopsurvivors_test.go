@@ -1,0 +1,252 @@
+/*
+Copyright The k3sm Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package runtime
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+
+	runtimev1 "k3sm.io/apis/runtime/v1"
+)
+
+// scriptedStopVM is a fakeVMBackend whose StopVM returns err, and ends the
+// helper only when exits is set.
+type scriptedStopVM struct {
+	*fakeVMBackend
+	err   error
+	exits bool
+}
+
+func (b *scriptedStopVM) StopVM(ctx context.Context, podID string, grace time.Duration) error {
+	if b.exits {
+		_ = b.fakeVMBackend.StopVM(ctx, podID, grace)
+	}
+	return b.err
+}
+
+// assertDeleteReply deletes podID with grace 0 and checks the reply: a plain
+// success when wantMsg is empty, else the structured error with exactly that
+// message, which therefore names no pid, host path or uid.
+func assertDeleteReply(t *testing.T, rt *Runtime, podID, wantMsg string) {
+	t.Helper()
+	resp, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID})
+	if err != nil {
+		t.Fatalf("DeletePod: %v, want no gRPC error: the teardown ran to its end", err)
+	}
+	wantCode, wantReason := codes.OK, runtimev1.FailureReason_FAILURE_REASON_UNSPECIFIED
+	if wantMsg != "" {
+		wantCode, wantReason = codes.Internal, runtimev1.FailureReason_FAILURE_REASON_INTERNAL
+	}
+	if got := codes.Code(resp.GetError().GetCode()); got != wantCode {
+		t.Errorf("reply error code = %v, want %v", got, wantCode)
+	}
+	if got := resp.GetError().GetMessage(); got != wantMsg {
+		t.Errorf("reply error message = %q, want %q", got, wantMsg)
+	}
+	if got := resp.GetFailureReason(); got != wantReason {
+		t.Errorf("reply failure_reason = %v, want %v", got, wantReason)
+	}
+	if _, ok := rt.lookupPod(podID); ok {
+		t.Error("the pod is still registered after the delete")
+	}
+}
+
+// TestStopWithSurvivorsIsNotPlainSuccess pins DeletePod's reply: a stop after
+// which a process or the guest of the pod may still run answers with a
+// structured error, and one after which nothing is left stays a plain success.
+//
+// No row depends on the clock: a process here stops at once or never, so the
+// stop's real bounds, shrunk below, only set how long a row takes. The host rows
+// cannot run in a synctest bubble. A tree sweep holds the tree's mutex while it
+// sleeps, the container's exit watcher waits for that mutex to read the
+// survivors, and a bubble's clock does not advance past a mutex wait.
+func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
+	const (
+		leader  = 3001 // liveGroups' first spawn
+		escapee = 7001
+		oneLeft = "the pod was deleted, but 1 of its processes may still be running"
+	)
+	for _, tc := range []struct {
+		name string
+		// deaf: the leader ignores SIGKILL.
+		deaf bool
+		// untracked: no process table is wired, so nothing but the exit
+		// observation says whether the leader is gone.
+		untracked bool
+		// unobserved: the leader's exit is never reported.
+		unobserved bool
+		// escapeeParent, when set, adds a process that ignores every signal, in
+		// its own session, as a child of that pid.
+		escapeeParent int
+		// podPolicy: the escapee runs under the pod's Seatbelt policy.
+		podPolicy bool
+		want      string
+	}{
+		{name: "everything stops"},
+		{name: "exit not observed but the process table shows it gone", unobserved: true},
+		{name: "an unrelated process is not counted", escapeeParent: 1},
+		{name: "the leader ignores SIGKILL and is counted once", deaf: true, want: oneLeft},
+		{name: "the leader ignores SIGKILL and is not tracked", deaf: true, untracked: true, want: oneLeft},
+		{name: "a child in its own session survives", escapeeParent: leader, want: oneLeft},
+		{name: "a reparented process under the pod's policy survives", escapeeParent: 1, podPolicy: true, want: oneLeft},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const podID = "pod-left"
+			g := newLiveGroups(t)
+			g.deaf = tc.deaf
+			if tc.escapeeParent != 0 {
+				g.escapees[escapee] = tc.escapeeParent
+			}
+			deps := Deps{
+				Spawner:     g,
+				Waiter:      g,
+				SignalGroup: g.signal,
+				ProcGroup:   g.procGroup,
+				KillProcess: g.killProcess,
+				Footprinter: runtimeFakeFootprinter{bytes: 1 << 20},
+			}
+			if !tc.untracked {
+				deps.ProcTable = g.procTable
+			}
+			if tc.unobserved {
+				deps.Waiter = newBlockingWaiter()
+			}
+			rt := newTestRuntime(t, deps)
+			rt.drainGrace = 50 * time.Millisecond
+			rt.exitObsGrace = 50 * time.Millisecond
+			// Registered after the runtime, so it runs before rt.Close.
+			t.Cleanup(g.exitAll)
+			mustCreatePod(t, rt, hostBinBox(rt, podID))
+			if tc.podPolicy {
+				id, ok := rt.podIdentityFor(podID)
+				if !ok {
+					t.Fatal("no policy identity for a created pod")
+				}
+				rt.policyProbe = fakeProbe(id, map[int]policyAnswer{escapee: podPolicy})
+			}
+
+			assertDeleteReply(t, rt, podID, tc.want)
+		})
+	}
+
+	const guestLeft = "the pod was deleted, but its virtual machine may still be running"
+	errStop := errors.New("signal /private/run/helper: operation not permitted")
+	for _, tc := range []struct {
+		name  string
+		err   error
+		exits bool
+		want  string
+	}{
+		{name: "vm: the helper exits", exits: true},
+		{name: "vm: the stop fails but the helper exits", err: errStop, exits: true},
+		{name: "vm: the stop fails and the helper lives", err: errStop, want: guestLeft},
+		{name: "vm: the stop returns nil with no exit seen", want: guestLeft},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const podID = "pod-vm-left"
+			rt := newTestRuntime(t, Deps{
+				VMBackend: &scriptedStopVM{
+					fakeVMBackend: &fakeVMBackend{available: true, bootOK: true},
+					err:           tc.err,
+					exits:         tc.exits,
+				},
+				Network:  &guestNetworkerNetwork{cfg: testGuestNetwork(), ok: true},
+				Resolver: fakeResolver{},
+			})
+			mustCreatePod(t, rt, vmPodBox(rt, podID, 9))
+
+			assertDeleteReply(t, rt, podID, tc.want)
+		})
+	}
+}
+
+// TestStopKeepsTheSamplerUntilTheProcessesStop pins that a delete cancels the
+// pod's memory sampler only once no container of it runs, so the pod's limit
+// holds through the grace, and that the sampler does end.
+func TestStopKeepsTheSamplerUntilTheProcessesStop(t *testing.T) {
+	t.Run("the delete cancels it after the last stop", func(t *testing.T) {
+		const podID = "pod-metered"
+		g := newLiveGroups(t)
+		rt := newTestRuntime(t, Deps{
+			Spawner:     g,
+			Waiter:      g,
+			SignalGroup: g.signal,
+			ProcGroup:   g.procGroup,
+			Footprinter: runtimeFakeFootprinter{bytes: 1 << 20},
+		})
+		t.Cleanup(g.exitAll)
+		box := sidecarBox(rt, podID, "sc")
+		box.MemoryLimitBytes = 100 << 20
+		mustCreatePod(t, rt, box)
+		if got := g.livePIDs(); len(got) != 2 {
+			t.Fatalf("live groups = %v, want the main and its sidecar", got)
+		}
+		p, ok := rt.lookupPod(podID)
+		if !ok {
+			t.Fatal("the created pod is not registered")
+		}
+
+		var cancels atomic.Int32
+		p.mu.Lock()
+		sampler, cancel := p.memSampler, p.memCancel
+		if sampler == nil || cancel == nil {
+			p.mu.Unlock()
+			t.Fatal("no memory sampler was armed")
+		}
+		p.memCancel = func() {
+			cancels.Add(1)
+			if live := g.livePIDs(); len(live) != 0 {
+				t.Errorf("the sampler was cancelled while %v still ran", live)
+			}
+			cancel()
+		}
+		p.mu.Unlock()
+
+		if _, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID, GracePeriodSeconds: 30}); err != nil {
+			t.Fatalf("DeletePod: %v", err)
+		}
+		if got := cancels.Load(); got != 1 {
+			t.Errorf("the sampler was cancelled %d times, want once, by the delete", got)
+		}
+		<-sampler.Done()
+	})
+
+	t.Run("a main's exit during the stop does not claim it", func(t *testing.T) {
+		p := &pod{
+			box:        &runtimev1.PodBox{PodId: "p"},
+			containers: []*containerProc{testCP("main", exited(0), false, false)},
+			phase:      runtimev1.PodPhase_POD_PHASE_SUCCEEDED,
+			memCancel:  func() {},
+		}
+		for _, tc := range []struct {
+			stopping, want bool
+		}{{false, true}, {true, false}} {
+			p.mu.Lock()
+			p.stopping = tc.stopping
+			got := claimTerminalTeardownLocked(p).cancel != nil
+			p.mu.Unlock()
+			if got != tc.want {
+				t.Errorf("stopping=%v: the exit claims the sampler's cancel = %v, want %v", tc.stopping, got, tc.want)
+			}
+		}
+	})
+}

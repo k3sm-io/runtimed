@@ -169,6 +169,10 @@ type podSweep struct {
 	// mayProceed is re-checked before every signal round; false aborts the
 	// sweep (a new instance of the same pod id was registered meanwhile).
 	mayProceed func() bool
+	// survived, when set, is called at most once, with the members still alive
+	// after the last pass. An aborted sweep does not call it: what is alive then
+	// may be the new instance's.
+	survived func([]podMember)
 }
 
 // podSweepRounds bounds the SIGKILL passes: a member forked between one table
@@ -209,6 +213,7 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		}
 		r.awaitMembersGone(ctx, members, s.grace)
 	}
+	aborted := false
 	for range podSweepRounds {
 		members, ok := r.podMembers(id, s.bornBefore)
 		if !ok || len(members) == 0 {
@@ -216,6 +221,7 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		}
 		if !proceed() {
 			r.log.Warn("pod descendant sweep aborted: the pod id was registered again", "pod", podID)
+			aborted = true
 			break
 		}
 		for _, m := range members {
@@ -229,6 +235,9 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 	}
 	if left, ok := r.podMembers(id, s.bornBefore); ok && len(left) > 0 {
 		r.log.Warn("pod processes outside its process group survived the sweep", "pod", podID, "count", len(left))
+		if s.survived != nil && !aborted {
+			s.survived(left)
+		}
 	}
 	return len(signalled)
 }
