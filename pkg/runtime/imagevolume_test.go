@@ -93,7 +93,7 @@ func TestCreatePodMountsImageVolume(t *testing.T) {
 		}
 	}
 	// The profile the attach path recompiles from the links is the same one.
-	again, err := rt.boxProfile(box)
+	again, _, err := rt.boxProfile(box)
 	if err != nil {
 		t.Fatalf("boxProfile: %v", err)
 	}

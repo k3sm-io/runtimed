@@ -78,6 +78,11 @@ type pod struct {
 	// candidates).
 	backend runtimev1.SandboxBackend
 
+	// claims are the pod's bound claims, with the grants its profile was compiled
+	// from; startContainer checks a container's claim subPaths against them. Nil
+	// for a pod without one and for a vm pod. Immutable once the pod is built.
+	claims []volume.Binding
+
 	// execGates shares one signature gate among overlapping exec sessions of this
 	// pod. It has its own lock: a gate runs codesign, far too long to hold mu.
 	execGates execGateFlights
@@ -591,8 +596,8 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 
 	// A mount below a volume that is linked into place is refused here for the
 	// same reason: nothing exists yet to unwind. mount.Materialize refuses the
-	// plainest form again; this one also counts a claim's subPath and compares
-	// without regard to case (volume.CheckNesting).
+	// plainest form again; this one compares without regard to case, and also
+	// refuses two different claim subPaths at one path (volume.CheckNesting).
 	if err := volume.CheckNesting(box); err != nil {
 		return nil, runtimev1.FailureReason_FAILURE_REASON_INVALID_POD_BOX,
 			fmt.Errorf("%w: pod %s: %w", errInvalidPodBox, box.GetPodId(), err)
@@ -714,19 +719,12 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 	// the pod rootfs, and collect its dir as the SBPL read/write scope. The dir
 	// lives outside the pod tree, so DeletePod's removePodDir never touches it
 	// (ReclaimPolicy Retain).
-	var pvWritePaths, pvReadPaths []string
+	var bindings []volume.Binding
 	if hasPersistentVolume(box) {
-		bindings, berr := r.binder.Bind(ctx, box, rootfs)
-		if berr != nil {
+		var berr error
+		if bindings, berr = r.binder.Bind(ctx, box, rootfs); berr != nil {
 			return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
 				fmt.Errorf("bind persistent volumes for pod %s: %w", box.GetPodId(), r.markClaimBind(box, rootfs, berr))
-		}
-		for _, bd := range bindings {
-			if bd.ReadOnly {
-				pvReadPaths = append(pvReadPaths, bd.DataDir)
-			} else {
-				pvWritePaths = append(pvWritePaths, bd.DataDir)
-			}
 		}
 	}
 
@@ -764,7 +762,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 
 	// Generate the SBPL after materialization + PV binding so the credential mounts
 	// get the read-only sub-scope and the PV mount roots get the read/write scope.
-	profile, err := r.compileProfile(box, rootfs, ip, roScope, pvWritePaths, pvReadPaths, viewPaths, exposeLeaves)
+	profile, err := r.compileProfile(box, rootfs, ip, roScope, claimScope(bindings), viewPaths, exposeLeaves)
 	if err != nil {
 		var fault *hostFaultError
 		switch {
@@ -867,6 +865,7 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 
 		projState: projState,
 		shimDirs:  shimDirs,
+		claims:    bindings,
 	}
 	// A refused create stops what it already started. Registered after the
 	// podCancel defer so it runs BEFORE it: the groups are signalled while their
@@ -950,6 +949,34 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 	r.stopHostPod(ctx, p, hostStop{grace: podDefaultGrace(0, p), ownCreate: true})
 }
 
+// claimGrants is what a pod's claims add to its profile: the directories and the
+// single files (a subPath that names one) it may write, and those it may only
+// read.
+type claimGrants struct {
+	writeDirs, readDirs   []string
+	writeFiles, readFiles []string
+}
+
+// claimScope returns the grants of a pod's claims. createPod and boxProfile both
+// use it, so a create and a re-attach grant the same.
+//
+// The scope is the pod's. A claim the pod mounts only through subPaths adds
+// those subPaths, but every container may reach all of them: this does not
+// confine one container to its own mounts.
+func claimScope(bindings []volume.Binding) claimGrants {
+	var g claimGrants
+	for _, bd := range bindings {
+		if bd.ReadOnly {
+			g.readDirs = append(g.readDirs, bd.GrantDirs...)
+			g.readFiles = append(g.readFiles, bd.GrantFiles...)
+		} else {
+			g.writeDirs = append(g.writeDirs, bd.GrantDirs...)
+			g.writeFiles = append(g.writeFiles, bd.GrantFiles...)
+		}
+	}
+	return g
+}
+
 // compileProfile compiles a host-process pod's SBPL profile from its spec and
 // this daemon's node posture: the one derivation createPod and AttachPod share,
 // so a pod re-attached after a daemon restart runs its restarted containers
@@ -958,7 +985,7 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 // is the materialized mounts' write scope (mount.ScopeFor): its read-only
 // roots get the read-only sub-scope, and a writable root nested under one of
 // them gets its write back;
-// pvWrite and pvRead are the bound PV dirs (volume.Binder.Plan); views are the
+// claims are the grants of the pod's claims (claimScope); views are the
 // artifact view directories its image mounts link to (mount.LinkImageVolumes),
 // each granted read-only and no-exec; exposes are the pod's exposure leaves
 // (volume.PlanExposures), each granted read+write after the exposures-root
@@ -967,7 +994,7 @@ func (r *Runtime) unwindRefusedCreate(ctx context.Context, p *pod) {
 // An underived data volume and a hostPath volume the node does not share are
 // errInvalidPodBox (wrapped); host shares the node cannot load are a
 // hostFaultError; any other failure is the generator's.
-func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roScope mount.ReadOnlyScope, pvWrite, pvRead, views, exposes []string) (string, error) {
+func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roScope mount.ReadOnlyScope, claims claimGrants, views, exposes []string) (string, error) {
 	// The data volume the profile is about to re-allow read+write must be one this
 	// runtime derived for this pod. Checked here, immediately before the
 	// only call that consumes it: sandbox.Generate emits it after the protected
@@ -1037,8 +1064,10 @@ func (r *Runtime) compileProfile(box *runtimev1.PodBox, rootfs, ip string, roSco
 		ReadOnlyPaths: roScope.ReadOnly,
 		// A writable mount nested under a read-only one keeps its write.
 		WritableMountPaths: roScope.Writable,
-		WritePaths:         pvWrite,
-		ReadPaths:          pvRead,
+		WritePaths:         claims.writeDirs,
+		ReadPaths:          claims.readDirs,
+		WriteFiles:         claims.writeFiles,
+		ReadFiles:          claims.readFiles,
 		// Each image volume's view: read, never write, exec or map executable.
 		ArtifactViewPaths: views,
 		// The pod's own exposure leaves, re-allowed after the exposures-root
@@ -2087,6 +2116,14 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 		return nil, runtimev1.FailureReason_FAILURE_REASON_SPAWN,
 			procRecordStartError(c.GetName(), err)
 	}
+	// The container's claim subPaths, as late as the start allows: the image step
+	// above can take minutes, and another pod on the claim may have changed them
+	// since the create, or since this container last ran.
+	if err := volume.CheckMounts(p.claims, c); err != nil {
+		return nil, runtimev1.FailureReason_FAILURE_REASON_ROOTFS_SETUP,
+			withClientMessage(fmt.Sprintf("container %q could not be started: a claim subPath it mounts is not usable; the daemon log has the cause", c.GetName()),
+				fmt.Errorf("container %s: check claim subPaths: %w", c.GetName(), err))
+	}
 	shimPath, shimArgv, cleanup, err := r.backend.WrapCommand(ctx, profile, execArgv, resolveLaunchSpec(p.box, cred))
 	if err != nil {
 		// The backend's error names the profile staging dir and path.
@@ -2900,6 +2937,11 @@ var clientSafeCauses = []error{
 	errSubPathNotFound,
 	volume.ErrMountPathNotPlain,
 	volume.ErrClaimDirNotPlain,
+	volume.ErrSubPathNotPlain,
+	volume.ErrSubPathMissing,
+	volume.ErrSubPathSpelling,
+	volume.ErrSubPathChanged,
+	volume.ErrSubPathDirTooLarge,
 	volume.ErrInvalid,
 }
 
@@ -3588,17 +3630,14 @@ type resolvedBinary struct {
 // one rootfs they share. Persistent volumes, image volumes and the aliases of a
 // volume mounted twice are links there, placed before any image is materialized,
 // so the materialize skips a link at any of these paths instead of writing
-// through it. That is any link, one the pod put there included. A persistent
-// volume's link sits at mount path plus sub path, so both forms are listed.
+// through it. That is any link, one the pod put there included. A subPath
+// selects what is mounted, never where, so only mount paths are listed.
 func volumeMountPaths(box *runtimev1.PodBox) []string {
 	var out []string
 	for _, cs := range [][]*runtimev1.Container{box.GetInitContainers(), box.GetContainers()} {
 		for _, c := range cs {
 			for _, vm := range c.GetVolumeMounts() {
 				out = append(out, vm.GetMountPath())
-				if sub := vm.GetSubPath(); sub != "" {
-					out = append(out, filepath.Join(vm.GetMountPath(), sub))
-				}
 			}
 		}
 	}

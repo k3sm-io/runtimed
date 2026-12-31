@@ -316,15 +316,18 @@ func markExposureBind(box *runtimev1.PodBox, rootfs string, exps []hostshare.Exp
 // by refused, which looks for one in the spec. Anything else fails closed.
 func markBind(err error, refused func() bool) error {
 	// The errno behind this pair only says what stands on the way to the mount
-	// path, inside the pod's own rootfs. Any other in the chain is the host's.
-	inRootfs := errors.Is(err, volume.ErrMountPathNotPlain) && errors.Is(err, pathsafe.ErrSymlinkedPath) &&
-		!holdsOtherHostFault(err)
+	// path, inside the pod's own rootfs, or on the way to a subPath, inside its
+	// claim. Any other in the chain is the host's.
+	inPodTree := (errors.Is(err, volume.ErrMountPathNotPlain) || errors.Is(err, volume.ErrSubPathNotPlain)) &&
+		errors.Is(err, pathsafe.ErrSymlinkedPath) && !holdsOtherHostFault(err)
 	switch {
-	case inRootfs:
+	case inPodTree:
 		return err
 	case isHostFault(err):
 		return &hostFaultError{err: err}
-	case errors.Is(err, volume.ErrClaimDirNotPlain), errors.Is(err, hostshare.ErrNotExposed), refused():
+	case errors.Is(err, volume.ErrClaimDirNotPlain), errors.Is(err, volume.ErrSubPathMissing),
+		errors.Is(err, volume.ErrSubPathSpelling), errors.Is(err, volume.ErrSubPathDirTooLarge),
+		errors.Is(err, hostshare.ErrNotExposed), refused():
 		return err
 	}
 	return &hostFaultError{err: err}
@@ -350,9 +353,8 @@ func holdsOtherHostFault(err error) bool {
 // linkRefused reports whether a mount of one of the volumes in bound cannot be
 // linked into rootfs: its mount path is empty, or holds something other than a
 // link. It restates the rules pkg/volume links by, and is asked only after
-// pkg/volume refused. A claim is linked at its subPath, an exposure is not.
+// pkg/volume refused.
 func linkRefused(box *runtimev1.PodBox, rootfs string, bound map[string]bool) bool {
-	volumes := volumesByName(box)
 	for _, c := range mountingContainers(box) {
 		for _, m := range c.GetVolumeMounts() {
 			if !bound[m.GetName()] {
@@ -362,9 +364,6 @@ func linkRefused(box *runtimev1.PodBox, rootfs string, bound map[string]bool) bo
 				return true
 			}
 			target := filepath.Join(rootfs, m.GetMountPath())
-			if volumes[m.GetName()].GetPersistentVolumeClaim() != nil {
-				target = filepath.Join(target, m.GetSubPath())
-			}
 			if fi, err := os.Lstat(target); err == nil && fi.Mode()&fs.ModeSymlink == 0 {
 				return true
 			}

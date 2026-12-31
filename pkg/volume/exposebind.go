@@ -229,7 +229,7 @@ func BindExposures(ctx context.Context, acl ExposeACL, box *runtimev1.PodBox, ro
 						continue
 					}
 					seen[m.GetMountPath()] = true
-					link, err := linkInto(rootfs, m.GetMountPath(), "", x.Dir)
+					link, err := linkInto(rootfs, m.GetMountPath(), x.Dir)
 					if err != nil {
 						return nil, fmt.Errorf("link exposure %q into pod: %w", x.Volume, err)
 					}

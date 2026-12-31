@@ -30,6 +30,11 @@ import (
 // into place. An error that wraps it also wraps ErrInvalid.
 var ErrNestedMount = errors.New("nested mount")
 
+// ErrMountPathConflict reports a pod that mounts two different parts of its
+// claims at one mount path, or a claim subPath where the pod's rootfs holds
+// something else, such as another volume. An error that wraps it also wraps ErrInvalid.
+var ErrMountPathConflict = errors.New("mount path conflict")
+
 // nestMount is one container mount as CheckNesting compares it.
 type nestMount struct {
 	volume string
@@ -39,6 +44,9 @@ type nestMount struct {
 	// linked is set when that entry is a symlink to a directory outside the
 	// pod rootfs.
 	linked bool
+	// claim and subPath are what a claim mount selects; claim is empty for any
+	// other mount.
+	claim, subPath string
 }
 
 // CheckNesting refuses (ErrNestedMount) a pod in which any mount would be placed
@@ -49,8 +57,8 @@ type nestMount struct {
 //
 // It covers what pkg/mount's plan-time check does not see:
 //
-//   - A claim is compared at its mount path joined with its subPath, which is
-//     where Bind links it. Every other mount is placed at its mount path alone.
+//   - A claim is compared at its mount path, which is where Bind links it. Its
+//     subPath says what the link points at, not where it is.
 //   - Paths are compared segment by segment without regard to case, because the
 //     default APFS volume is case-insensitive and /DATA/x is below /data there.
 //     On a case-sensitive volume those are different places, so a pod that would
@@ -64,8 +72,12 @@ type nestMount struct {
 // absolute subPath are refused with ErrInvalid, on every volume mount
 // (checkMountSpelling).
 //
-// Two mounts at one path are not nested and are not this check's to judge, nor
-// is a volume mount that names no volume or an empty path. A host path is not
+// Two mounts at one path are not nested. They are refused
+// (ErrMountPathConflict) when both are claims, they select different
+// directories and one of them has a subPath: the containers share one rootfs,
+// so the path can link to one of the two only, and a container would write into
+// the other's directory. Two whole claims at one path are admitted, and the last
+// link wins. Any other pair is not this check's to judge, nor is a volume mount that names no volume or an empty path. A host path is not
 // placed in the rootfs at all, so it is skipped.
 func CheckNesting(box *runtimev1.PodBox) error {
 	volumes := make(map[string]*runtimev1.Volume, len(box.GetVolumes()))
@@ -86,7 +98,14 @@ func CheckNesting(box *runtimev1.PodBox) error {
 				n := nestMount{volume: m.GetName(), path: filepath.Join("/", m.GetMountPath())}
 				switch {
 				case v.GetPersistentVolumeClaim() != nil:
-					n.path = filepath.Join("/", m.GetMountPath(), m.GetSubPath())
+					sub, err := claimSubPath(m)
+					if err != nil {
+						return err
+					}
+					if err := checkSubPathPrintable(m); err != nil {
+						return err
+					}
+					n.claim, n.subPath = v.GetPersistentVolumeClaim().GetClaimName(), sub
 					n.linked = true
 				case v.GetExpose() != nil, v.GetImage() != nil:
 					n.linked = true
@@ -104,9 +123,23 @@ func CheckNesting(box *runtimev1.PodBox) error {
 				return fmt.Errorf("%w: %w: mount path %s (volume %s) is nested under %s (volume %s, a linked volume): a mount below it is refused",
 					ErrInvalid, ErrNestedMount, inner.path, inner.volume, outer.path, outer.volume)
 			}
+			if claimConflict(outer, inner) {
+				return fmt.Errorf("%w: %w: mount path %s is used for volume %s with subPath %q and for volume %s with subPath %q: the pod's containers share one file tree",
+					ErrInvalid, ErrMountPathConflict, outer.path, outer.volume, outer.subPath, inner.volume, inner.subPath)
+			}
 		}
 	}
 	return nil
+}
+
+// claimConflict reports whether a and b are claim mounts at one path, compared as
+// strictlyUnderFold does, that select different directories, at least one of
+// them by a subPath.
+func claimConflict(a, b nestMount) bool {
+	if a.claim == "" || b.claim == "" || (a.subPath == "" && b.subPath == "") {
+		return false
+	}
+	return strings.EqualFold(a.path, b.path) && (a.claim != b.claim || a.subPath != b.subPath)
 }
 
 // checkMountSpelling refuses (ErrInvalid) a mount path or subPath with a ".."
@@ -119,11 +152,16 @@ func checkMountSpelling(m *runtimev1.VolumeMount) error {
 	if hasDotDot(m.GetMountPath()) {
 		return fmt.Errorf("%w: volume %q: mount path %q must not contain a %q segment", ErrInvalid, m.GetName(), m.GetMountPath(), "..")
 	}
+	return checkSubPathSpelling(m)
+}
+
+// checkSubPathSpelling is the subPath half of checkMountSpelling.
+func checkSubPathSpelling(m *runtimev1.VolumeMount) error {
 	if hasDotDot(m.GetSubPath()) {
-		return fmt.Errorf("%w: volume %q: subPath %q must not contain a %q segment", ErrInvalid, m.GetName(), m.GetSubPath(), "..")
+		return fmt.Errorf("%w: %w: volume %q: subPath %q must not contain a %q segment", ErrInvalid, ErrSubPathInvalid, m.GetName(), m.GetSubPath(), "..")
 	}
 	if filepath.IsAbs(m.GetSubPath()) {
-		return fmt.Errorf("%w: volume %q: subPath %q must be relative", ErrInvalid, m.GetName(), m.GetSubPath())
+		return fmt.Errorf("%w: %w: volume %q: subPath %q must be relative", ErrInvalid, ErrSubPathInvalid, m.GetName(), m.GetSubPath())
 	}
 	return nil
 }

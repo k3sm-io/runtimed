@@ -17,6 +17,7 @@ limitations under the License.
 package sandbox
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -117,5 +118,48 @@ func TestVolumeRootEntryStaysInPlace(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestVolumeFileGrantIsLiteral pins the grant of a single file of a volume: that
+// path and nothing beside or below it, written in place but not replaced.
+func TestVolumeFileGrantIsLiteral(t *testing.T) {
+	const (
+		dir    = "/var/lib/k3sm/storage/prod/app"
+		rwFile = dir + "/rw.conf"
+		roFile = dir + "/ro.conf"
+	)
+	out, err := Generate(&runtimev1.SandboxProfile{DataVolumePath: "/var/lib/k3sm/pods/p1/rootfs"},
+		GenerateOptions{WriteFiles: []string{rwFile}, ReadFiles: []string{roFile}})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	rules := sbplRules(t, out)
+	for _, q := range []struct {
+		op, path string
+		allow    bool
+	}{
+		{"file-read-data", rwFile, true},
+		{"file-write-data", rwFile, true},
+		{"file-write-unlink", rwFile, false},
+		{"file-write-create", rwFile, false},
+		{"file-write-create", rwFile + ".tmp", false},
+		{"file-write-create", rwFile + "/f", false},
+		{"file-read-data", roFile, true},
+		{"file-write-data", roFile, false},
+		{"file-read-data", dir, false},
+		{"file-read-data", dir + "/other", false},
+		{"file-read-metadata", dir, true},
+	} {
+		for _, form := range firmlinkForms(q.path) {
+			if ok, by := verdict(t, rules, sbplQuery{op: q.op, path: form}); ok != q.allow {
+				t.Errorf("%s %s: allowed=%v by %s, want %v", q.op, form, ok, by, q.allow)
+			}
+		}
+	}
+
+	if _, err := Generate(&runtimev1.SandboxProfile{DataVolumePath: "/var/lib/k3sm/pods/p1/rootfs"},
+		GenerateOptions{WriteFiles: []string{"/Users/bob/f"}}); !errors.Is(err, ErrProtectedPath) {
+		t.Errorf("a file under a protected path: err = %v, want ErrProtectedPath", err)
 	}
 }

@@ -225,7 +225,7 @@ func TestAttachPopulatesOwnedBeforeTheStartupReap(t *testing.T) {
 // record passes the attach's profile-identity check.
 func attachableRecord(t *testing.T, rt *Runtime, rec podProcRecord) podProcRecord {
 	t.Helper()
-	profile, err := rt.boxProfile(hostBinBox(rt, rec.PodID))
+	profile, _, err := rt.boxProfile(hostBinBox(rt, rec.PodID))
 	if err != nil {
 		t.Fatal(err)
 	}

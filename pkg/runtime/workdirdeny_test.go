@@ -298,7 +298,7 @@ func TestStatusRecordDirReachesTheProfile(t *testing.T) {
 	statusDir := filepath.Join(filepath.Dir(root), "node-data", "status")
 
 	rt := newTestRuntimeCfg(t, Config{Root: root, PodLogsDir: filepath.Join(root, "podlogs"), StatusRecordDir: statusDir}, Deps{})
-	profile, err := rt.boxProfile(hostBinBox(rt, "pod-status-record"))
+	profile, _, err := rt.boxProfile(hostBinBox(rt, "pod-status-record"))
 	if err != nil {
 		t.Fatalf("boxProfile: %v", err)
 	}
@@ -321,7 +321,7 @@ func TestDataRootReachesTheProfile(t *testing.T) {
 	dataRoot := filepath.Join(filepath.Dir(root), "node-data")
 
 	rt := newTestRuntimeCfg(t, Config{Root: root, PodLogsDir: filepath.Join(root, "podlogs"), DataRoot: dataRoot}, Deps{})
-	profile, err := rt.boxProfile(hostBinBox(rt, "pod-data-root"))
+	profile, _, err := rt.boxProfile(hostBinBox(rt, "pod-data-root"))
 	if err != nil {
 		t.Fatalf("boxProfile: %v", err)
 	}
@@ -358,7 +358,7 @@ func TestStateDirReachesTheProfile(t *testing.T) {
 				cfg.DataRoot = filepath.Join(parent, "node-data")
 			}
 			rt := newTestRuntimeCfg(t, cfg, Deps{})
-			profile, err := rt.boxProfile(hostBinBox(rt, "pod-state-dir"))
+			profile, _, err := rt.boxProfile(hostBinBox(rt, "pod-state-dir"))
 			if err != nil {
 				t.Fatalf("boxProfile: %v", err)
 			}

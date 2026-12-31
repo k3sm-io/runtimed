@@ -130,7 +130,7 @@ func TestAttachPodChecksEachContainersProfile(t *testing.T) {
 				AdoptedWaiter: unknownExitWaiter{newBlockingWaiter()},
 			})
 			box := credentialScopeBox(rt, "p1")
-			pod, err := rt.boxProfile(box)
+			pod, _, err := rt.boxProfile(box)
 			if err != nil {
 				t.Fatal(err)
 			}

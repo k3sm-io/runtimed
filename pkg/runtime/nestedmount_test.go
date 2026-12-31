@@ -30,9 +30,9 @@ import (
 )
 
 // TestCreatePodRefusesMountsNestedInAClaim pins that a pod with a mount below a
-// claim's link, by subPath or by a mount path that differs only in case, is
-// refused as an invalid box before it has a rootfs, a claim directory or a
-// process.
+// claim's link, by a mount path that differs only in case, or with two different
+// claim subPaths at one mount path, is refused as an invalid box before it has a
+// rootfs, a claim directory or a process.
 func TestCreatePodRefusesMountsNestedInAClaim(t *testing.T) {
 	claim := func(name, claimName string) *runtimev1.Volume {
 		return &runtimev1.Volume{Name: name, PersistentVolumeClaim: &runtimev1.PersistentVolumeClaimVolumeSource{ClaimName: claimName}}
@@ -43,15 +43,16 @@ func TestCreatePodRefusesMountsNestedInAClaim(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		init, main []*runtimev1.VolumeMount
+		want       string
 	}{
 		{name: "subPath of the same claim in another container",
-			init: []*runtimev1.VolumeMount{vm("one", "/data", "")}, main: []*runtimev1.VolumeMount{vm("one", "/data", "x/y")}},
+			init: []*runtimev1.VolumeMount{vm("one", "/data", "")}, main: []*runtimev1.VolumeMount{vm("one", "/data", "x/y")}, want: "mount path conflict"},
 		{name: "subPath of another claim in another container",
-			init: []*runtimev1.VolumeMount{vm("one", "/data", "")}, main: []*runtimev1.VolumeMount{vm("two", "/data", "x/y")}},
+			init: []*runtimev1.VolumeMount{vm("one", "/data", "")}, main: []*runtimev1.VolumeMount{vm("two", "/data", "x/y")}, want: "mount path conflict"},
 		{name: "case-variant mount path in one container",
-			main: []*runtimev1.VolumeMount{vm("one", "/data", ""), vm("one", "/DATA/x/y", "")}},
+			main: []*runtimev1.VolumeMount{vm("one", "/data", ""), vm("one", "/DATA/x/y", "")}, want: "is nested under"},
 		{name: "case-variant mount path of another claim",
-			main: []*runtimev1.VolumeMount{vm("one", "/data", ""), vm("two", "/Data/x", "")}},
+			main: []*runtimev1.VolumeMount{vm("one", "/data", ""), vm("two", "/Data/x", "")}, want: "is nested under"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := newTestRuntime(t, Deps{})
@@ -74,8 +75,8 @@ func TestCreatePodRefusesMountsNestedInAClaim(t *testing.T) {
 				t.Errorf("reason = %v, want INVALID_POD_BOX", got)
 			}
 			msg := resp.GetError().GetMessage()
-			if !strings.Contains(msg, "is nested under") {
-				t.Errorf("refusal %q does not say the mount is nested", msg)
+			if !strings.Contains(msg, tc.want) {
+				t.Errorf("refusal %q does not say %q", msg, tc.want)
 			}
 			if strings.Contains(msg, rt.cfg.Root) {
 				t.Errorf("refusal %q names a host path", msg)

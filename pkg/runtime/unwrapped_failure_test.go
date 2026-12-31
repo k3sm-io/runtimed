@@ -221,7 +221,7 @@ func TestDataVolumeRefusalNamesNoHostPath(t *testing.T) {
 		t.Errorf("daemon log lacks the pod dir and rootfs:\n%s", l)
 	}
 
-	_, err = rt.compileProfile(box, rootfs, "", mount.ReadOnlyScope{}, nil, nil, nil, nil)
+	_, err = rt.compileProfile(box, rootfs, "", mount.ReadOnlyScope{}, claimGrants{}, nil, nil)
 	if !errors.Is(err, errInvalidPodBox) || !errors.Is(err, errUnderivedDataVolume) {
 		t.Fatalf("compileProfile err = %v, want errInvalidPodBox and errUnderivedDataVolume", err)
 	}

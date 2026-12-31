@@ -91,7 +91,7 @@ func TestReadOnlyMountsCreateMatchesReattach(t *testing.T) {
 		t.Errorf("ancestor %s of a read-only mount is not guarded:\n%s", p, stanza)
 	}
 	// The re-attach derivation is the create's: the same profile, byte for byte.
-	if again, err := rt.boxProfile(box); err != nil || again != profile {
+	if again, _, err := rt.boxProfile(box); err != nil || again != profile {
 		t.Errorf("boxProfile differs from the create's profile (err %v)", err)
 	}
 	if n := strings.Count(logs.String(), "stays writable for the whole pod"); n != 1 || !strings.Contains(logs.String(), "volumes=[shared]") {

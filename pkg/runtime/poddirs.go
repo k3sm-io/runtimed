@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"k3sm.io/runtimed/pkg/files"
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/pathsafe"
+	"k3sm.io/runtimed/pkg/volume"
 )
 
 // podDirRemoveBounds bounds one pod dir's removal. Depth matches the other
@@ -72,6 +74,47 @@ func (r *Runtime) removePodDirOrWarn(podID string) {
 		path, _ := r.podDir(podID)
 		r.log.Warn("remove pod dir", "pod", podID, "path", path, "err", err)
 	}
+}
+
+// volumeShapeRefusals are the refusals of how a pod mounts its claims, or of what
+// a claim subPath names, that an earlier version admitted at least in part. The
+// last entry is a failed look at the claim, which another pod on it can cause.
+var volumeShapeRefusals = []error{
+	volume.ErrNestedMount,
+	volume.ErrMountPathConflict,
+	volume.ErrSubPathInvalid,
+	volume.ErrSubPathNotPlain,
+	volume.ErrSubPathMissing,
+	volume.ErrSubPathSpelling,
+	volume.ErrSubPathDirTooLarge,
+	volume.ErrSubPathChanged,
+	volume.ErrSubPathWalk,
+}
+
+// refusedForVolumeShape reports whether err, a failure of createPod, is one of
+// volumeShapeRefusals.
+//
+// THE RULE: a create refused for a volume-shape reason never deletes a pod
+// directory that existed before the create began. Such a directory is an earlier
+// run's, and may hold the only copy of what that run wrote outside its claims.
+// The pod may have run before, and be refused for a rule that is new or for
+// what another pod did to the claim, so its owner must be able to copy the files
+// out. Deleting the pod removes the directory. A new refusal of this kind
+// belongs in the list. Any other failed create still removes the directory, so
+// that a retry starts clean.
+func refusedForVolumeShape(err error) bool {
+	return slices.ContainsFunc(volumeShapeRefusals, func(refusal error) bool { return errors.Is(err, refusal) })
+}
+
+// podDirExists reports whether anything is at podID's dir. When that cannot be
+// told it says so too, which is the answer that deletes nothing.
+func (r *Runtime) podDirExists(podID string) bool {
+	dir, err := r.podDir(podID)
+	if err != nil {
+		return false // an illegal id never had a dir
+	}
+	_, err = os.Lstat(dir)
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 // errPodDirRemoving refuses a CreatePod while a DeletePod removes the same

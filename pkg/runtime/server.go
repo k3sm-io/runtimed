@@ -107,13 +107,24 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		return nil, err
 	}
 
+	// Also before createPod, and an RPC error for the same reason: a rootfs kept
+	// from an earlier version may hold what the pod wrote at a claim's mount path.
+	if err := r.clearOldClaimLayout(box); err != nil {
+		return nil, err
+	}
+
+	existed := r.podDirExists(box.GetPodId())
 	p, reason, err := r.createPod(ctx, box)
 	if err != nil {
 		r.log.Error("create pod failed", "pod", box.GetPodId(), "reason", reason.String(), "err", failureLogText(err))
 		// This cleanup is also what clears an invalid reachability record the
 		// create refused (image.ErrPodReferencesInvalid), so a retry starts
 		// clean; a failure here leaves that record, so it is logged.
-		r.removePodDirOrWarn(box.GetPodId())
+		if existed && refusedForVolumeShape(err) {
+			r.log.Warn("keeping the directory an earlier run of the pod left; deleting the pod removes it", "pod", box.GetPodId())
+		} else {
+			r.removePodDirOrWarn(box.GetPodId())
+		}
 		r.releasePodArtifacts(ctx, box, 1)
 		return createFailure(reason, err), nil
 	}

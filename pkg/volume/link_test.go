@@ -122,12 +122,10 @@ func TestNestedMountDoesNotFollowALinkInClaimContent(t *testing.T) {
 		// treat as one; it is skipped where they are distinct.
 		spellings [2]string
 	}{
-		{name: "same mount path, deeper subPath", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data", "x/y"}}},
-		{name: "same mount path, deeper subPath, another claim", mounts: []claimMount{{"one", "/data", ""}, {"two", "/data", "x/y"}}},
-		{name: "subPath names the link itself", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data", "x"}}},
-		{name: "subPath below a missing directory of the link", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data", "x/new/y"}}},
+		{name: "mount path names the link itself", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data/x", ""}}},
+		{name: "mount path below a missing directory of the link", mounts: []claimMount{{"one", "/data", ""}, {"one", "/data/x/new/y", ""}}},
 		{name: "case-variant mount path", spellings: [2]string{"data", "DATA"}, mounts: []claimMount{{"one", "/data", ""}, {"one", "/DATA/x/y", ""}}},
-		{name: "case-variant mount path with subPath", spellings: [2]string{"data", "DATA"}, mounts: []claimMount{{"one", "/data", ""}, {"two", "/DATA", "x/y"}}},
+		{name: "case-variant mount path of another claim", spellings: [2]string{"data", "DATA"}, mounts: []claimMount{{"one", "/data", ""}, {"two", "/DATA/x/y", ""}}},
 		{name: "composed, then decomposed accent", spellings: [2]string{"donn\u00e9es", "donne\u0301es"},
 			mounts: []claimMount{{"one", "/donn\u00e9es", ""}, {"one", "/donne\u0301es/x/y", ""}}},
 		{name: "decomposed, then composed accent", spellings: [2]string{"donne\u0301es", "donn\u00e9es"},

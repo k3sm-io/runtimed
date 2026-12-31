@@ -41,7 +41,7 @@ func TestCompiledProfileNeverGrantsWriteOnThePodDir(t *testing.T) {
 				PodId:          "pod-scope",
 				SandboxProfile: &runtimev1.SandboxProfile{DataVolumePath: dataVol},
 			}
-			profile, err := rt.compileProfile(box, rootfs, "", mount.ReadOnlyScope{}, nil, nil, nil, nil)
+			profile, err := rt.compileProfile(box, rootfs, "", mount.ReadOnlyScope{}, claimGrants{}, nil, nil)
 			if err != nil {
 				t.Fatalf("compileProfile: %v", err)
 			}
