@@ -907,7 +907,7 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	// never an unfiltered (allow signal): see shimSignal in shim.go and
 	// TestNativeProfileAllowsSignalsWithinPod.
 	b.WriteString(podSignal)
-	b.WriteString(processInfo)
+	b.WriteString(processInfo.rules())
 
 	// --- allows (lowest precedence) ---------------------------------------
 	b.WriteString(";; read: OS + frameworks + validated extra read paths.\n")
