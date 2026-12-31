@@ -76,10 +76,12 @@ var notSpecRefusals = []error{
 	image.ErrPodReferencesInvalid,
 	image.ErrPodReferencesTooLarge,
 	// Raised on a case- or normalization-insensitive volume only
-	// (volume.TestSubPathSpelling), and at a later start only
-	// (volume.TestCheckMounts).
+	// (volume.TestSubPathSpelling), at a later start only
+	// (volume.TestCheckMounts), and for a very large directory only
+	// (volume.TestSpellingCheckIsBounded).
 	volume.ErrSubPathSpelling,
 	volume.ErrSubPathChanged,
+	volume.ErrSubPathDirTooLarge,
 }
 
 // TestSpecRefusalsReachTheClientWithoutHostPaths drives every refusal of the

@@ -2941,6 +2941,7 @@ var clientSafeCauses = []error{
 	volume.ErrSubPathMissing,
 	volume.ErrSubPathSpelling,
 	volume.ErrSubPathChanged,
+	volume.ErrSubPathDirTooLarge,
 	volume.ErrInvalid,
 }
 

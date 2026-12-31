@@ -317,6 +317,9 @@ func (b *Binder) Bind(ctx context.Context, box *runtimev1.PodBox, rootfs string)
 	for _, m := range mounts {
 		link, err := linkInto(rootfs, m.mount.GetMountPath(), filepath.Join(m.binding.DataDir, m.sub))
 		if err != nil {
+			if m.sub != "" && errors.Is(err, ErrInvalid) && !errors.Is(err, ErrMountPathNotPlain) {
+				err = fmt.Errorf("%w: %w", ErrMountPathConflict, err)
+			}
 			return nil, fmt.Errorf("link pvc %q into pod: %w", m.mount.GetName(), err)
 		}
 		m.binding.Links = append(m.binding.Links, link)

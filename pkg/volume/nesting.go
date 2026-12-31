@@ -31,7 +31,8 @@ import (
 var ErrNestedMount = errors.New("nested mount")
 
 // ErrMountPathConflict reports a pod that mounts two different parts of its
-// claims at one mount path. An error that wraps it also wraps ErrInvalid.
+// claims at one mount path, or a claim subPath where the pod's rootfs holds
+// something else, such as another volume. An error that wraps it also wraps ErrInvalid.
 var ErrMountPathConflict = errors.New("mount path conflict")
 
 // nestMount is one container mount as CheckNesting compares it.
@@ -157,10 +158,10 @@ func checkMountSpelling(m *runtimev1.VolumeMount) error {
 // checkSubPathSpelling is the subPath half of checkMountSpelling.
 func checkSubPathSpelling(m *runtimev1.VolumeMount) error {
 	if hasDotDot(m.GetSubPath()) {
-		return fmt.Errorf("%w: volume %q: subPath %q must not contain a %q segment", ErrInvalid, m.GetName(), m.GetSubPath(), "..")
+		return fmt.Errorf("%w: %w: volume %q: subPath %q must not contain a %q segment", ErrInvalid, ErrSubPathInvalid, m.GetName(), m.GetSubPath(), "..")
 	}
 	if filepath.IsAbs(m.GetSubPath()) {
-		return fmt.Errorf("%w: volume %q: subPath %q must be relative", ErrInvalid, m.GetName(), m.GetSubPath())
+		return fmt.Errorf("%w: %w: volume %q: subPath %q must be relative", ErrInvalid, ErrSubPathInvalid, m.GetName(), m.GetSubPath())
 	}
 	return nil
 }

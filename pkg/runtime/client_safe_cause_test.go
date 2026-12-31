@@ -61,6 +61,7 @@ var clientSafeCauseCases = []struct {
 	{"sub path not in the claim", volume.ErrSubPathMissing, "subPath does not exist in the claim; only a writable mount creates it, when the pod is created"},
 	{"sub path spelling", volume.ErrSubPathSpelling, "subPath differs from the name in the claim in letter case or Unicode form"},
 	{"sub path changed", volume.ErrSubPathChanged, "subPath changed between a file and a directory since the pod was created"},
+	{"sub path directory too large", volume.ErrSubPathDirTooLarge, "a directory in the claim has too many entries to check the spelling of the subPath"},
 	{"claim binding", volume.ErrInvalid, "volume: invalid persistent-volume binding"},
 }
 

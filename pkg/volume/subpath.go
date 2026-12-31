@@ -50,6 +50,20 @@ var ErrSubPathMissing = errors.New("subPath does not exist in the claim; only a 
 // it also wraps ErrInvalid.
 var ErrSubPathSpelling = errors.New("subPath differs from the name in the claim in letter case or Unicode form")
 
+// ErrSubPathInvalid reports a subPath refused for its text alone: absolute, with
+// a ".." segment, or with a character that is not printable. An error that wraps
+// it also wraps ErrInvalid.
+var ErrSubPathInvalid = errors.New("invalid subPath")
+
+// ErrSubPathDirTooLarge reports that a directory of the claim on the way to a
+// subPath has more than maxSpellingEntries entries and the subPath's name was
+// not among those read. An error that wraps it also wraps ErrInvalid.
+var ErrSubPathDirTooLarge = errors.New("a directory in the claim has too many entries to check the spelling of the subPath")
+
+// maxSpellingEntries bounds how many entries of one directory checkEntryName
+// reads. Pods write what is in a claim, and the check runs at every start.
+const maxSpellingEntries = 65536
+
 // ErrSubPathChanged reports that a claim mount's subPath was a file when the pod
 // was created and is now a directory, or the reverse. An error that wraps it
 // also wraps ErrInvalid.
@@ -62,7 +76,7 @@ var ErrSubPathChanged = errors.New("subPath changed between a file and a directo
 func checkSubPathPrintable(m *runtimev1.VolumeMount) error {
 	notPrintable := func(r rune) bool { return !strconv.IsPrint(r) }
 	if sp := m.GetSubPath(); !utf8.ValidString(sp) || strings.ContainsFunc(sp, notPrintable) {
-		return fmt.Errorf("%w: volume %q: subPath %q must contain only printable characters", ErrInvalid, m.GetName(), sp)
+		return fmt.Errorf("%w: %w: volume %q: subPath %q must contain only printable characters", ErrInvalid, ErrSubPathInvalid, m.GetName(), sp)
 	}
 	return nil
 }
@@ -284,14 +298,14 @@ func ensureSubPath(dataDir, sub string, create bool) (file bool, err error) {
 			if !regular {
 				return false, fmt.Errorf("%w: %w: subPath %q: %w", ErrInvalid, ErrSubPathNotPlain, sub, err)
 			}
-			return true, checkEntryName(dir, name, sub)
+			return true, checkEntryName(dir, name, sub, maxSpellingEntries)
 		case !create && errors.Is(err, fs.ErrNotExist):
 			return false, fmt.Errorf("%w: %w: subPath %q", ErrInvalid, ErrSubPathMissing, sub)
 		case err != nil:
 			return false, fmt.Errorf("subPath %q: %w", sub, err)
 		}
 		if !created {
-			if err := checkEntryName(dir, name, sub); err != nil {
+			if err := checkEntryName(dir, name, sub, maxSpellingEntries); err != nil {
 				unix.Close(next)
 				return false, err
 			}
@@ -304,15 +318,17 @@ func ensureSubPath(dataDir, sub string, create bool) (file bool, err error) {
 
 // checkEntryName returns ErrSubPathSpelling unless the open directory dirfd has
 // an entry whose name is name, byte for byte. The caller has just opened name
-// there, so an entry with another name is what the filesystem took it for.
-func checkEntryName(dirfd int, name, sub string) error {
+// there, so an entry with another name is what the filesystem took it for. When
+// the directory has more than limit entries and name is not among those read,
+// the answer is not known and it returns ErrSubPathDirTooLarge.
+func checkEntryName(dirfd int, name, sub string, limit int) error {
 	d, err := openForListing(dirfd)
 	if err != nil {
 		return fmt.Errorf("list the claim for subPath %q: %w", sub, err)
 	}
 	defer d.Close()
-	for {
-		names, err := d.Readdirnames(256)
+	for seen := 0; ; {
+		names, err := d.Readdirnames(min(256, limit+1-seen))
 		if slices.Contains(names, name) {
 			return nil
 		}
@@ -321,6 +337,9 @@ func checkEntryName(dirfd int, name, sub string) error {
 		}
 		if err != nil {
 			return fmt.Errorf("list the claim for subPath %q: %w", sub, err)
+		}
+		if seen += len(names); seen > limit {
+			return fmt.Errorf("%w: %w: subPath %q: more than %d entries beside %q", ErrInvalid, ErrSubPathDirTooLarge, sub, limit, name)
 		}
 	}
 }

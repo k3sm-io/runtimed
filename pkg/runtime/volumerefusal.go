@@ -326,7 +326,8 @@ func markBind(err error, refused func() bool) error {
 	case isHostFault(err):
 		return &hostFaultError{err: err}
 	case errors.Is(err, volume.ErrClaimDirNotPlain), errors.Is(err, volume.ErrSubPathMissing),
-		errors.Is(err, volume.ErrSubPathSpelling), errors.Is(err, hostshare.ErrNotExposed), refused():
+		errors.Is(err, volume.ErrSubPathSpelling), errors.Is(err, volume.ErrSubPathDirTooLarge),
+		errors.Is(err, hostshare.ErrNotExposed), refused():
 		return err
 	}
 	return &hostFaultError{err: err}

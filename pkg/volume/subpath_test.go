@@ -19,6 +19,7 @@ package volume
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -434,6 +435,44 @@ func TestCheckMounts(t *testing.T) {
 			}
 			if after := snapshot(t, root); after != before {
 				t.Errorf("the check changed the disk:\nbefore:\n%safter:\n%s", before, after)
+			}
+		})
+	}
+}
+
+// TestSpellingCheckIsBounded pins that the spelling check reads a bounded number
+// of entries, and says so when it could not find the name among them.
+func TestSpellingCheckIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	const entries = 5
+	for i := range entries {
+		mustWriteFile(t, filepath.Join(dir, fmt.Sprintf("f%d", i)))
+	}
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	for _, tc := range []struct {
+		name, entry string
+		limit       int
+		want        error
+	}{
+		{"present, within the limit", "f3", entries, nil},
+		{"absent, within the limit", "F3", entries, ErrSubPathSpelling},
+		{"absent, one entry over the limit", "F3", entries - 1, ErrSubPathDirTooLarge},
+		{"absent, far over the limit", "F3", 1, ErrSubPathDirTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkEntryName(fd, tc.entry, tc.entry, tc.limit)
+			if tc.want == nil {
+				if err != nil {
+					t.Errorf("checkEntryName = %v, want nil", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) || !errors.Is(err, ErrInvalid) {
+				t.Errorf("checkEntryName = %v, want %v and ErrInvalid", err, tc.want)
 			}
 		})
 	}
