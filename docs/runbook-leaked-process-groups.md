@@ -505,17 +505,23 @@ The next daemon start would remove it too.
 A pod process that called `setsid` and lost its parent is in no recorded
 group, so nothing above applies to it. The daemon finds such a process by the
 Seatbelt policy it inherited from its pod (`pkg/runtime/poddescendants.go`) and
-stops it on pod delete and at daemon start. That sweep has three warnings of
+stops it on pod delete and at daemon start. That sweep has four warnings of
 its own.
 
 - **`pod descendant sweep is blind`**: the policy probe (`sandbox_check`) gave
-  no usable answer over the whole process table. The `why` field says which:
-  every query failed, no process reads as sandboxed, or every process does. A
-  healthy Mac always has both kinds, so this means the probe changed, most
+  no usable answer. The `why` field says which: every query failed, no process
+  reads as sandboxed, every process does, or the query failed for some running
+  processes (the `failed` count). A healthy Mac always has both sandboxed and
+  unsandboxed processes, so the first three mean the probe changed, most
   likely after a macOS update. Until it is fixed, a `setsid` descendant of a
-  deleted pod is not found. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
+  deleted pod is not found. In the last case one may have been missed. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
   on that macOS version: those tests compare the probe with what the kernel
   enforces and say which assumption broke.
+- **`pod descendant sweep could not read the process table`**: the daemon could
+  not look for such processes, so one may still run. A pod delete then reports
+  that a process may still be running, and keeps one of the pod's reap records.
+  The record names only survivors the sweep had already found, so it can be
+  empty of them.
 - **`pod processes outside its process group survived the sweep`**: the sweep
   sent `SIGKILL` and a process was still there. Its pid, start time and session
   are recorded in one of the pod's reap records (`survivors` in

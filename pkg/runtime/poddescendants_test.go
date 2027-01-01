@@ -418,6 +418,72 @@ func TestSweepPodDescendantsKillsOnlyThePods(t *testing.T) {
 	})
 }
 
+// TestSweepThatCannotReadTheTable: a process table that cannot be read shows
+// nothing, so a sweep whose last read failed says that it could not look, names
+// what an earlier read had found, and logs the failure once.
+func TestSweepThatCannotReadTheTable(t *testing.T) {
+	kill := func(pids ...int) []pidSignal {
+		var out []pidSignal
+		for _, pid := range pids {
+			out = append(out, pidSignal{pid, syscall.SIGKILL})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		grace time.Duration
+		// readable says whether the n-th read, counted from 1, succeeds.
+		readable      func(n int) bool
+		reregistered  bool
+		wantUnread    bool
+		wantSurvivors []podMember
+		wantSignals   []pidSignal
+	}{
+		{name: "no read succeeds", readable: func(int) bool { return false }, wantUnread: true},
+		{name: "no read succeeds, with a grace", grace: time.Second, readable: func(int) bool { return false }, wantUnread: true},
+		{name: "the reads after the first signals fail", readable: func(n int) bool { return n == 1 }, wantUnread: true,
+			wantSurvivors: []podMember{{pid: 101, start: 11}}, wantSignals: kill(100, 101)},
+		{name: "the final read succeeds", readable: func(n int) bool { return n > 1 },
+			wantSurvivors: []podMember{{pid: 100, start: 10}, {pid: 101, start: 11}}},
+		{name: "the reads fail and the pod id was registered again", readable: func(n int) bool { return n == 1 }, reregistered: true,
+			wantUnread: true, wantSignals: kill(100, 101)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newMixHost()
+				h.immortal = map[int]bool{101: true}
+				rt, _, logs := sweepRigLogged(t, "pod-unread", h, podMix)
+				reads := 0
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+					reads++
+					if !tc.readable(reads) {
+						return nil, false
+					}
+					return h.table()
+				}
+				res := rt.sweepPodDescendants(context.Background(), "pod-unread", podSweep{grace: tc.grace, mayProceed: func() bool {
+					return !tc.reregistered || reads == 1
+				}})
+				if res.unread != tc.wantUnread {
+					t.Errorf("unread = %v, want %v", res.unread, tc.wantUnread)
+				}
+				slices.SortFunc(res.survivors, func(a, b podMember) int { return a.pid - b.pid })
+				if !slices.Equal(res.survivors, tc.wantSurvivors) {
+					t.Errorf("survivors = %v, want %v", res.survivors, tc.wantSurvivors)
+				}
+				got := h.signals()
+				slices.SortFunc(got, func(a, b pidSignal) int { return a.pid - b.pid })
+				if !slices.Equal(got, tc.wantSignals) {
+					t.Errorf("signals = %v, want %v", got, tc.wantSignals)
+				}
+				if n := strings.Count(logs.String(), "could not read the process table"); n != 1 {
+					t.Errorf("the failed read was logged %d times, want once:\n%s", n, logs.String())
+				}
+			})
+		})
+	}
+}
+
 // TestPodIdentityClassify pins what the sweep counts: each verdict is told from
 // the others, so "nothing found" can be told from "the probe saw nothing".
 func TestPodIdentityClassify(t *testing.T) {
@@ -549,7 +615,8 @@ func TestPodProbeStatsBlind(t *testing.T) {
 		want string
 	}{
 		{"an empty table says nothing", podProbeStats{}, ""},
-		{"a healthy host", podProbeStats{examined: 400, sandboxed: 120, failed: 3}, ""},
+		{"a healthy host", podProbeStats{examined: 400, sandboxed: 120}, ""},
+		{"one running process could not be judged", podProbeStats{examined: 400, sandboxed: 120, failed: 1}, "the policy query failed for some running processes"},
 		{"every query failed", podProbeStats{examined: 400, failed: 400}, "every policy query failed"},
 		{"one process, its query failed", podProbeStats{examined: 1, failed: 1}, "every policy query failed"},
 		{"nothing answers as sandboxed", podProbeStats{examined: 400, failed: 10}, "no process on the host answers as sandboxed"},
@@ -608,6 +675,54 @@ func TestSweepReportsABlindProbe(t *testing.T) {
 			}
 		})
 	})
+	// 999 is listed in the table and has exited by the time it is asked about.
+	const exited = 999
+	for _, tc := range []struct {
+		name   string
+		answer policyAnswer
+		// exitedAnswer is what the probe says of the exited pid, and dark a
+		// running pid whose query fails, 0 for none.
+		exitedAnswer policyAnswer
+		dark         int
+		want         string // "" means no warning
+	}{
+		{"an exited pid does not hide that nothing else reads as sandboxed", unsandboxed, otherPodPolicy, 0, "no process on the host answers as sandboxed"},
+		{"an exited pid does not hide that every other query failed", policyAnswer{failOn: "anchor"}, otherPodPolicy, 0, "every policy query failed"},
+		{"one running process that cannot be judged warns", otherPodPolicy, otherPodPolicy, 1000, "the policy query failed for some running processes"},
+		{"a query that failed because the process exited does not warn", otherPodPolicy, policyAnswer{failOn: "anchor"}, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := manyProcs()
+				h.procs[2000] = 2000
+				rt, _, logs := sweepRigLogged(t, "pod-exit", h, func(podIdentity) map[int]policyAnswer {
+					m := map[int]policyAnswer{exited: tc.exitedAnswer}
+					for pid := range h.procs {
+						m[pid] = tc.answer
+					}
+					if tc.want == "" || tc.dark != 0 {
+						m[2000] = unsandboxed // a healthy host has both kinds
+					}
+					if tc.dark != 0 {
+						m[tc.dark] = policyAnswer{failOn: "anchor"}
+					}
+					return m
+				})
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+					entries, ok := h.table()
+					return append(entries, supervisor.ProcEntry{Pid: exited, StartUnixNano: 9}), ok
+				}
+				rt.sweepPodDescendants(context.Background(), "pod-exit", podSweep{})
+				out := logs.String()
+				if got := strings.Count(out, blindWarning); tc.want == "" && got != 0 || tc.want != "" && got != 1 {
+					t.Errorf("%d blind warnings, want one only when a reason is expected (%q):\n%s", got, tc.want, out)
+				}
+				if !strings.Contains(out, tc.want) {
+					t.Errorf("the warning does not say %q:\n%s", tc.want, out)
+				}
+			})
+		})
+	}
 	t.Run("a working probe is reported at Debug, once", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newMixHost()
