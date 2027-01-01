@@ -521,10 +521,14 @@ its own.
   row failed, so the daemon could not look for such processes and one may still
   run. One of the pod's reap records is kept. It names only survivors the sweep
   had already found, so it can be empty of them. A pod delete then reports that
-  a process may still be running. After a daemon start, the next start sweeps the
-  pod again. A kept record that names no survivor does not refuse a create of
-  the pod id once its process group is empty, and the next container start of
-  that pod removes it.
+  a process may still be running. At a daemon start, the kept record is marked
+  `"unswept": true`, and the pod is swept again by the next create of the pod id
+  or by the next daemon start, whichever comes first. That create is refused
+  while the table still cannot be read (`not creating a pod: the process table
+  could not be read` in the log), and the record keeps its mark. Once the table
+  can be read, the sweep kills what it finds and clears the mark, and the create
+  goes ahead unless a recorded process is still alive. A container start does
+  not remove a marked record.
 - **`pod processes outside its process group survived the sweep`**: the sweep
   sent `SIGKILL` and a process was still there. Its pid, start time and session
   are recorded in one of the pod's reap records (`survivors` in

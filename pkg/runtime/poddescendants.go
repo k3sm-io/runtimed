@@ -18,6 +18,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 	"syscall"
@@ -522,18 +523,73 @@ func mergeSurvivors(have, add []ReapSurvivor) []ReapSurvivor {
 	return have
 }
 
+// recordSweep writes what a sweep of rec's pod found into rec's file: the
+// processes it left alive, beside the ones rec names already, and whether it
+// could not look (PodReapRecord.Unswept).
+func (r *Runtime) recordSweep(rec podProcRecord, swept podSweepResult) error {
+	survivors := mergeSurvivors(slices.Clone(rec.Survivors), r.descendantSurvivors(swept.survivors))
+	return r.updatePodProcRecord(rec.PodID, rec.Container, rec.Pgid, rec.StartUnixNano, func(rec *podProcRecord) {
+		rec.Survivors, rec.Unswept = survivors, swept.unread
+	})
+}
+
 // recordStartupSurvivors keeps a reap record for the processes the startup
 // sweep left alive, so the next start retries them by exact instance even if
 // the pod dir is gone by then. Until they exit, the create guard refuses the
 // pod id beside them, as it does after a delete. rec is any record of the pod
-// from this start. Its own file may be gone by now, so its leader start goes
-// with it (retainPodProcRecord). left is empty when the sweep could not look:
-// the record then only keeps the pod id for the next start to sweep.
-func (r *Runtime) recordStartupSurvivors(rec podProcRecord, left []podMember) {
-	survivors := mergeSurvivors(slices.Clone(rec.Survivors), r.descendantSurvivors(left))
-	if err := r.retainPodProcRecord(rec.PodID, rec.Container, rec.Pgid, rec.StartUnixNano, survivors); err != nil {
+// from this start, whose file is still there: the reap removes none before the
+// sweeps have ended, and a write that fails leaves it as it was. When the sweep
+// could not look, the record keeps the pod id to be swept again, by a create of
+// it (sweepUnsweptPod) or by the next start.
+func (r *Runtime) recordStartupSurvivors(rec podProcRecord, swept podSweepResult) {
+	if err := r.recordSweep(rec, swept); err != nil {
 		r.log.Warn("record the survivors of the startup descendant sweep", "pod", rec.PodID, "err", err)
 	}
+}
+
+// sweepUnsweptPod is CreatePod's second look at a pod id whose startup sweep
+// could not read the process table (PodReapRecord.Unswept). It does nothing for
+// any other pod id. It returns ErrPodGroupStillAlive (wrapped) when the table
+// still cannot be read, or when the result cannot be recorded; the records then
+// keep the mark and the next create tries again. Otherwise the mark is cleared,
+// what the sweep left alive is recorded, and refuseBesideLiveNativeGroup
+// decides on it, so it must run before that, and both before createPod, whose
+// failure removes the pod dir that identifies the pod's processes.
+//
+// The caller holds the create claim of podID and no pod is registered under it,
+// so no process with the pod's policy is the new pod's: the sweep needs no
+// cutoff, and reaches a process that a survivor started after the daemon did.
+//
+// A pod whose dir is gone cannot be swept, now or at a later start. That does
+// not refuse the create, as it does not keep a record at startup.
+func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
+	records, dir, err := r.podReapRecordsForCreate(podID)
+	if err != nil {
+		return err
+	}
+	records = slices.DeleteFunc(records, func(rec podProcRecord) bool { return !rec.Unswept })
+	if len(records) == 0 {
+		return nil
+	}
+	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
+	for i, rec := range records {
+		rec.PodID = podID // a record that names no pod is its directory's
+		res := podSweepResult{unread: swept.unread}
+		if i == 0 {
+			res.survivors = swept.survivors // one record names them
+		}
+		if err := r.recordSweep(rec, res); err != nil {
+			r.log.Warn("not creating a pod: the result of its repeated descendant sweep could not be recorded",
+				"pod", podID, "recordDir", dir, "err", err)
+			return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+		}
+	}
+	if swept.unread {
+		r.log.Warn("not creating a pod: the process table could not be read at the daemon's start and still cannot, so a process of its previous run may be alive",
+			"pod", podID, "recordDir", dir)
+		return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+	}
+	return nil
 }
 
 // awaitMembersGone waits until every member has exited (its pid is gone or

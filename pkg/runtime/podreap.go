@@ -160,6 +160,13 @@ type PodReapRecord struct {
 	// the record only once none is. Absent from every record written before the
 	// field existed, which decodes as none.
 	Survivors []ReapSurvivor `json:"survivors,omitempty"`
+	// Unswept is set when the startup sweep for the pod's descendants could not
+	// read the process table, so a process of the pod may run that no record
+	// names. A create of the pod id sweeps again before anything else
+	// (sweepUnsweptPod), which clears it, and no container start prunes the
+	// record while it is set (podReapEntryDone). Absent from every record
+	// written before the field existed, which decodes as not set.
+	Unswept bool `json:"unswept,omitempty"`
 }
 
 // ReapSurvivor is one process of a container's tree that outlived the sweep at
@@ -426,7 +433,8 @@ func (r *Runtime) prunePodReapRecordsLocked(d *os.File, podID, name string) (roo
 // process group is seen empty, the test the startup reap drops a record on
 // (startupPodReapDecision), and whose survivors are all shown gone. Every doubt
 // answers false: a group that cannot be inspected, a record that cannot be read
-// or disagrees with its place, an unknown entry.
+// or disagrees with its place, one whose pod is still to be swept
+// (PodReapRecord.Unswept), an unknown entry.
 //
 // A survivor is shown gone when its pid now reports another start. A probe that
 // fails does not show it: it fails for a process that is gone and for one that
@@ -444,7 +452,7 @@ func (r *Runtime) podReapEntryDone(d *os.File, e fs.DirEntry, podID string, tabl
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return false
 	}
-	if err := checkPodReapRecordIdentity(rec, podID, name); err != nil {
+	if err := checkPodReapRecordIdentity(rec, podID, name); err != nil || rec.Unswept {
 		return false
 	}
 	if members, ok := r.procGroup(rec.Pgid); !ok || len(members) > 0 {
@@ -729,6 +737,13 @@ type keptSurvivors struct {
 // the pod reaped at the next start. The record is normally there already, so
 // this seldom adds an entry.
 func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderStart int64, survivors []ReapSurvivor) error {
+	return r.updatePodProcRecord(podID, container, pgid, leaderStart, func(rec *podProcRecord) { rec.Survivors = survivors })
+}
+
+// updatePodProcRecord is retainPodProcRecord for any change: edit is applied to
+// the record on disk, or to a minimal one when there is none, and the result is
+// written in its place. A write that fails leaves the file as it was.
+func (r *Runtime) updatePodProcRecord(podID, container string, pgid int, leaderStart int64, edit func(*podProcRecord)) error {
 	dir, err := r.podReapDir(podID)
 	if err != nil {
 		return err
@@ -750,7 +765,7 @@ func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderS
 	if rec.StartUnixNano == 0 {
 		rec.StartUnixNano = leaderStart
 	}
-	rec.Survivors = survivors
+	edit(&rec)
 	return r.writePodProcRecord(rec)
 }
 
@@ -1555,6 +1570,10 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 
 	records, pinned := r.reapRecordedSurvivors(store.records)
 	kill, drop, keepWarn := startupPodReapDecision(records, owned, r.procGroup)
+	// done are the records whose group needs nothing more. Their files stay
+	// until the descendant sweeps below have ended: until then they are all that
+	// names their pod to the next start, should this one die or a write fail.
+	var done []podProcRecord
 	for _, rec := range kill {
 		if !r.mayReapGroup(rec.Pgid) {
 			r.log.Warn("startup pod reap: refusing to signal a recorded process group that is out of range or the daemon's own (record kept)",
@@ -1586,7 +1605,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 			continue
 		}
 		if !pinned[keyOf(rec)] {
-			r.removePodProcRecord(rec.PodID, rec.Pgid)
+			done = append(done, rec)
 		}
 	}
 	for _, rec := range keepWarn {
@@ -1597,7 +1616,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 				r.log.Warn("startup pod reap: dropping a record whose process group is not the pod's (nothing signalled)",
 					"pod", rec.PodID, "container", rec.Container, "pgid", rec.Pgid,
 					"reason", notPodsReason, "members", loggedMembers(members), "memberCount", len(members))
-				r.removePodProcRecord(rec.PodID, rec.Pgid)
+				done = append(done, rec)
 			}
 			continue
 		}
@@ -1611,7 +1630,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	}
 	for _, rec := range drop {
 		if !pinned[keyOf(rec)] {
-			r.removePodProcRecord(rec.PodID, rec.Pgid)
+			done = append(done, rec)
 		}
 	}
 	// The previous run's pods that nothing re-attached may have left processes
@@ -1625,11 +1644,12 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	// leaves alive is recorded by exact instance for the next start.
 	//
 	// A sweep that could not read the process table keeps a record too, even
-	// with no survivor to name: the loops above may have dropped the pod's
-	// records, and a pod no record names is not swept again. Such a record does
-	// not refuse a create of the pod id once its group is empty
-	// (recordedGroupAlive), and the next container start of the pod then prunes
-	// it (podReapEntryDone).
+	// with no survivor to name: a pod no record names is not swept again. The
+	// kept record is taken out of done whether or not its rewrite worked, so a
+	// failed write leaves the old one. Such a record is marked
+	// (PodReapRecord.Unswept), and a create of the pod id in this run sweeps
+	// again before it touches anything (sweepUnsweptPod).
+	kept := make(map[recordKey]bool)
 	for _, podID := range sweepIDs {
 		swept := r.sweepPodDescendants(context.Background(), podID,
 			podSweep{bornBefore: r.startedAtNano, bornBeforeMono: r.startedAtMono})
@@ -1647,7 +1667,13 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 			}
 			continue
 		}
-		r.recordStartupSurvivors(records[i], swept.survivors)
+		kept[keyOf(records[i])] = true
+		r.recordStartupSurvivors(records[i], swept)
+	}
+	for _, rec := range done {
+		if !kept[keyOf(rec)] {
+			r.removePodProcRecord(rec.PodID, rec.Pgid)
+		}
 	}
 	for _, f := range store.quarantine {
 		r.log.Warn("removing malformed reap record", "path", f)
