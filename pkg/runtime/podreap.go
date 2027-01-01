@@ -191,6 +191,22 @@ func (r *Runtime) unsweptRemembered(podID string) bool {
 	return r.unsweptPods[podID]
 }
 
+// podUnswept reports whether podID is still to be swept for its descendants: it
+// is remembered so, or a reap record of it is marked (PodReapRecord.Unswept).
+// Records that cannot be read say nothing here; they hold the pod by being
+// there.
+func (r *Runtime) podUnswept(podID string) bool {
+	if r.unsweptRemembered(podID) {
+		return true
+	}
+	dir, err := r.podReapDir(podID)
+	if err != nil {
+		return false
+	}
+	records, err := r.readPodReapRecordsIn(podID, dir)
+	return err == nil && slices.ContainsFunc(records, func(rec podProcRecord) bool { return rec.Unswept })
+}
+
 // ReapSurvivor is one process of a container's tree that outlived the sweep at
 // the container's exit, named by its exact instance: a reader signals it only
 // while its pid reports exactly StartUnixNano. Sid is the session it was in,

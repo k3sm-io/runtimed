@@ -1390,6 +1390,76 @@ func TestCreateAfterAFailedMarkWriteSweepsAgain(t *testing.T) {
 	}
 }
 
+// TestDeleteOfAnUnsweptPodSaysSo: a delete of a pod that was not re-attached,
+// whose last sweep could not read the process table, does not answer plain
+// success. It says that the pod's processes may still run, logs one warning with
+// the pod id, and keeps the pod dir and the record the next start sweeps by.
+func TestDeleteOfAnUnsweptPodSaysSo(t *testing.T) {
+	const (
+		podID  = "pod-undeleted"
+		doubt  = "the pod was deleted, but its processes could not be looked for and may still be running"
+		record = "4242.json"
+	)
+	for _, tc := range []struct {
+		name string
+		// record: the pod has a reap record, marked when marked is set.
+		record, marked bool
+		// remembered: only the daemon's memory says that the pod is unswept.
+		remembered bool
+		wantMsg    string
+		wantDir    bool
+	}{
+		{name: "a marked record", record: true, marked: true, wantMsg: doubt, wantDir: true},
+		{name: "a record whose mark could not be written", record: true, remembered: true, wantMsg: doubt, wantDir: true},
+		{name: "remembered with no record", remembered: true, wantMsg: doubt, wantDir: true},
+		{name: "an ordinary record", record: true, wantDir: true},
+		{name: "nothing is known of the pod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, _, logs := sweepRigLogged(t, podID, newMixHost(), podMix)
+			// Before the reap runs, every pod is held without a doubt.
+			if err := rt.ReapOrphanedPods(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.record {
+				if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1, Unswept: tc.marked}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.remembered {
+				rt.rememberUnswept(podID)
+			}
+
+			// A repeated delete knows no more than the first.
+			for range 2 {
+				assertDeleteReply(t, rt, podID, tc.wantMsg)
+			}
+
+			warned := 0
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "level=WARN") && strings.Contains(line, "pod="+podID) && strings.Contains(line, errPodUnswept.Error()) {
+					warned++
+				}
+			}
+			wantWarned := 0
+			if tc.wantMsg != "" {
+				wantWarned = 2 // one for each delete
+			}
+			if warned != wantWarned {
+				t.Errorf("%d warnings name the pod and the doubt, want %d:\n%s", warned, wantWarned, logs.String())
+			}
+			if _, ok := rt.podIdentityFor(podID); ok != tc.wantDir {
+				t.Errorf("pod dir kept = %v, want %v", ok, tc.wantDir)
+			}
+			if tc.record {
+				if got := reapEntryNames(t, rt, podID); !slices.Equal(got, []string{record}) {
+					t.Errorf("reap records = %v, want %s kept", got, record)
+				}
+			}
+		})
+	}
+}
+
 // TestContainerStartKeepsAnUnsweptRecord: the prune before a container start
 // takes the record of an empty group, but not one whose pod is still to be
 // swept, so a later step of that start that fails has not lost it.

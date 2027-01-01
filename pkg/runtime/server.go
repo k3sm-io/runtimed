@@ -174,21 +174,29 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 // TWO-PHASE: the MAIN containers are stopped first (concurrently, as
 // before), then any native sidecars in REVERSE start order with whatever REMAINS
 // of the one pod-level grace budget (see resolveGrace / stopSidecars).
-// Idempotent: deleting an unknown pod succeeds. A delete of a pod whose teardown
-// another DeletePod is still running waits for that teardown and returns its
-// result, or the request's ctx error if ctx ends first: never a success the
-// teardown has not earned yet. Its own grace period is not applied.
+// Idempotent: deleting an unknown pod succeeds, unless the last sweep for its
+// processes could not look (podUnswept), which is answered as below. A delete of
+// a pod whose teardown another DeletePod is still running waits for that
+// teardown and returns its result, or the request's ctx error if ctx ends first:
+// never a success the teardown has not earned yet. Its own grace period is not
+// applied.
 //
 // A teardown that finished while something of the pod may still run answers
 // with a nil gRPC error and a response whose Error is set
 // (deletedWithSurvivors). It is the only structured error a DeletePodResponse
 // carries. The pod is forgotten all the same, so a later delete of the id is
-// the unknown-pod success and says nothing about those processes.
+// the unknown-pod success and says nothing about those processes. A pod this
+// daemon does not hold and could not sweep gets the same answer, on every delete
+// until a sweep has had its answer.
 func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
 	// Never let a reclaim request enter the normal live-pod teardown.
 	if token, ok := strings.CutPrefix(req.GetPodId(), files.ReclaimPrefix); ok {
 		uid, _, _ := strings.Cut(token, ":")
-		if uid == "" || ctx.Err() != nil || !r.tryRemoveUntrackedPodDir(ctx, uid, req.GetPodId()) {
+		removed := false
+		if uid != "" && ctx.Err() == nil {
+			removed, _ = r.tryRemoveUntrackedPodDir(ctx, uid, req.GetPodId())
+		}
+		if !removed {
 			return nil, status.Error(codes.FailedPrecondition, "pod directory not reclaimed")
 		}
 		return &runtimev1.DeletePodResponse{}, nil
@@ -213,7 +221,12 @@ func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest
 		// after a restart) may still have an artifact hold; its delete ends it.
 		r.releaseArtifactHolds(context.WithoutCancel(ctx), podID, 0)
 		// It may still have its dir too, which nothing else would ever remove.
-		r.tryRemoveUntrackedPodDir(context.WithoutCancel(ctx), podID, "")
+		// The dir and the reap records of a pod whose last sweep could not look
+		// stay, for the next daemon start to sweep it, and the caller is told, as
+		// it is when a teardown's own sweep cannot look.
+		if _, doubt := r.tryRemoveUntrackedPodDir(context.WithoutCancel(ctx), podID, ""); errors.Is(doubt, errPodUnswept) {
+			return deletedWithSurvivors("the pod was deleted, but its processes could not be looked for and may still be running"), nil
+		}
 		return &runtimev1.DeletePodResponse{}, nil
 	}
 

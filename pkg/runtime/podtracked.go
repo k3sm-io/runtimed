@@ -82,9 +82,14 @@ func (r *Runtime) podUntracked(id image.PodID) bool {
 // cannot be read for the pod.
 var errPodReapStoreUnreadable = errors.New("the pod reap store cannot be read")
 
+// errPodUnswept is podTracking's doubt when the last sweep for the pod's
+// processes could not look (podUnswept).
+var errPodUnswept = errors.New("the process table could not be read when the pod's processes were last looked for, so one may still run")
+
 // podTracking is podUntracked with the doubt behind a false, if any: an error
 // when it answered false because a store could not be read or parsed (the pod
-// reap store, or the vm reap store through ProbeUnadoptedHelper), and nil when
+// reap store, or the vm reap store through ProbeUnadoptedHelper) or because the
+// pod is still to be swept for processes (errPodUnswept), and nil when
 // something provably holds the pod or the startup reap has not run. A caller
 // that skips a cleanup on a doubt says so; one held pod is not news.
 func (r *Runtime) podTracking(id image.PodID) (untracked bool, doubt error) {
@@ -100,6 +105,9 @@ func (r *Runtime) podTracking(id image.PodID) (untracked bool, doubt error) {
 	has, ok := r.podHasReapRecord(podID)
 	if !ok {
 		return false, errPodReapStoreUnreadable
+	}
+	if r.podUnswept(podID) {
+		return false, errPodUnswept
 	}
 	if has {
 		return false, nil
