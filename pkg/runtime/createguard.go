@@ -87,11 +87,15 @@ func (e *podCreateInFlightError) GRPCStatus() *status.Status {
 //
 // A create for the same id writes into the pod's rootfs, which those processes
 // may still use, and a create that fails removes the pod dir under them, so it
-// is refused instead. Nothing is torn down and nothing is signalled. Nothing
-// here retries either: the check runs once per CreatePod, so a refused pod is
-// created only when the caller calls CreatePod again after the group and its
-// recorded survivors are gone (or the record is removed, see
-// docs/runbook-leaked-process-groups.md).
+// is refused instead. Nothing is torn down and nothing is signalled, except by
+// the repeated sweep below. Nothing here retries either: the check runs once per
+// CreatePod, so a refused pod is created only when the caller calls CreatePod
+// again after the group and its recorded survivors are gone (or the record is
+// removed, see docs/runbook-leaked-process-groups.md).
+//
+// A pod id whose startup sweep for descendants could not read the process table
+// is swept again first, which kills what it finds. The create is refused with
+// this error when the table still cannot be read (sweepUnsweptPod).
 //
 // FAIL CLOSED per pod id: a record directory for this id that exists but
 // cannot be read or holds anything the daemon does not write there
@@ -140,15 +144,9 @@ type liveRecordedGroup struct {
 // It must run before createPod: a createPod failure removes the pod dir, which
 // would delete the rootfs the live group uses.
 func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
-	dir, err := r.podReapDir(podID)
+	records, dir, err := r.podReapRecordsForCreate(podID)
 	if err != nil {
-		return fmt.Errorf("create pod %s: reap record dir: %w", podID, err)
-	}
-	records, err := r.readPodReapRecordsIn(podID, dir)
-	if err != nil {
-		r.log.Warn("not creating a pod whose process-group records cannot be read: a recorded group may still be alive",
-			"pod", podID, "recordDir", dir, "err", err)
-		return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+		return err
 	}
 	if len(records) == 0 {
 		return nil
@@ -174,6 +172,24 @@ func (r *Runtime) refuseBesideLiveNativeGroup(podID string) error {
 			"reason", notPodsReason, "members", loggedMembers(g.notPods), "memberCount", len(g.notPods), "recordDir", dir)
 	}
 	return nil
+}
+
+// podReapRecordsForCreate returns podID's reap records and their directory, or
+// the error that refuses the create: ErrPodGroupStillAlive (wrapped) for records
+// that cannot be read, which it logs, and the plain error for an id that is not
+// a legal pod id.
+func (r *Runtime) podReapRecordsForCreate(podID string) (records []podProcRecord, dir string, err error) {
+	dir, err = r.podReapDir(podID)
+	if err != nil {
+		return nil, "", fmt.Errorf("create pod %s: reap record dir: %w", podID, err)
+	}
+	records, err = r.readPodReapRecordsIn(podID, dir)
+	if err != nil {
+		r.log.Warn("not creating a pod whose process-group records cannot be read: a recorded group may still be alive",
+			"pod", podID, "recordDir", dir, "err", err)
+		return nil, "", fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+	}
+	return records, dir, nil
 }
 
 // oldClaimLayoutError is CreatePod's refusal of a pod whose kept rootfs holds

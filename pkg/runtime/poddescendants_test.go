@@ -33,6 +33,8 @@ import (
 
 	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
+
+	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
 // policyAnswer is a fake process's Seatbelt policy: whether it is sandboxed,
@@ -851,7 +853,7 @@ func TestSweepSurvivorsAreRecordedForTheNextStart(t *testing.T) {
 			rt, _ := sweepRig(t, podID, h, podMix)
 			rec := podProcRecord{PodID: podID, Container: "main", Pgid: 4242}
 			res := rt.sweepPodDescendants(context.Background(), podID, podSweep{})
-			rt.recordStartupSurvivors(rec, res.survivors)
+			rt.recordStartupSurvivors(rec, res)
 			recs := recorded(t, rt)
 			if len(recs) != 1 || recs[0].Pgid != 4242 || !slices.Equal(recs[0].Survivors, want) {
 				t.Fatalf("records after the startup sweep = %+v, want one naming %+v", recs, want)
@@ -888,7 +890,7 @@ func TestSweepSurvivorsAreRecordedForTheNextStart(t *testing.T) {
 		rt.procSession = func(pid int) (int, bool) { return pid, pid == os.Getpid() }
 		// The recorded group itself is gone.
 		rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
-		rt.recordStartupSurvivors(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1}, []podMember{{pid: 101, start: 11}})
+		rt.recordStartupSurvivors(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1}, podSweepResult{survivors: []podMember{{pid: 101, start: 11}}})
 		recs := recorded(t, rt)
 		if len(recs) != 1 || !slices.Equal(recs[0].Survivors, []ReapSurvivor{{Pid: 101, StartUnixNano: 11}}) {
 			t.Fatalf("records = %+v, want one naming pid 101 with no session", recs)
@@ -1008,8 +1010,9 @@ func TestStartupReapSaysWhenSurvivorsCannotBeRecorded(t *testing.T) {
 
 // TestStartupSweepThatCouldNotLookIsRepeated: a pod whose startup sweep could
 // not read the process table keeps a record, though its recorded group is gone,
-// so the next start sweeps it again and then drops the record. The kept record
-// does not refuse a create of the pod id.
+// so the next start sweeps it again and then drops the record. The create guard
+// alone does not refuse the pod id over the kept record: CreatePod sweeps again
+// before it asks (TestCreateOverAnUnreadRecordSweepsAgain).
 func TestStartupSweepThatCouldNotLookIsRepeated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const podID = "pod-again"
@@ -1165,6 +1168,132 @@ func TestStartupReapKeepsOldRecordsUntilTheSweepEnds(t *testing.T) {
 					t.Errorf("the kept record = %+v, want the fields of %+v", got, rec)
 				}
 			})
+		})
+	}
+}
+
+// TestCreateOverAnUnreadRecordSweepsAgain: a create of a pod id whose startup
+// sweep could not read the process table sweeps again before it touches the pod.
+// It is refused while the table still cannot be read, and when a process
+// outlives the second sweep; otherwise the pod's old processes are gone before
+// the new pod exists.
+func TestCreateOverAnUnreadRecordSweepsAgain(t *testing.T) {
+	const podID = "pod-recreate"
+	for _, tc := range []struct {
+		name string
+		// readable: the process table can be read at the create.
+		readable bool
+		immortal bool
+		wantErr  bool
+		// wantAlive are the pod's old processes left after the create.
+		wantAlive []int
+		// wantMark: the record still says that the pod is to be swept.
+		wantMark      bool
+		wantSurvivors []ReapSurvivor
+	}{
+		{name: "the table still cannot be read", wantErr: true, wantAlive: []int{100, 101}, wantMark: true},
+		{name: "the table can be read", readable: true},
+		{name: "a process outlives the second sweep", readable: true, immortal: true, wantErr: true, wantAlive: []int{101},
+			wantSurvivors: []ReapSurvivor{{Pid: 101, StartUnixNano: 11, Sid: 101}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMixHost()
+			h.immortal = map[int]bool{101: tc.immortal}
+			rt, _, logs := sweepRigLogged(t, podID, h, podMix)
+			readable := false
+			rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+				if !readable {
+					return nil, false
+				}
+				return h.table()
+			}
+			rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
+			if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.ReapOrphanedPods(); err != nil {
+				t.Fatal(err)
+			}
+			if s := h.signals(); len(s) != 0 {
+				t.Fatalf("signals %v sent by a startup sweep that could not look", s)
+			}
+
+			readable = tc.readable
+			ctx := context.Background()
+			if tc.immortal {
+				// The sweep waits between its passes for as long as a process
+				// lives. An ended context makes that wait return at once.
+				ended, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = ended
+			}
+			resp, err := rt.CreatePod(ctx, &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
+
+			if got := alive(h, 100, 101); !slices.Equal(got, tc.wantAlive) {
+				t.Errorf("the pod's old processes alive after the create = %v, want %v", got, tc.wantAlive)
+			}
+			if got := alive(h, 200, 300, 400, 500); !slices.Equal(got, []int{200, 300, 400, 500}) {
+				t.Errorf("other processes alive after the create = %v, want all of them", got)
+			}
+			if !tc.wantErr {
+				assertCreated(t, resp, err)
+				if names := reapEntryNames(t, rt, podID); slices.Contains(names, "4242.json") {
+					t.Errorf("reap records = %v, want the old group's pruned once the sweep had its answer", names)
+				}
+				return
+			}
+			if !errors.Is(err, ErrPodGroupStillAlive) {
+				t.Fatalf("CreatePod = (%v, %v), want ErrPodGroupStillAlive", resp, err)
+			}
+			// Nothing but the pod id and the fixed text: a pod's owner reads it.
+			if want := "create pod " + podID + ": " + ErrPodGroupStillAlive.Error(); err.Error() != want {
+				t.Errorf("refusal = %q, want exactly %q", err, want)
+			}
+			if _, ok := rt.lookupPod(podID); ok {
+				t.Error("the refused pod was registered")
+			}
+			if _, ok := rt.podIdentityFor(podID); !ok {
+				t.Error("the refused create removed the pod dir that identifies the pod's processes")
+			}
+			recs, _, err := rt.listPodProcRecords()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(recs) != 1 || recs[0].Pgid != 4242 || recs[0].StartUnixNano != 1 {
+				t.Fatalf("records after the refusal = %+v, want the pod's one\n%s", recs, logs.String())
+			}
+			if recs[0].Unswept != tc.wantMark || !slices.Equal(recs[0].Survivors, tc.wantSurvivors) {
+				t.Errorf("record = %+v, want unswept %v and survivors %+v", recs[0], tc.wantMark, tc.wantSurvivors)
+			}
+		})
+	}
+}
+
+// TestContainerStartKeepsAnUnsweptRecord: the prune before a container start
+// takes the record of an empty group, but not one whose pod is still to be
+// swept, so a later step of that start that fails has not lost it.
+func TestContainerStartKeepsAnUnsweptRecord(t *testing.T) {
+	const podID = "pod-prune"
+	for _, tc := range []struct {
+		name    string
+		unswept bool
+		want    []string
+	}{
+		{"swept", false, []string{}},
+		{"unswept", true, []string{"4242.json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, _ := sweepRig(t, podID, newMixHost(), podMix)
+			rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
+			if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1, Unswept: tc.unswept}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.checkPodReapRoom(podID, "main"); err != nil {
+				t.Fatal(err)
+			}
+			if got := reapEntryNames(t, rt, podID); !slices.Equal(got, tc.want) {
+				t.Errorf("reap records after the prune = %v, want %v", got, tc.want)
+			}
 		})
 	}
 }

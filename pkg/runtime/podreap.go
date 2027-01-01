@@ -160,6 +160,13 @@ type PodReapRecord struct {
 	// the record only once none is. Absent from every record written before the
 	// field existed, which decodes as none.
 	Survivors []ReapSurvivor `json:"survivors,omitempty"`
+	// Unswept is set when the startup sweep for the pod's descendants could not
+	// read the process table, so a process of the pod may run that no record
+	// names. A create of the pod id sweeps again before anything else
+	// (sweepUnsweptPod), which clears it, and no container start prunes the
+	// record while it is set (podReapEntryDone). Absent from every record
+	// written before the field existed, which decodes as not set.
+	Unswept bool `json:"unswept,omitempty"`
 }
 
 // ReapSurvivor is one process of a container's tree that outlived the sweep at
@@ -426,7 +433,8 @@ func (r *Runtime) prunePodReapRecordsLocked(d *os.File, podID, name string) (roo
 // process group is seen empty, the test the startup reap drops a record on
 // (startupPodReapDecision), and whose survivors are all shown gone. Every doubt
 // answers false: a group that cannot be inspected, a record that cannot be read
-// or disagrees with its place, an unknown entry.
+// or disagrees with its place, one whose pod is still to be swept
+// (PodReapRecord.Unswept), an unknown entry.
 //
 // A survivor is shown gone when its pid now reports another start. A probe that
 // fails does not show it: it fails for a process that is gone and for one that
@@ -444,7 +452,7 @@ func (r *Runtime) podReapEntryDone(d *os.File, e fs.DirEntry, podID string, tabl
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return false
 	}
-	if err := checkPodReapRecordIdentity(rec, podID, name); err != nil {
+	if err := checkPodReapRecordIdentity(rec, podID, name); err != nil || rec.Unswept {
 		return false
 	}
 	if members, ok := r.procGroup(rec.Pgid); !ok || len(members) > 0 {
@@ -729,6 +737,13 @@ type keptSurvivors struct {
 // the pod reaped at the next start. The record is normally there already, so
 // this seldom adds an entry.
 func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderStart int64, survivors []ReapSurvivor) error {
+	return r.updatePodProcRecord(podID, container, pgid, leaderStart, func(rec *podProcRecord) { rec.Survivors = survivors })
+}
+
+// updatePodProcRecord is retainPodProcRecord for any change: edit is applied to
+// the record on disk, or to a minimal one when there is none, and the result is
+// written in its place. A write that fails leaves the file as it was.
+func (r *Runtime) updatePodProcRecord(podID, container string, pgid int, leaderStart int64, edit func(*podProcRecord)) error {
 	dir, err := r.podReapDir(podID)
 	if err != nil {
 		return err
@@ -750,7 +765,7 @@ func (r *Runtime) retainPodProcRecord(podID, container string, pgid int, leaderS
 	if rec.StartUnixNano == 0 {
 		rec.StartUnixNano = leaderStart
 	}
-	rec.Survivors = survivors
+	edit(&rec)
 	return r.writePodProcRecord(rec)
 }
 
@@ -1631,9 +1646,9 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	// A sweep that could not read the process table keeps a record too, even
 	// with no survivor to name: a pod no record names is not swept again. The
 	// kept record is taken out of done whether or not its rewrite worked, so a
-	// failed write leaves the old one. Such a record does not refuse a create of
-	// the pod id once its group is empty (recordedGroupAlive), and the next
-	// container start of the pod then prunes it (podReapEntryDone).
+	// failed write leaves the old one. Such a record is marked
+	// (PodReapRecord.Unswept), and a create of the pod id in this run sweeps
+	// again before it touches anything (sweepUnsweptPod).
 	kept := make(map[recordKey]bool)
 	for _, podID := range sweepIDs {
 		swept := r.sweepPodDescendants(context.Background(), podID,
@@ -1653,7 +1668,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 			continue
 		}
 		kept[keyOf(records[i])] = true
-		r.recordStartupSurvivors(records[i], swept.survivors)
+		r.recordStartupSurvivors(records[i], swept)
 	}
 	for _, rec := range done {
 		if !kept[keyOf(rec)] {

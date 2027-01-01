@@ -99,6 +99,11 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 	if err := r.refuseBesideUnadoptedHelper(box); err != nil {
 		return nil, err
 	}
+	// A pod id whose startup sweep could not look is swept first, while its dir
+	// still identifies its processes and before the guard below judges them.
+	if err := r.sweepUnsweptPod(ctx, box.GetPodId()); err != nil {
+		return nil, err
+	}
 	// The native counterpart: a recorded process group of this id that no
 	// registered pod owns may still use the rootfs createPod writes into.
 	// Refused here, as an RPC error, because a create failure below removes the
