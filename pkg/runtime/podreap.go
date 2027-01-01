@@ -161,8 +161,9 @@ type PodReapRecord struct {
 	// field existed, which decodes as none.
 	Survivors []ReapSurvivor `json:"survivors,omitempty"`
 	// Unswept is set when a sweep for the pod's descendants, the startup reap's
-	// or a refused create's, could not read the process table, so a process of
-	// the pod may run that no record names. A create of the pod id sweeps again
+	// or a refused create's, could not look (the process table could not be read
+	// or the policy probe was blind), so a process of the pod may run that no
+	// record names. A create of the pod id sweeps again
 	// before anything else (sweepUnsweptPod), which clears it. So does a delete
 	// of a pod the daemon does not hold (settleUnswept), which removes the record
 	// once nothing is left. No container start prunes the record while the mark
@@ -1604,6 +1605,11 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 		// worse than a leaked orphan. ALERT and skip the reap; Serve continues.
 		r.log.Error("startup pod reap skipped: reap store root unreadable, orphaned pods may leak (reaping is best-effort, not a scheduling precondition)",
 			"root", r.podReapRoot(), "err", err)
+		// Attaches stay open and no cleanup that needs the reap runs, but a
+		// delete must not read the missing reap as "nothing is left".
+		r.mu.Lock()
+		r.podReapSkipped = true
+		r.mu.Unlock()
 		return nil
 	}
 	r.mu.Lock()
@@ -1698,7 +1704,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	// a clock step between the two would misplace a process. What the sweep
 	// leaves alive is recorded by exact instance for the next start.
 	//
-	// A sweep that could not read the process table keeps a record too, even
+	// A sweep that could not look (inDoubt) keeps a record too, even
 	// with no survivor to name: a pod no record names is not swept again. The
 	// kept record is taken out of done whether or not its rewrite worked, so a
 	// failed write leaves the old one. Such a record is marked
@@ -1708,7 +1714,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	for _, podID := range sweepIDs {
 		swept := r.sweepPodDescendants(context.Background(), podID,
 			podSweep{bornBefore: r.startedAtNano, bornBeforeMono: r.startedAtMono})
-		if len(swept.survivors) == 0 && !swept.unread {
+		if len(swept.survivors) == 0 && !swept.inDoubt() {
 			continue
 		}
 		i := slices.IndexFunc(records, func(rec podProcRecord) bool { return rec.PodID == podID })
@@ -1720,7 +1726,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 				r.log.Warn("processes of a pod survived the startup sweep and are not recorded: the pod has no usable reap record",
 					"pod", podID, "count", len(swept.survivors))
 			}
-			if swept.unread {
+			if swept.inDoubt() {
 				r.rememberUnswept(podID) // no record to mark
 			}
 			continue

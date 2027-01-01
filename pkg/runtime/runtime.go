@@ -666,6 +666,10 @@ type Runtime struct {
 	// under the same lock and refuses once it is set: an attach that lost that
 	// race would install a pod whose process group the reap is about to kill.
 	podReapStarted bool
+	// podReapSkipped is set, under mu, when the startup pod reap ended before
+	// that because the reap store root could not be read. It stays set for the
+	// run: what an earlier run left was never looked for (podTracking).
+	podReapSkipped bool
 	// vmSweepDeferred and vmSweepDeferReason are set, under mu, by DeferVMSweep:
 	// the startup reap then leaves vm host helpers running.
 	vmSweepDeferred    bool
