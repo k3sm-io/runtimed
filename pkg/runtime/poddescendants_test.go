@@ -652,6 +652,35 @@ func TestPodProbeStatsBlind(t *testing.T) {
 	}
 }
 
+// TestPodProbeStatsBroken: a probe that failed for some processes is blind and not
+// broken; one that answered for none, or the same for all, is both.
+func TestPodProbeStatsBroken(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		st   podProbeStats
+		want bool
+	}{
+		{"an empty table", podProbeStats{}, false},
+		{"a healthy host", podProbeStats{examined: 400, sandboxed: 120}, false},
+		{"one query failed", podProbeStats{examined: 400, sandboxed: 120, failed: 1}, false},
+		{"all but one query failed", podProbeStats{examined: 400, sandboxed: 1, failed: 399}, false},
+		{"every query failed", podProbeStats{examined: 400, failed: 400}, true},
+		{"nothing answers as sandboxed", podProbeStats{examined: podProbeBlindFloor}, true},
+		{"everything answers as sandboxed", podProbeStats{examined: podProbeBlindFloor, sandboxed: podProbeBlindFloor}, true},
+		{"too few processes to judge", podProbeStats{examined: podProbeBlindFloor - 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			why := tc.st.broken()
+			if got := why != ""; got != tc.want {
+				t.Errorf("broken() = %q, want a reason: %v", why, tc.want)
+			}
+			if why != "" && tc.st.blind() != why {
+				t.Errorf("blind() = %q, want the reason broken() gives, %q", tc.st.blind(), why)
+			}
+		})
+	}
+}
+
 // TestSweepReportsABlindProbe: the sweep itself warns when the probe went
 // dark, and stays quiet (one Debug line with the counts) when it did not.
 func TestSweepReportsABlindProbe(t *testing.T) {
@@ -1724,20 +1753,23 @@ func TestDeleteThatCouldNotLookKeepsTheDoubt(t *testing.T) {
 	}
 }
 
-// TestBlindProbeIsDoubtInEveryCaller: a sweep whose policy probe was blind, for
-// every process or for one that runs, may have missed a process of the pod. A
+// TestBlindProbeIsDoubtInEveryCaller: a sweep whose policy probe gave no usable
+// answer for the whole table may have missed a process of the pod. A
 // delete of a pod the daemon holds then says so and keeps a record, the startup
 // reap keeps the pod marked or remembered, a create over a marked pod is refused
-// with the mark kept, and a create that failed keeps the pod dir. With a probe
-// that answers for every process, each of them goes on as if nothing was left.
+// with the mark kept, and a create that failed keeps the pod dir. A probe that
+// fails for one process only is logged and changes nothing for them, as one that
+// answers for every process (podSweepResult.inDoubt says why).
 // TestDeleteThatCouldNotLookKeepsTheDoubt covers a delete of a pod that the
-// daemon does not hold.
+// daemon does not hold, which is stricter.
 func TestBlindProbeIsDoubtInEveryCaller(t *testing.T) {
 	const (
 		podID   = "pod-blind"
 		pgid    = 4242
 		first   = 3001 // liveGroups' first spawn
 		oneLeft = "the pod was deleted, but 1 of its processes may still be running"
+		// A pod's owner reads it, so it names no cause, path or pid.
+		refusal = "create pod pod-blind: runtime: the pod's earlier processes could not be looked for, so one may still be alive"
 	)
 	type rig struct {
 		rt     *Runtime
@@ -1842,8 +1874,8 @@ func TestBlindProbeIsDoubtInEveryCaller(t *testing.T) {
 			if !errors.Is(err, ErrPodNotSwept) {
 				t.Fatalf("CreatePod = (%v, %v), want ErrPodNotSwept", resp, err)
 			}
-			if want := "create pod " + podID + ": " + ErrPodNotSwept.Error(); err.Error() != want {
-				t.Errorf("refusal = %q, want exactly %q", err, want)
+			if err.Error() != refusal {
+				t.Errorf("refusal = %q, want exactly %q", err, refusal)
 			}
 			if got := r.g.spawned(); got != 0 {
 				t.Errorf("%d groups spawned by a refused create, want none", got)
@@ -1877,16 +1909,28 @@ func TestBlindProbeIsDoubtInEveryCaller(t *testing.T) {
 		name string
 		// fails are the processes whose policy queries fail.
 		fails []int
+		// same, when set, is the answer for every process of a host with more
+		// than podProbeBlindFloor of them.
+		same  *policyAnswer
 		doubt bool
+		// wantLogged is what the blind warning says, "" for no warning.
+		wantLogged string
 	}{
-		{"every policy query fails", []int{100, 101, 200, 300, 400, 500}, true},
-		{"the policy query fails for one running process", []int{300}, true},
-		{"every process answers", nil, false},
+		{name: "every policy query fails", fails: []int{100, 101, 200, 300, 400, 500}, doubt: true, wantLogged: "every policy query failed"},
+		{name: "no process answers as sandboxed", same: &unsandboxed, doubt: true, wantLogged: "no process on the host answers as sandboxed"},
+		{name: "every process answers as sandboxed", same: &otherPodPolicy, doubt: true, wantLogged: "every process on the host answers as sandboxed"},
+		{name: "the policy query fails for one running process", fails: []int{300}, wantLogged: "failed=1"},
+		{name: "every process answers"},
 	} {
 		for _, caller := range callers {
 			t.Run(caller.name+"/"+probe.name, func(t *testing.T) {
-				g, h := newLiveGroups(t), newMixHost()
-				rt := newTestRuntime(t, Deps{
+				g, h, logs := newLiveGroups(t), newMixHost(), &lockedBuffer{}
+				if probe.same != nil {
+					for i := range podProbeBlindFloor {
+						h.procs[1000+i] = int64(1000 + i)
+					}
+				}
+				rt := newTestRuntimeCfg(t, Config{Logger: slog.New(slog.NewTextHandler(logs, nil))}, Deps{
 					Spawner:       g,
 					Waiter:        g,
 					SignalGroup:   g.signal,
@@ -1911,12 +1955,27 @@ func TestBlindProbeIsDoubtInEveryCaller(t *testing.T) {
 				for _, pid := range probe.fails {
 					delete(answers, pid)
 				}
+				if probe.same != nil {
+					for pid := range h.procs {
+						answers[pid] = *probe.same
+					}
+				}
 				caller.run(t, rig{
 					rt: rt, g: g, podDir: id.anchor, doubt: probe.doubt,
 					setProbe: func() { rt.policyProbe = fakeProbe(id, answers) },
 				})
 				if got := alive(h, 200, 300, 400, 500); len(got) != 4 {
 					t.Errorf("processes that are not the pod's left alive = %v, want all of them", got)
+				}
+				var warning string
+				for line := range strings.Lines(logs.String()) {
+					if strings.Contains(line, "pod descendant sweep is blind") {
+						warning = line
+						break
+					}
+				}
+				if probe.wantLogged == "" && warning != "" || !strings.Contains(warning, probe.wantLogged) {
+					t.Errorf("blind warning = %q, want one that says %q, or none for an empty one", warning, probe.wantLogged)
 				}
 			})
 		}

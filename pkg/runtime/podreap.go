@@ -162,7 +162,7 @@ type PodReapRecord struct {
 	Survivors []ReapSurvivor `json:"survivors,omitempty"`
 	// Unswept is set when a sweep for the pod's descendants, the startup reap's
 	// or a refused create's, could not look (the process table could not be read
-	// or the policy probe was blind), so a process of the pod may run that no
+	// or the policy probe gave no usable answer), so a process of the pod may run that no
 	// record names. A create of the pod id sweeps again
 	// before anything else (sweepUnsweptPod), which clears it. So does a delete
 	// of a pod the daemon does not hold (settleUnswept), which removes the record

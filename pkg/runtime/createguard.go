@@ -93,9 +93,10 @@ func (e *podCreateInFlightError) GRPCStatus() *status.Status {
 // again after the group and its recorded survivors are gone (or the record is
 // removed, see docs/runbook-leaked-process-groups.md).
 //
-// A pod id whose startup sweep for descendants could not read the process table
-// is swept again first, which kills what it finds (sweepUnsweptPod). When the
-// table still cannot be read, the create is refused with ErrPodNotSwept instead.
+// A pod id whose startup sweep for descendants could not look
+// (podSweepResult.inDoubt) is swept again first, which kills what it finds
+// (sweepUnsweptPod). When that sweep cannot look either, the create is refused
+// with ErrPodNotSwept instead.
 //
 // FAIL CLOSED per pod id: a record directory for this id that exists but
 // cannot be read or holds anything the daemon does not write there
@@ -117,8 +118,9 @@ func (e *podCreateInFlightError) GRPCStatus() *status.Status {
 var ErrPodGroupStillAlive = errors.New("runtime: a recorded process group of the pod is still alive")
 
 // ErrPodNotSwept is returned (wrapped) by CreatePod for a pod id whose old
-// processes could not be looked for: the process table could not be read when
-// the daemon last swept the pod, and still cannot. Nothing says that one is
+// processes could not be looked for when the daemon last swept the pod, and still
+// cannot: the process table could not be read, or the policy probe gave no usable
+// answer. The text names neither; the daemon log says which. Nothing says that one is
 // alive, and nothing says that none is, so the create is refused as it is for
 // ErrPodGroupStillAlive, and a later CreatePod looks again (sweepUnsweptPod).
 //
@@ -134,7 +136,7 @@ var ErrPodNotSwept error = podNotSweptError{}
 type podNotSweptError struct{}
 
 func (podNotSweptError) Error() string {
-	return "runtime: the process table could not be read, so an old process of the pod may still be alive"
+	return "runtime: the pod's earlier processes could not be looked for, so one may still be alive"
 }
 
 func (podNotSweptError) Unwrap() error { return ErrPodGroupStillAlive }

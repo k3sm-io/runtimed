@@ -185,10 +185,12 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 // with a nil gRPC error and a response whose Error is set
 // (deletedWithSurvivors). It is the only structured error a DeletePodResponse
 // carries. The pod is forgotten all the same, so a later delete of the id is
-// the unknown-pod success and says nothing about those processes. A pod this
-// daemon does not hold gets the same answer when its repeated sweep cannot look
-// either or leaves something alive, and when its reap records cannot be read;
-// the next delete tries again.
+// usually the unknown-pod success and says nothing about those processes. A pod
+// this daemon does not hold gets the same answer when its repeated sweep cannot
+// look either or leaves something alive, and when its reap records cannot be read;
+// the next delete tries again. When the startup reap was skipped because its store
+// could not be read (podReapSkipped), every delete of a pod this daemon does not
+// hold, a repeated one included, gets that answer until the daemon restarts.
 func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
 	// Never let a reclaim request enter the normal live-pod teardown.
 	if token, ok := strings.CutPrefix(req.GetPodId(), files.ReclaimPrefix); ok {
