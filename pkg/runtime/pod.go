@@ -1193,8 +1193,8 @@ func (r *Runtime) armMemorySampler(p *pod) {
 	// die with sampCtx.
 	kick := make(chan struct{}, 1)
 	go r.childReportPoller(sampCtx, p, kick)
-	sampler := supervisor.NewMemorySampler(r.footprinter, p.containerPIDs, limit, func(footprint uint64) {
-		r.oomKill(p, footprint)
+	sampler := supervisor.NewMemorySampler(r.footprinter, p.containerPIDs, limit, func(b supervisor.MemoryBreach) {
+		r.oomKill(p, b)
 	}, supervisor.WithTick(func() {
 		select {
 		case kick <- struct{}{}:
@@ -1637,7 +1637,11 @@ func vmVolumePlan(plan mount.SharePlan) sandbox.VMVolumePlan {
 // collects the exits and watchContainerExit records the OOMKilled termination
 // reason. Called from the sampler goroutine; it takes p.mu only to snapshot state
 // and signals outside the lock (the re-entrancy rule).
-func (r *Runtime) oomKill(p *pod, footprint uint64) {
+//
+// It logs one line per container it kills, with the limit and that container's
+// recent samples. Pids and samples go to this node log only, never into a pod's
+// status or events.
+func (r *Runtime) oomKill(p *pod, breach supervisor.MemoryBreach) {
 	// The kill-reason fork: a vm pod's OOMKilled comes from the guest
 	// agent's ContainerEvents stream and nowhere else — the kill happens in the
 	// guest kernel's cgroup, so a host rusage figure is not evidence of it, it
@@ -1649,7 +1653,7 @@ func (r *Runtime) oomKill(p *pod, footprint uint64) {
 	// groups a vm pod does not own.
 	if p.isVM() {
 		r.log.Error("refusing a host-sampler OOM kill for a vm pod: guest OOM is observable only via the agent's ContainerEvents",
-			"pod", p.box.GetPodId(), "footprint_bytes", footprint)
+			"pod", p.box.GetPodId(), "footprint_bytes", breach.FootprintBytes)
 		return
 	}
 	p.mu.Lock()
@@ -1659,7 +1663,7 @@ func (r *Runtime) oomKill(p *pod, footprint uint64) {
 	// container's group is a root SIGKILL aimed at an unrelated process group
 	// (see liveContainersLocked).
 	live := liveContainersLocked(p)
-	procs := make([]*supervisor.Process, 0, len(live))
+	targets := make([]memoryKillTarget, 0, len(live))
 	for _, cp := range live {
 		// A reaped leader whose exit is not recorded yet (its log tail is still
 		// draining) is skipped for the same reason. The sampler runs beside a pod
@@ -1667,13 +1671,12 @@ func (r *Runtime) oomKill(p *pod, footprint uint64) {
 		if procDone(cp.proc) {
 			continue
 		}
-		procs = append(procs, cp.proc)
+		targets = append(targets, memoryKillTarget{container: cp.name, proc: cp.proc, pid: cp.proc.ChildPID()})
 	}
 	p.mu.Unlock()
 
-	r.log.Warn("pod exceeded memory limit; OOMKilling",
-		"pod", p.box.GetPodId(), "footprint_bytes", footprint)
-	for _, proc := range procs {
+	for _, target := range targets {
+		proc := target.proc
 		if pid := proc.PID(); pid > 0 {
 			proc.NoteKill(syscall.SIGKILL)
 			if err := r.signalGroup(pid, killSignal); err != nil {
@@ -1681,7 +1684,54 @@ func (r *Runtime) oomKill(p *pod, footprint uint64) {
 			}
 		}
 	}
+	// Written after the signals, so that log writes do not widen the gap between
+	// the liveness check above and the kill.
+	r.logMemoryKill(p.box, targets, breach)
 }
+
+// memoryKillTarget is one container oomKill signals, captured before it does.
+type memoryKillTarget struct {
+	container string
+	proc      *supervisor.Process
+	// pid is the container's main process, the metered one (ChildPID).
+	pid int
+}
+
+// logMemoryKill writes the node log's account of a memory kill: one line per
+// container signalled, naming its main process (the metered one) and that
+// process's recent samples, oldest first. The samples are two
+// parallel lists because the daemon's text handler prints a list of structs
+// unreadably. footprint_bytes and limit_bytes are the pod's: the limit is
+// compared against the sum over its containers. With no live container to
+// signal the pod's own figures are still logged.
+func (r *Runtime) logMemoryKill(box *runtimev1.PodBox, targets []memoryKillTarget, breach supervisor.MemoryBreach) {
+	const msg = "pod exceeded memory limit; OOMKilling"
+	log := r.log.With("pod", box.GetPodId(), "namespace", box.GetNamespace(), "name", box.GetName(),
+		"footprint_bytes", breach.FootprintBytes, "limit_bytes", breach.LimitBytes)
+	if len(targets) == 0 {
+		log.Warn(msg)
+		return
+	}
+	samples := make(map[int][]supervisor.FootprintSample, len(breach.Processes))
+	for _, ps := range breach.Processes {
+		samples[ps.PID] = ps.Samples
+	}
+	for _, target := range targets {
+		pid := target.pid
+		times := make([]string, 0, len(samples[pid]))
+		sizes := make([]uint64, 0, len(samples[pid]))
+		for _, s := range samples[pid] {
+			times = append(times, s.At.UTC().Format(sampleTimeLayout))
+			sizes = append(sizes, s.Bytes)
+		}
+		log.Warn(msg, "container", target.container, "pid", pid,
+			"sample_times", times, "sample_bytes", sizes)
+	}
+}
+
+// sampleTimeLayout is RFC 3339 with milliseconds, the precision the daemon's log
+// handler gives its own timestamps.
+const sampleTimeLayout = "2006-01-02T15:04:05.000Z07:00"
 
 // startSequence runs a pod's container start sequence: the init list from
 // initFrom onward, sequentially, and then every main container. It is the ONE
@@ -2300,7 +2350,7 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	// Track the container's whole process tree from now on: on macOS there is
 	// no pid namespace whose end kills everything the container started, so
 	// the tree is swept when its leader exits and at DeletePod.
-	r.trackTree(treeCtx(p, ctx), proc)
+	r.trackTree(treeCtx(p, ctx), p.box.GetPodId(), c.GetName(), proc)
 
 	// Durably record the spawned process group before the spawn is acknowledged
 	// (the startup pod reap's input, podreap.go). Failure fails the container:

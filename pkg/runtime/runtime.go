@@ -1587,7 +1587,8 @@ func daemonHome(workDir string) string {
 // treeConfig is the process-tree tracking every container process gets
 // (supervisor.TrackTree), and false when tracking is off. The sweep's budget is
 // the exit-observation bound, read now so a test that shrinks it is honoured.
-func (r *Runtime) treeConfig() (supervisor.TreeConfig, bool) {
+// The logger names the pod and the container, which a tree does not know.
+func (r *Runtime) treeConfig(podID, container string) (supervisor.TreeConfig, bool) {
 	if r.procTable == nil {
 		return supervisor.TreeConfig{}, false
 	}
@@ -1597,7 +1598,7 @@ func (r *Runtime) treeConfig() (supervisor.TreeConfig, bool) {
 		KillGroup: r.signalGroup,
 		ProcStart: r.procStart,
 		Budget:    r.exitObservationGrace(),
-		Logger:    r.log,
+		Logger:    r.log.With("pod", podID, "container", container),
 		Cache:     r.procCache,
 	}, true
 }
@@ -1611,10 +1612,10 @@ func newProcCache(read supervisor.ProcTable) *supervisor.ProcTableCache {
 	return supervisor.NewProcTableCache(read)
 }
 
-// trackTree starts proc's process-tree tracking under ctx (the pod-lifetime
-// supervision context), when tracking is on.
-func (r *Runtime) trackTree(ctx context.Context, proc *supervisor.Process) {
-	if cfg, ok := r.treeConfig(); ok {
+// trackTree starts the process-tree tracking of proc, the named container's
+// process, under ctx (the pod-lifetime supervision context), when tracking is on.
+func (r *Runtime) trackTree(ctx context.Context, podID, container string, proc *supervisor.Process) {
+	if cfg, ok := r.treeConfig(podID, container); ok {
 		proc.TrackTree(ctx, cfg)
 	}
 }

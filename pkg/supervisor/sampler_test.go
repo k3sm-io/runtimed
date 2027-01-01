@@ -82,7 +82,7 @@ func TestMemorySamplerOOMBreachFiresOnce(t *testing.T) {
 	const limit = 1 << 20 // 1 MiB
 
 	breaches := make(chan uint64, 8)
-	s := NewMemorySampler(ff, func() []int { return []int{10} }, limit, func(b uint64) { breaches <- b })
+	s := NewMemorySampler(ff, func() []int { return []int{10} }, limit, func(b MemoryBreach) { breaches <- b.FootprintBytes })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	ticks := make(chan time.Time)
@@ -137,7 +137,7 @@ func TestMemorySamplerUnderLimitNoBreach(t *testing.T) {
 	ff.set(10, 512<<10) // 512 KiB, under the 1 MiB limit
 
 	breaches := make(chan uint64, 1)
-	s := NewMemorySampler(ff, func() []int { return []int{10} }, 1<<20, func(b uint64) { breaches <- b })
+	s := NewMemorySampler(ff, func() []int { return []int{10} }, 1<<20, func(b MemoryBreach) { breaches <- b.FootprintBytes })
 
 	ticks := make(chan time.Time)
 	go s.loop(context.Background(), ticks)
@@ -161,7 +161,7 @@ func TestMemorySamplerBreachRequiresConsecutiveSamples(t *testing.T) {
 	const limit = 1 << 20
 
 	breaches := make(chan uint64, 4)
-	s := NewMemorySampler(ff, func() []int { return []int{10} }, limit, func(b uint64) { breaches <- b },
+	s := NewMemorySampler(ff, func() []int { return []int{10} }, limit, func(b MemoryBreach) { breaches <- b.FootprintBytes },
 		WithBreachSamples(3))
 
 	ticks := make(chan time.Time)
@@ -197,7 +197,7 @@ func TestWithBreachSamplesClamp(t *testing.T) {
 		ff := newFakeFootprinter()
 		ff.set(10, 8<<20)
 		breaches := make(chan uint64, 1)
-		s := NewMemorySampler(ff, func() []int { return []int{10} }, 1<<20, func(b uint64) { breaches <- b },
+		s := NewMemorySampler(ff, func() []int { return []int{10} }, 1<<20, func(b MemoryBreach) { breaches <- b.FootprintBytes },
 			WithBreachSamples(n))
 		ticks := make(chan time.Time)
 		go s.loop(context.Background(), ticks)

@@ -68,6 +68,15 @@ group and sets the terminated reason to **`OOMKilled`** (`pkg/runtime/pod.go`
 `oomKill` + `watchContainerExit`). The kqueue reaper stays the sole reaper — the
 sampler only triggers the signal; it never `wait4`s.
 
+**Reading a kill in the daemon log.** Only a container's main process is metered;
+the children it starts are not. For each container it kills, the line
+`pod exceeded memory limit; OOMKilling` shows the pod (`pod` is its uid, with
+`namespace` and `name`), the pod's summed `footprint_bytes` and its `limit_bytes`,
+the `container`, the `pid` of its main process, and that process's last 10 samples
+at most, oldest first (`sample_times`, `sample_bytes`). When no live container
+remains at the kill, there is one line for the pod, with no container, pid or
+samples.
+
 **Why a run of samples and not the first one.** A GPU inference workload's footprint
 oscillates as its allocator returns and re-takes buffers: measured transient peaks
 run ~60–130 MB above a ~2 GB steady state (~6%) on a healthy pod. Killing on a
@@ -86,7 +95,8 @@ prefers that typed field and falls back to the legacy
 `k3sm.io/memory-limit-bytes` annotation **only** when it is unset, so OOM
 enforcement holds in either land order while the provider switches to writing the
 typed field; the annotation fallback is transitional and removable once every
-provider writes the typed field. `0` means no limit (BestEffort → no sampler).
+provider writes the typed field. `0` means no limit: the pod is still
+metered, and never killed for its memory.
 
 ## CPU: usage IS accounted; the LIMIT is best-effort QoS, NOT CFS millicores
 

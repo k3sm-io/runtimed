@@ -398,8 +398,8 @@ func TestReportCapMatchesShim(t *testing.T) {
 func TestMemorySamplerWithTick(t *testing.T) {
 	n := 0
 	s := NewMemorySampler(&fakeFootprinter{}, func() []int { return nil }, 0, nil, WithTick(func() { n++ }))
-	s.sampleOnce()
-	s.sampleOnce()
+	s.sampleOnce(time.Time{})
+	s.sampleOnce(time.Time{})
 	if n != 2 {
 		t.Fatalf("tick ran %d times, want 2", n)
 	}

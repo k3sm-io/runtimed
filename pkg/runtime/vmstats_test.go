@@ -30,6 +30,7 @@ import (
 
 	guestv1 "k3sm.io/apis/guest/v1"
 	runtimev1 "k3sm.io/apis/runtime/v1"
+	"k3sm.io/runtimed/pkg/supervisor"
 )
 
 // --- fakes ----------------------------------------------------------------
@@ -356,7 +357,7 @@ func TestVMPodStatsFromGuestAgentNotRusage(t *testing.T) {
 
 			// The host sampler's breach callback, invoked directly with a footprint
 			// far over any limit — the exact call a 1 Hz over-limit run would make.
-			rt.oomKill(vm, 64<<30)
+			rt.oomKill(vm, supervisor.MemoryBreach{FootprintBytes: 64 << 30})
 
 			vm.mu.Lock()
 			oom := vm.oomKilled
