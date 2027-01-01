@@ -447,7 +447,7 @@ func (r *Runtime) AttachPod(ctx context.Context, box *runtimev1.PodBox) (*runtim
 			closeLogs()
 			return nil, fmt.Errorf("attach pod %s container %s: %w: %w", podID, s.cp.name, ErrNothingToAttach, err)
 		}
-		r.trackTree(podCtx, proc)
+		r.trackTree(podCtx, podID, s.cp.name, proc)
 		s.cp.proc = proc
 	}
 	r.pods[podID] = p

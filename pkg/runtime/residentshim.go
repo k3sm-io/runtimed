@@ -281,7 +281,7 @@ func (r *Runtime) shimCrashed(ctx context.Context, p *pod, cp *containerProc) bo
 	if err != nil {
 		return false
 	}
-	r.trackTree(p.supCtx, proc)
+	r.trackTree(p.supCtx, p.box.GetPodId(), cp.name, proc)
 	p.mu.Lock()
 	next := *cp
 	next.proc = proc

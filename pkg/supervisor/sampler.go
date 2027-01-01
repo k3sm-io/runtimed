@@ -18,6 +18,7 @@ package supervisor
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -103,6 +104,67 @@ type RUsager interface {
 // sure before it fires.
 const DefaultBreachSamples = 3
 
+// RecentSamples is how many of a container's latest footprint samples the
+// MemorySampler keeps for the account of a memory kill (MemoryBreach): about
+// ten seconds of history at the default 1 Hz.
+const RecentSamples = 10
+
+// FootprintSample is one footprint reading of one process.
+type FootprintSample struct {
+	// At is when the sample was taken: the time of the tick that caused it.
+	At time.Time
+	// Bytes is the process's ri_phys_footprint (see the Footprinter doc).
+	Bytes uint64
+}
+
+// ProcessSamples is the recent footprint history of one sampled process, a
+// container's main process.
+type ProcessSamples struct {
+	PID int
+	// Samples holds at most RecentSamples readings, oldest first.
+	Samples []FootprintSample
+}
+
+// MemoryBreach is what a MemorySampler reports when a pod has stayed over its
+// memory limit long enough to be killed. It is the callback's own copy.
+type MemoryBreach struct {
+	// FootprintBytes is the summed footprint that completed the breach.
+	FootprintBytes uint64
+	// LimitBytes is the limit that sum was compared against.
+	LimitBytes uint64
+	// Processes is the recent history of each process in the sum, in the order
+	// the sampler's PID set lists them. A process never read successfully is
+	// absent.
+	Processes []ProcessSamples
+}
+
+// sampleRing is a fixed-size ring of one process's latest samples. The
+// MemorySampler's mu guards it.
+type sampleRing struct {
+	buf [RecentSamples]FootprintSample
+	// next is the slot the next sample goes to; n is how many slots are filled.
+	next, n int
+}
+
+// add stores s, overwriting the oldest sample once the ring is full.
+func (r *sampleRing) add(s FootprintSample) {
+	r.buf[r.next] = s
+	r.next = (r.next + 1) % len(r.buf)
+	if r.n < len(r.buf) {
+		r.n++
+	}
+}
+
+// ordered returns a copy of the stored samples, oldest first.
+func (r *sampleRing) ordered() []FootprintSample {
+	out := make([]FootprintSample, 0, r.n)
+	first := (r.next - r.n + len(r.buf)) % len(r.buf)
+	for i := range r.n {
+		out = append(out, r.buf[(first+i)%len(r.buf)])
+	}
+	return out
+}
+
 // MemorySampler polls a pod's physical-memory footprint at a fixed interval and,
 // when the summed footprint of its sampled PIDs exceeds limitBytes for
 // breachSamples consecutive samples, invokes onBreach exactly once (the runtime
@@ -126,7 +188,7 @@ const DefaultBreachSamples = 3
 // container in — is understood and deliberately not built while nothing forks.
 // Anything that changes the engine's process model must revisit this comment.
 //
-// Concurrency: mu guards last/breached/overRun. The sampling loop is a single
+// Concurrency: mu guards last/breached/overRun/recent. The sampling loop is a single
 // goroutine with a clear lifetime — Start launches it; it stops when ctx is
 // cancelled (the runtime cancels it on pod teardown / pod termination) and closes
 // Done, so there is no goroutine leak. onBreach is invoked outside mu (the
@@ -135,7 +197,7 @@ type MemorySampler struct {
 	fp       Footprinter
 	pids     func() []int
 	limit    uint64
-	onBreach func(footprint uint64)
+	onBreach func(MemoryBreach)
 	// breachSamples is how many consecutive over-limit samples fire onBreach.
 	breachSamples int
 	// onTick, when set, runs after every sample (WithTick), outside mu.
@@ -147,6 +209,9 @@ type MemorySampler struct {
 	// or under the limit resets it to 0.
 	overRun  int
 	breached bool
+	// recent holds each sampled process's latest readings, by pid. An entry
+	// lives only while pids() lists its pid, so it goes with its container.
+	recent map[int]*sampleRing
 
 	done chan struct{}
 }
@@ -181,13 +246,14 @@ func WithTick(f func()) MemorySamplerOption {
 // the pod's current PID set (re-evaluated each tick, so an exited container drops
 // out); limitBytes is the OOM threshold (0 = meter only); onBreach fires once after
 // DefaultBreachSamples consecutive over-limit samples (nil for meter-only).
-func NewMemorySampler(fp Footprinter, pids func() []int, limitBytes uint64, onBreach func(footprint uint64), opts ...MemorySamplerOption) *MemorySampler {
+func NewMemorySampler(fp Footprinter, pids func() []int, limitBytes uint64, onBreach func(MemoryBreach), opts ...MemorySamplerOption) *MemorySampler {
 	s := &MemorySampler{
 		fp:            fp,
 		pids:          pids,
 		limit:         limitBytes,
 		onBreach:      onBreach,
 		breachSamples: DefaultBreachSamples,
+		recent:        make(map[int]*sampleRing),
 		done:          make(chan struct{}),
 	}
 	for _, opt := range opts {
@@ -214,18 +280,25 @@ func (s *MemorySampler) loop(ctx context.Context, ticks <-chan time.Time) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticks:
-			s.sampleOnce()
+		case now := <-ticks:
+			s.sampleOnce(now)
 		}
 	}
 }
 
 // sampleOnce sums the footprints of the current PID set, records the latest value
-// for the Summary API, and fires onBreach once the run of consecutive over-limit
-// samples reaches breachSamples.
-func (s *MemorySampler) sampleOnce() {
+// for the Summary API and each process's reading in its ring, and fires onBreach
+// once the run of consecutive over-limit samples reaches breachSamples. now is the
+// tick's own time, which stamps the readings.
+func (s *MemorySampler) sampleOnce(now time.Time) {
+	type reading struct {
+		pid   int
+		bytes uint64
+	}
 	var total uint64
-	for _, pid := range s.pids() {
+	pids := s.pids()
+	readings := make([]reading, 0, len(pids))
+	for _, pid := range pids {
 		fp, err := s.fp.Footprint(pid)
 		if err != nil {
 			// The pid may have exited between ticks (proc_pid_rusage → ESRCH), or
@@ -233,9 +306,23 @@ func (s *MemorySampler) sampleOnce() {
 			continue
 		}
 		total += fp
+		readings = append(readings, reading{pid, fp})
 	}
 	s.mu.Lock()
 	s.last = total
+	for pid := range s.recent {
+		if !slices.Contains(pids, pid) {
+			delete(s.recent, pid)
+		}
+	}
+	for _, rd := range readings {
+		ring := s.recent[rd.pid]
+		if ring == nil {
+			ring = &sampleRing{}
+			s.recent[rd.pid] = ring
+		}
+		ring.add(FootprintSample{At: now, Bytes: rd.bytes})
+	}
 	over := s.limit > 0 && total > s.limit
 	if over {
 		s.overRun++
@@ -246,12 +333,19 @@ func (s *MemorySampler) sampleOnce() {
 		s.overRun = 0
 	}
 	breach := over && s.overRun >= s.breachSamples && !s.breached
+	var report MemoryBreach
 	if breach {
 		s.breached = true
+		report = MemoryBreach{FootprintBytes: total, LimitBytes: s.limit}
+		for _, pid := range pids {
+			if ring := s.recent[pid]; ring != nil {
+				report.Processes = append(report.Processes, ProcessSamples{PID: pid, Samples: ring.ordered()})
+			}
+		}
 	}
 	s.mu.Unlock()
 	if breach && s.onBreach != nil {
-		s.onBreach(total)
+		s.onBreach(report)
 	}
 	if s.onTick != nil {
 		s.onTick()

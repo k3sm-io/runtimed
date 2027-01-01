@@ -68,6 +68,13 @@ group and sets the terminated reason to **`OOMKilled`** (`pkg/runtime/pod.go`
 `oomKill` + `watchContainerExit`). The kqueue reaper stays the sole reaper — the
 sampler only triggers the signal; it never `wait4`s.
 
+**Reading a kill in the daemon log.** Only a container's main process is metered;
+the children it starts are not. For each container it kills, the line
+`pod exceeded memory limit; OOMKilling` shows the pod (`pod` is its uid, with
+`namespace` and `name`), the pod's summed `footprint_bytes` and its `limit_bytes`,
+the `container`, the `pid` of its main process, and that process's last 10 samples
+at most, oldest first (`sample_times`, `sample_bytes`).
+
 **Why a run of samples and not the first one.** A GPU inference workload's footprint
 oscillates as its allocator returns and re-takes buffers: measured transient peaks
 run ~60–130 MB above a ~2 GB steady state (~6%) on a healthy pod. Killing on a
