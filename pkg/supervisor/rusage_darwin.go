@@ -65,6 +65,28 @@ static int k3sm_rusage(int pid, uint64_t *footprint, uint64_t *user_ticks, uint6
 	return 0;
 }
 
+// k3sm_proc_start_abstime reads ri_proc_start_abstime for pid: the kernel's
+// monotonic clock (mach absolute time units since boot) when the process was
+// created. Unlike the wall-clock start time in kinfo_proc it cannot be moved by
+// a clock step, and it is in the units mach_absolute_time() returns, so the two
+// compare directly. Returns 0 on success, else the positive errno.
+static int k3sm_proc_start_abstime(int pid, uint64_t *start) {
+	struct rusage_info_v2 ri;
+	errno = 0;
+	int rc = proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri);
+	if (rc != 0) {
+		return errno ? errno : EINVAL;
+	}
+	*start = (uint64_t)ri.ri_proc_start_abstime;
+	return 0;
+}
+
+// k3sm_abstime_now is mach_absolute_time(): the clock ri_proc_start_abstime is
+// read from.
+static uint64_t k3sm_abstime_now(void) {
+	return mach_absolute_time();
+}
+
 // k3sm_mach_timebase reads mach_timebase_info(3) — the ticks→nanoseconds ratio
 // the CPU counters above must be scaled by. Returns 0 on success, else the
 // kern_return_t (non-zero) verbatim.
@@ -170,4 +192,25 @@ func (f PhysFootprinter) RUsage(pid int) (RUsage, error) {
 		PhysFootprintBytes: uint64(footprint),
 		CPUTimeNanos:       tb.Nanos(uint64(user) + uint64(sys)),
 	}, nil
+}
+
+// ProcStartAbstime reports when pid was created on the kernel's monotonic clock
+// (ri_proc_start_abstime, mach absolute time units since boot). ok is false
+// when the process is gone or cannot be read. Compare it only with another
+// ProcStartAbstime or with AbstimeNow: the unit is the host's timebase tick,
+// not a nanosecond, and the clock does not run while the host sleeps.
+func ProcStartAbstime(pid int) (start uint64, ok bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	var st C.uint64_t
+	if rc := C.k3sm_proc_start_abstime(C.int(pid), &st); rc != 0 || st == 0 {
+		return 0, false
+	}
+	return uint64(st), true
+}
+
+// AbstimeNow reads the clock ProcStartAbstime reports on.
+func AbstimeNow() uint64 {
+	return uint64(C.k3sm_abstime_now())
 }

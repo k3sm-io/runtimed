@@ -233,6 +233,9 @@ details are in the daemon log, in a warning with the same `pod` value:
   carries `container`, `pgid`, `survivors`, `why` and `recordDir`.
 - `not creating a pod whose process-group records cannot be read: a recorded group may still be alive`
   carries `recordDir` and `err`.
+- `not creating a pod: the process table could not be read when its processes were last looked for and still cannot, so an old process of it may be alive`
+  carries `recordDir`. No group is known to be alive. See "A different warning"
+  below.
 
 The daemon checks once per create and never retries by itself. When the
 processes are gone, the pod is created only if its creator asks again. If the
@@ -499,6 +502,108 @@ The next daemon start would remove it too.
   and it signals nothing when it does. Loosening the
   exact-identity check so that a start kills such a group reopens the
   wrong-target kill this design exists to prevent.
+
+## A different warning: the pod descendant sweep
+
+A pod process that called `setsid` and lost its parent is in no recorded
+group, so nothing above applies to it. The daemon finds such a process by the
+Seatbelt policy it inherited from its pod (`pkg/runtime/poddescendants.go`) and
+stops it on pod delete and at daemon start. That sweep has four warnings of
+its own.
+
+- **`pod descendant sweep is blind`**: the policy probe (`sandbox_check`) gave
+  no usable answer. The `why` field says which: every query failed, no process
+  reads as sandboxed, every process does, or the query failed for some running
+  processes (the `failed` count). A healthy Mac always has both sandboxed and
+  unsandboxed processes, so the first three mean the probe changed, most
+  likely after a macOS update. Until it is fixed, a `setsid` descendant of a
+  deleted pod is not found. In the last case one may have been missed. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
+  on that macOS version: those tests compare the probe with what the kernel
+  enforces and say which assumption broke.
+- **`pod descendant sweep could not read the process table`**: three tries in a
+  row failed, so the daemon could not look for such processes and one may still
+  run. One of the pod's reap records is kept. It names only survivors the sweep
+  had already found, so it can be empty of them. A pod delete then reports that
+  a process may still be running. At a daemon start, and when a create fails
+  after it started a container, the kept record is marked `"unswept": true`, and
+  the pod is swept again by the next create of the pod id, by a delete of it when
+  the daemon does not hold the pod, or by the next daemon start, whichever comes
+  first. What that means for the pod:
+  - **The mark could not be written** (`record the survivors of the startup
+    descendant sweep` or `record the survivors of a deleted pod's process tree`
+    in the log, with an `err`): the daemon remembers the pod id instead, until it
+    stops. A create sweeps first all the same. The file does not show it.
+  - **A create of the pod id** is refused while the table still cannot be read.
+    The error says that the process table could not be read, and the log has `not
+    creating a pod: the process table could not be read`. Once the table can be
+    read, the sweep kills what it finds and clears the mark, and the create goes
+    ahead unless a recorded process is still alive. A second create that arrives
+    during the sweep is refused, because another create is in flight. A container
+    start does not remove a marked record.
+  - **After a failed create**, the pod dir stays too (`keeping the directory of a
+    pod that could not be created`), because only the dir identifies the pod's
+    processes. It can hold the pod's Secret files. If the same pod id is created
+    again, a later delete of that pod removes the dir. If not, usually no delete
+    comes and the dir stays until you remove it: see "Removing a kept pod dir"
+    below.
+  - **A delete of a pod the daemon does not hold** (one not attached again after
+    a restart) sweeps again first. When the sweep can look, it kills what
+    it finds, and the record and the dir go. When the table still cannot be read,
+    the sweep is blind, the pod dir or a reap store is gone, the pod's records
+    cannot be read, or something of the pod is still alive, the delete reports that processes of the
+    pod may still be running, and logs `not removing a deleted pod's dir` with the
+    reason. The record and the dir then stay, and the next delete that reaches
+    the daemon, or the next daemon start, sweeps again.
+
+  **Removing a kept pod dir.** Do not remove it by hand: while the doubt lasts,
+  the dir is what the next sweep finds the pod's processes by. Restart the daemon
+  first. Its start sweeps the pod if a reap record names it. Check that the log
+  of that start has none of these for the pod's UID: `could not read the process
+  table`, `sweep is blind`, `survived the sweep`. If it has one, keep the dir, go
+  by that line's entry in this section, and restart again once its cause is gone.
+
+  A pod with no directory of its UID under `<root>/podreap` before the restart is
+  not swept by that start, and the log says nothing of it. The daemon then cannot
+  tell whether a process of the pod still runs. Restart the Mac before you go on:
+  no process of the pod outlives that.
+
+  On an installed server, then preview what can go, and check that the pod's UID is in the list:
+
+  ```
+  sudo k3sm files reclaim
+  ```
+
+  A dir is listed only when its pod is gone from the cluster and the dir has not
+  changed for an hour. To remove the listed dirs, all of them and with no undo:
+
+  ```
+  sudo k3sm files reclaim --yes
+  ```
+
+  The daemon refuses a pod it still holds or has still to sweep.
+- **`pod processes outside its process group survived the sweep`**: the sweep
+  sent `SIGKILL` and a process was still there. Its pid, start time and session
+  are recorded in one of the pod's reap records (`survivors` in
+  `<root>/podreap/<podID>/<pgid>.json`), and the next daemon start kills exactly
+  that instance if it is still alive. While it lives, a create of the same pod
+  id is refused (`recorded survivors alive`, above). Nothing to do unless it
+  comes back on every start; then find the pid in the record and look at why it
+  cannot die (`ps -o pid,stat,command -p <pid>`). Two cases differ. A survivor
+  recorded without a `sid` is not killed by the next start, because its session
+  could not be read. And when the log also says that the survivors are not
+  recorded, or that there is no container process group to record them under, no
+  record names them, and a later start finds them only while the pod dir exists.
+- **`pod descendant sweep stopped: the pod dir or a reap store went away`**:
+  a directory the probe names was removed while the sweep ran. The sweep
+  stops at once, because the probe reads a missing path as "denied" and could
+  then take another process for the pod's. Nothing was signalled after that
+  point. If the pod's processes are still running, the next daemon start
+  finds them only when the pod dir still exists.
+
+One case needs no handling. A process inside a pod cannot put a second
+sandbox on itself to hide from the probe: macOS refuses it (`sandbox_apply:
+Operation not permitted`, measured on macOS 27.2.1). A tool that wraps its
+commands in `sandbox-exec` does not run them inside a pod at all.
 
 ## Beyond this runbook
 

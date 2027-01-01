@@ -570,6 +570,13 @@ type Runtime struct {
 	// spares every process that started after it, so a pod this run created
 	// under a reused id is never taken for the previous run's leftovers.
 	startedAtNano int64
+	// procStartMono reads a process's start on the kernel's monotonic clock
+	// and startedAtMono is that clock when New ran (supervisor.AbstimeNow).
+	// Together they are the startup sweep's cutoff that a wall-clock step
+	// cannot move (podSweep.bornBeforeMono). Nil and zero when the process
+	// start source is injected (tests); the wall-clock cutoff then decides.
+	procStartMono func(pid int) (uint64, bool)
+	startedAtMono uint64
 
 	// codeSignStatus reads a process's code-signing flags for the
 	// restricted-main-process detection; nil disables it (Deps.CodeSignStatus).
@@ -602,6 +609,17 @@ type Runtime struct {
 	// logged (addPodProcRecord), until their records are removed. Guarded by
 	// reapStoreMu.
 	reapLimitWarned map[string]bool
+	// unsweptPods holds the pods a descendant sweep could not look for and
+	// whose reap record may not say so (PodReapRecord.Unswept): the startup
+	// reap adds one when the mark could not be written, and a refused create's
+	// unwind adds every one, marked or not. A create of one sweeps first
+	// (sweepUnsweptPod), and so does a delete (settleUnswept), as they do over a
+	// marked record; either takes the pod out once it has its answer. It lasts as long as the daemon; the next start sweeps every pod a
+	// record names. Guarded by reapStoreMu.
+	unsweptPods map[string]bool
+	// writeReapRecord writes one record file (writePodReapRecordFile). Set in
+	// New; tests replace it to fail a write. Called under reapStoreMu.
+	writeReapRecord func(d *os.File, rec podProcRecord) error
 
 	// fingerprint identifies the build of this daemon (runtimeFingerprint). It
 	// is written into every podreap record and AttachPod adopts only records
@@ -638,7 +656,8 @@ type Runtime struct {
 	// a dir that removal would then delete.
 	removingDir map[string]bool
 	// deleting names, under mu, the DeletePod teardown in flight per pod id,
-	// from the moment the pod leaves pods until its teardown ends. A DeletePod
+	// from the moment the pod leaves pods until its teardown ends, and the delete
+	// in flight of a pod that is not in pods. A DeletePod
 	// that finds its id here waits for that teardown (see podTeardown).
 	deleting map[string]*podTeardown
 
@@ -1260,8 +1279,12 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		signalGroup = supervisor.SignalGroup
 	}
 	procStart := deps.ProcStartTime
+	var procStartMono func(pid int) (uint64, bool)
+	var startedAtMono uint64
 	if procStart == nil {
 		procStart = supervisor.ProcStartTimeNano
+		procStartMono = supervisor.ProcStartAbstime
+		startedAtMono = supervisor.AbstimeNow()
 	}
 	procGroup := deps.ProcGroup
 	if procGroup == nil {
@@ -1423,6 +1446,7 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		pods:           make(map[string]*pod),
 		creating:       make(map[string]int),
 		createClaims:   make(map[string]bool),
+		unsweptPods:    make(map[string]bool),
 		removingDir:    make(map[string]bool),
 		deleting:       make(map[string]*podTeardown),
 		codeSignStatus: codeSignStatus,
@@ -1435,8 +1459,12 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		killProcess:    killProcess,
 		policyProbe:    policyProbe,
 		startedAtNano:  time.Now().UnixNano(),
+		procStartMono:  procStartMono,
+		startedAtMono:  startedAtMono,
 		shimDialer:     shimDialer,
 		rootLock:       lock,
+
+		writeReapRecord: writePodReapRecordFile,
 	}
 	// The links of pods deleted while this daemon was down.
 	rt.sweepDanglingUserDirLinks()

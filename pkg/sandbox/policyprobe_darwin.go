@@ -68,7 +68,15 @@ import (
 //     says;
 //   - path is RESOLVED: a symlink answers for its target, so a caller must
 //     only name nodes the probed process cannot replace;
-//   - an unsandboxed process answers "allowed" for every path.
+//   - an unsandboxed process answers "allowed" for every path;
+//   - a pid that does not exist is not always an error: on macOS 27.2.1 it
+//     answers "sandboxed, denied" with ok=true, asked from inside a pod or
+//     from an unsandboxed process. So ok does not mean the process exists, and
+//     only an ALLOWED answer says anything about a live process's policy;
+//   - a sandboxed process cannot add a second policy (sandbox_apply fails
+//     with EPERM), so the policy probed is the one the process started with.
+//
+// policyprobe_darwin_test.go re-measures these on every gate run.
 func ProbePolicy(pid int, op PolicyOp, path string) (sandboxed, allowed, ok bool) {
 	if pid <= 0 || path == "" || op == "" {
 		return false, false, false

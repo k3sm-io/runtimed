@@ -18,12 +18,15 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
 	"k3sm.io/runtimed/pkg/image"
 	"k3sm.io/runtimed/pkg/sandbox"
+	"k3sm.io/runtimed/pkg/supervisor"
 )
 
 // A native pod's processes are reaped by process group (DeletePod, the startup
@@ -59,6 +62,29 @@ import (
 // nothing is signalled.
 //
 // The uid is never part of the identity: every pod runs as the same account.
+//
+// What the identity rests on, and what pins each part:
+//
+//   - No profile grants a stat of ANOTHER pod's dir. If one did, that other
+//     pod's delete would kill this pod's processes. pkg/sandbox's
+//     TestNoProfileNamesAnotherPodsDir evaluates the rendered profile for
+//     every mount kind aimed at another pod's tree, and
+//     TestCrossPodKindsCoverEveryInput fails when a new kind is not added to it.
+//   - A pod process cannot narrow its own policy. macOS refuses a second
+//     sandbox on a process that already has one (measured on macOS 27.2.1
+//     inside a native pod: sandbox-exec exits with "sandbox_apply: Operation
+//     not permitted" whatever profile it is given), so no pod process can
+//     stack a profile that denies the pod dir and so hide from the probe. A
+//     command-line agent that wraps its commands in sandbox-exec does not run
+//     them inside a pod at all. Because no stack can be built, how
+//     sandbox_check would evaluate one cannot be measured;
+//     pkg/sandbox's TestSandboxedProcessCannotStackASandbox goes red the day
+//     macOS accepts one, and the question must be measured then.
+//   - sandbox_check keeps answering as measured. Nothing at run time can tell
+//     a plausible wrong answer from a right one, so each sweep counts what the
+//     probe said and warns when it said nothing usable (podProbeStats.blind),
+//     and pkg/sandbox's TestProbePolicyAgreesWithEnforcement compares the
+//     probe with what the kernel really enforces on every gate run.
 
 // podPolicyProbe asks a process's Seatbelt policy whether it allows op on path
 // (sandbox.ProbePolicy).
@@ -78,20 +104,69 @@ func (id podIdentity) valid() bool {
 		id.anchor != id.statCanary && id.anchor != id.writeCanary && id.statCanary != id.writeCanary
 }
 
-// holds reports whether pid's policy is this pod's. Every doubt (a failed
-// query, an unsandboxed process, a policy that allows a canary) answers false.
-func (id podIdentity) holds(probe podPolicyProbe, pid int) bool {
+// present reports whether every node the identity names is a real directory
+// right now. The probe answers "denied" for a path that does not exist, so a
+// canary that went missing would read as denied for every process, and a
+// process whose policy stats the whole filesystem would then pass for the pod's.
+func (id podIdentity) present() bool {
+	for _, dir := range []string{id.anchor, id.statCanary, id.writeCanary} {
+		fi, err := os.Lstat(dir)
+		if err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// podProbeVerdict is what the policy probe said about one process.
+type podProbeVerdict int
+
+const (
+	// probeFailed: a query failed (the process exited, or libsandbox refused).
+	probeFailed podProbeVerdict = iota
+	// probeNotSandboxed: the process runs under no Seatbelt policy.
+	probeNotSandboxed
+	// probeOtherPolicy: sandboxed, under a policy that is not the pod's.
+	probeOtherPolicy
+	// probeMember: the policy is the pod's.
+	probeMember
+	// probeNodesGone: the policy read as the pod's, but a node the identity
+	// names was no longer a real directory when the answers were read, so
+	// they prove nothing.
+	probeNodesGone
+)
+
+// classify reads pid's policy against the identity. Every doubt (a failed
+// query, an unsandboxed process, a policy that allows a canary) is something
+// other than probeMember.
+func (id podIdentity) classify(probe podPolicyProbe, pid int) podProbeVerdict {
 	if probe == nil || !id.valid() || pid <= 1 {
-		return false
+		return probeFailed
 	}
-	if sb, own, ok := probe(pid, sandbox.PolicyReadMetadata, id.anchor); !ok || !sb || !own {
-		return false
+	sb, own, ok := probe(pid, sandbox.PolicyReadMetadata, id.anchor)
+	switch {
+	case !ok:
+		return probeFailed
+	case !sb:
+		return probeNotSandboxed
+	case !own:
+		return probeOtherPolicy
 	}
-	if sb, any, ok := probe(pid, sandbox.PolicyReadMetadata, id.statCanary); !ok || !sb || any {
-		return false
+	sb, any, ok := probe(pid, sandbox.PolicyReadMetadata, id.statCanary)
+	switch {
+	case !ok:
+		return probeFailed
+	case !sb || any:
+		return probeOtherPolicy
 	}
 	sb, write, ok := probe(pid, sandbox.PolicyWriteData, id.writeCanary)
-	return ok && sb && !write
+	switch {
+	case !ok:
+		return probeFailed
+	case !sb || write:
+		return probeOtherPolicy
+	}
+	return probeMember
 }
 
 // podIdentityFor derives podID's identity, or ok=false when it cannot be probed:
@@ -102,13 +177,18 @@ func (r *Runtime) podIdentityFor(podID string) (podIdentity, bool) {
 		return podIdentity{}, false
 	}
 	id := podIdentity{anchor: r.cache.PodDir(pid), statCanary: r.podReapRoot(), writeCanary: r.cache.PodsRoot()}
-	for _, dir := range []string{id.anchor, id.statCanary, id.writeCanary} {
-		fi, err := os.Lstat(dir)
-		if err != nil || !fi.IsDir() {
-			return podIdentity{}, false
-		}
+	return id, id.valid() && id.present()
+}
+
+// memberVerdict is classify plus the node re-check: a process is taken for the
+// pod's only when the three nodes are still real directories AFTER its policy
+// was asked about them, so no "denied" it gave can be a missing path's.
+func (r *Runtime) memberVerdict(id podIdentity, pid int) podProbeVerdict {
+	v := id.classify(r.policyProbe, pid)
+	if v == probeMember && !id.present() {
+		return probeNodesGone
 	}
-	return id, id.valid()
+	return v
 }
 
 // podMember is one live process whose policy is the pod's, named by its exact
@@ -118,12 +198,86 @@ type podMember struct {
 	start int64
 }
 
-// podMembers lists the live processes whose policy is id's. bornBefore, when
-// non-zero, keeps only processes that started before it (unix nanoseconds).
-func (r *Runtime) podMembers(id podIdentity, bornBefore int64) ([]podMember, bool) {
+// podProbeStats counts what the policy probe said over one read of the process
+// table. A sweep that finds nothing is only reassuring when the probe could
+// have found something.
+type podProbeStats struct {
+	// examined is how many processes were asked about and still ran afterwards.
+	// One that exited meanwhile is in no count: libsandbox may answer for it
+	// all the same ("sandboxed, denied", see sandbox.ProbePolicy), and that
+	// answer would hide a probe that is broken for every live process.
+	examined int
+	// sandboxed is how many answered as running under any Seatbelt policy.
+	sandboxed int
+	// failed is how many had a query fail although they still ran.
+	failed int
+	// members is how many hold the pod's policy and predate the cutoff.
+	members int
+	// nodesGone is set when a node the identity names stopped being a real
+	// directory during the read; the read was abandoned.
+	nodesGone bool
+}
+
+// podProbeBlindFloor is how many processes a table read must cover before
+// "none of them is sandboxed" or "all of them are" is taken as the probe's
+// failure and not the host's state. macOS itself runs dozens of sandboxed
+// daemons beside dozens of unsandboxed ones, the node's own among them.
+const podProbeBlindFloor = 16
+
+// blind says why the probe may have missed a pod process in this read, or ""
+// when nothing suggests that. It catches a probe that fails for even one live
+// process, since that one may be the pod's, and one that gives every process
+// the same answer (a libsandbox change after a macOS update). It cannot catch
+// one that answers plausibly and wrongly; the header says what covers that.
+func (s podProbeStats) blind() string {
+	switch {
+	case s.examined == 0:
+		return ""
+	case s.failed == s.examined:
+		return "every policy query failed"
+	case s.examined >= podProbeBlindFloor && s.sandboxed == 0:
+		return "no process on the host answers as sandboxed"
+	case s.examined >= podProbeBlindFloor && s.sandboxed == s.examined:
+		return "every process on the host answers as sandboxed"
+	case s.failed > 0:
+		return "the policy query failed for some running processes"
+	}
+	return ""
+}
+
+// predates reports whether e started before the sweep's cutoff. With no cutoff
+// every process does. The monotonic start decides whenever it can be read: it
+// cannot be moved by a wall-clock step, where the kernel's wall-clock start
+// time, compared with a wall-clock reading taken in this process, can.
+func (r *Runtime) predates(s podSweep, e supervisor.ProcEntry) bool {
+	if s.bornBefore == 0 && s.bornBeforeMono == 0 {
+		return true
+	}
+	if s.bornBeforeMono != 0 && r.procStartMono != nil {
+		if st, ok := r.procStartMono(e.Pid); ok {
+			return st < s.bornBeforeMono
+		}
+	}
+	return s.bornBefore != 0 && e.StartUnixNano < s.bornBefore
+}
+
+// podTableReads is how many times in a row one look at the process table is
+// tried before the sweep gives up. The tries follow each other at once: the
+// package has no clock seam to wait on.
+const podTableReads = 3
+
+// podMembers lists the live processes whose policy is id's and that predate
+// the sweep's cutoff, with what the probe said over the whole table. ok is
+// false when the table could not be read in podTableReads tries or the
+// identity's nodes went away (podProbeStats.nodesGone tells the two apart).
+func (r *Runtime) podMembers(id podIdentity, s podSweep) ([]podMember, podProbeStats, bool) {
+	var st podProbeStats
 	entries, ok := r.procTable()
+	for n := 1; !ok && n < podTableReads; n++ {
+		entries, ok = r.procTable()
+	}
 	if !ok {
-		return nil, false
+		return nil, st, false
 	}
 	self := os.Getpid()
 	var out []podMember
@@ -131,14 +285,37 @@ func (r *Runtime) podMembers(id podIdentity, bornBefore int64) ([]podMember, boo
 		if e.Pid <= 1 || e.Pid == self || e.Zombie {
 			continue
 		}
-		if bornBefore != 0 && e.StartUnixNano >= bornBefore {
+		v := r.memberVerdict(id, e.Pid)
+		if v == probeNodesGone {
+			st.nodesGone = true
+			return nil, st, false
+		}
+		// Only an allowed answer proves that the process existed when it was
+		// asked about, and only a member gave one that counts.
+		if v != probeMember && !r.sameInstance(podMember{pid: e.Pid, start: e.StartUnixNano}) {
 			continue
 		}
-		if id.holds(r.policyProbe, e.Pid) {
-			out = append(out, podMember{pid: e.Pid, start: e.StartUnixNano})
+		st.examined++
+		switch v {
+		case probeFailed:
+			st.failed++
+		case probeOtherPolicy:
+			st.sandboxed++
+		case probeMember:
+			st.sandboxed++
+			if r.predates(s, e) {
+				st.members++
+				out = append(out, podMember{pid: e.Pid, start: e.StartUnixNano})
+			}
 		}
 	}
-	return out, true
+	return out, st, true
+}
+
+// sameInstance reports whether m's pid still names the instance that was listed.
+func (r *Runtime) sameInstance(m podMember) bool {
+	st, ok := r.procStart(m.pid)
+	return ok && st == m.start
 }
 
 // signalMember signals m only if it is still the same instance and its policy
@@ -147,7 +324,7 @@ func (r *Runtime) signalMember(id podIdentity, m podMember, sig syscall.Signal) 
 	if st, ok := r.procStart(m.pid); !ok || st != m.start {
 		return false
 	}
-	if !id.holds(r.policyProbe, m.pid) {
+	if r.memberVerdict(id, m.pid) != probeMember {
 		return false
 	}
 	// Once more after the policy queries, so the instance the policy vouched
@@ -164,15 +341,38 @@ type podSweep struct {
 	grace time.Duration
 	// bornBefore, when non-zero, spares every process that started at or after
 	// it (the startup sweep's daemon start, so a same-id pod this run created
-	// is never touched).
+	// is never touched). Unix nanoseconds, compared with the kernel's
+	// wall-clock start time.
 	bornBefore int64
-	// mayProceed is re-checked before every signal round; false aborts the
-	// sweep (a new instance of the same pod id was registered meanwhile).
+	// bornBeforeMono is the same cutoff on the kernel's monotonic clock
+	// (supervisor.AbstimeNow). When it is set and a process's monotonic start
+	// can be read, it decides instead of bornBefore (predates).
+	bornBeforeMono uint64
+	// mayProceed is re-checked before every signal round, and once more after
+	// the final read; false aborts the sweep (a new instance of the same pod id
+	// was registered, or is being created, meanwhile).
 	mayProceed func() bool
-	// survived, when set, is called at most once, with the members still alive
-	// after the last pass. An aborted sweep does not call it: what is alive then
-	// may be the new instance's.
-	survived func([]podMember)
+}
+
+// podSweepResult is what one descendant sweep did.
+type podSweepResult struct {
+	// signalled is how many distinct processes were signalled.
+	signalled int
+	// survivors are the processes that still held the pod's policy when the
+	// sweep ended. Empty when the sweep was aborted. When unread is set they are
+	// only the ones an earlier read listed that still run.
+	survivors []podMember
+	// unread is set when the process table could not be read, in podTableReads
+	// tries, which ends the sweep: it could not look, so an empty survivors does
+	// not mean that none is left.
+	unread bool
+	// unlooked is set when the sweep did not fail to read the table and still
+	// proves nothing about the pod: no process table or policy probe is
+	// wired, the pod dir or a reap store was gone before it or by its end, or the
+	// probe was blind in the last read (podProbeStats.blind). Each is logged, but
+	// only settleUnswept acts on it, because it discards what a later sweep would
+	// need.
+	unlooked bool
 }
 
 // podSweepRounds bounds the SIGKILL passes: a member forked between one table
@@ -181,30 +381,74 @@ const podSweepRounds = 8
 
 // sweepPodDescendants terminates every live process whose Seatbelt policy is
 // podID's: SIGTERM, up to s.grace for them to exit, then SIGKILL, re-reading the
-// table each pass. It returns how many distinct processes it signalled. It is a
-// no-op when the process table or the policy probe is not wired (tests with an
-// injected spawner) or the pod's identity cannot be derived.
-func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSweep) int {
+// table each pass. It reports how many distinct processes it signalled and
+// which were still alive at the end. It is a no-op when the process table or
+// the policy probe is not wired (tests with an injected spawner) or the pod's
+// identity cannot be derived.
+func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSweep) podSweepResult {
+	var res podSweepResult
 	if r.procTable == nil || r.policyProbe == nil {
-		return 0
+		res.unlooked = true
+		return res
 	}
 	id, ok := r.podIdentityFor(podID)
 	if !ok {
+		res.unlooked = true
 		r.log.Warn("pod descendant sweep skipped: the pod dir or a reap store is gone, so its processes cannot be identified",
 			"pod", podID)
-		return 0
+		return res
 	}
-	proceed := func() bool { return s.mayProceed == nil || s.mayProceed() }
+	reported, warned, stopped := false, false, false
+	var last []podMember // what the last read that succeeded listed
+	// list reads the table. It reports once per sweep what the probe said, and
+	// once more if a later read is the first to find the probe blind. Once the
+	// table could not be read it is not read again.
+	list := func() ([]podMember, bool) {
+		if stopped || res.unread {
+			return nil, false
+		}
+		members, st, ok := r.podMembers(id, s)
+		if st.nodesGone {
+			stopped = true
+			r.log.Warn("pod descendant sweep stopped: the pod dir or a reap store went away while its processes were being identified",
+				"pod", podID)
+			return nil, false
+		}
+		if !ok {
+			res.unread = true
+			r.log.Warn("pod descendant sweep could not read the process table, so a pod process that left its process group may still run",
+				"pod", podID)
+			return nil, false
+		}
+		last = members
+		blind := st.blind() != ""
+		res.unlooked = blind // the last read decides
+		if !reported || blind && !warned {
+			reported, warned = true, blind
+			r.reportPodProbe(podID, st)
+		}
+		return members, true
+	}
+	proceed := func() bool {
+		if s.mayProceed == nil || s.mayProceed() {
+			return true
+		}
+		r.log.Warn("pod descendant sweep aborted: the pod id was registered again", "pod", podID)
+		return false
+	}
 	signalled := make(map[podMember]struct{})
+	finish := func() podSweepResult {
+		res.signalled = len(signalled)
+		// A probe asked about a path that is gone answers "denied", so every
+		// process then reads as another pod's.
+		res.unlooked = res.unlooked || stopped || !id.present()
+		return res
+	}
 
 	if s.grace > 0 {
-		members, ok := r.podMembers(id, s.bornBefore)
-		if !ok || len(members) == 0 {
-			return 0
-		}
-		if !proceed() {
-			r.log.Warn("pod descendant sweep aborted: the pod id was registered again", "pod", podID)
-			return 0
+		members, ok := list()
+		if !ok || len(members) == 0 || !proceed() {
+			return finish()
 		}
 		for _, m := range members {
 			if r.signalMember(id, m, syscall.SIGTERM) {
@@ -213,16 +457,13 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		}
 		r.awaitMembersGone(ctx, members, s.grace)
 	}
-	aborted := false
 	for range podSweepRounds {
-		members, ok := r.podMembers(id, s.bornBefore)
+		members, ok := list()
 		if !ok || len(members) == 0 {
 			break
 		}
 		if !proceed() {
-			r.log.Warn("pod descendant sweep aborted: the pod id was registered again", "pod", podID)
-			aborted = true
-			break
+			return finish()
 		}
 		for _, m := range members {
 			if r.signalMember(id, m, syscall.SIGKILL) {
@@ -233,13 +474,215 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		}
 		r.awaitMembersGone(ctx, members, survivorPoll)
 	}
-	if left, ok := r.podMembers(id, s.bornBefore); ok && len(left) > 0 {
-		r.log.Warn("pod processes outside its process group survived the sweep", "pod", podID, "count", len(left))
-		if s.survived != nil && !aborted {
-			s.survived(left)
+	left, ok := list()
+	if !ok && res.unread {
+		// Nothing can be found now, but what an earlier read found is known by
+		// exact instance.
+		for _, m := range last {
+			if r.sameInstance(m) {
+				left = append(left, m)
+			}
 		}
 	}
-	return len(signalled)
+	// proceed is asked after the read: a new instance of the pod id holds the
+	// same policy, and naming its processes in a reap record would have the
+	// next startup reap kill them.
+	if len(left) > 0 && proceed() {
+		r.log.Warn("pod processes outside its process group survived the sweep", "pod", podID, "count", len(left))
+		res.survivors = left
+	}
+	return finish()
+}
+
+// reportPodProbe logs what the policy probe said over one table read: a
+// warning when it may have missed a pod process, so a sweep that kills nothing
+// because the probe went dark is not silent.
+func (r *Runtime) reportPodProbe(podID string, st podProbeStats) {
+	if why := st.blind(); why != "" {
+		r.log.Warn("pod descendant sweep is blind: the Seatbelt policy probe gave no usable answer for some or all processes, so a pod process that left its process group may be missed",
+			"pod", podID, "why", why, "examined", st.examined, "sandboxed", st.sandboxed, "failed", st.failed)
+		return
+	}
+	r.log.Debug("pod descendant sweep probed the process table",
+		"pod", podID, "examined", st.examined, "sandboxed", st.sandboxed, "failed", st.failed, "members", st.members)
+}
+
+// descendantSurvivors converts the processes a sweep left alive to their
+// reap-record form. One whose session cannot be read is recorded with none: the
+// startup reap signals no such process, but the create guard still refuses the
+// pod id beside it. The reap re-checks the start and the session before it
+// signals, so a pid reused since the sweep is never a target.
+func (r *Runtime) descendantSurvivors(left []podMember) []ReapSurvivor {
+	out := make([]ReapSurvivor, 0, len(left))
+	for _, m := range left {
+		sid, ok := r.procSession(m.pid)
+		if !ok {
+			sid = 0
+		}
+		out = append(out, ReapSurvivor{Pid: m.pid, StartUnixNano: m.start, Sid: sid})
+	}
+	return out
+}
+
+// mergeSurvivors appends to have the survivors of add it does not name yet,
+// by exact instance.
+func mergeSurvivors(have, add []ReapSurvivor) []ReapSurvivor {
+	for _, s := range add {
+		if !slices.ContainsFunc(have, func(h ReapSurvivor) bool {
+			return h.Pid == s.Pid && h.StartUnixNano == s.StartUnixNano
+		}) {
+			have = append(have, s)
+		}
+	}
+	return have
+}
+
+// recordSweep writes what a sweep of rec's pod found into rec's file: the
+// processes it left alive, beside the ones rec names already, and whether it
+// could not look (PodReapRecord.Unswept).
+func (r *Runtime) recordSweep(rec podProcRecord, swept podSweepResult) error {
+	survivors := mergeSurvivors(slices.Clone(rec.Survivors), r.descendantSurvivors(swept.survivors))
+	return r.updatePodProcRecord(rec.PodID, rec.Container, rec.Pgid, rec.StartUnixNano, func(rec *podProcRecord) {
+		rec.Survivors, rec.Unswept = survivors, swept.unread
+	})
+}
+
+// recordStartupSurvivors keeps a reap record for the processes the startup
+// sweep left alive, so the next start retries them by exact instance even if
+// the pod dir is gone by then. Until they exit, the create guard refuses the
+// pod id beside them, as it does after a delete. rec is any record of the pod
+// from this start, whose file is still there: the reap removes none before the
+// sweeps have ended, and a write that fails leaves it as it was. When the sweep
+// could not look, the record keeps the pod id to be swept again, by a create of
+// it (sweepUnsweptPod) or by the next start. When that mark could not be written,
+// the pod id is remembered instead, for the creates of this run.
+func (r *Runtime) recordStartupSurvivors(rec podProcRecord, swept podSweepResult) {
+	if err := r.recordSweep(rec, swept); err != nil {
+		r.log.Warn("record the survivors of the startup descendant sweep", "pod", rec.PodID, "err", err)
+		if swept.unread {
+			r.rememberUnswept(rec.PodID)
+		}
+	}
+}
+
+// sweepUnsweptPod is CreatePod's second look at a pod id whose startup sweep,
+// or whose sweep at the end of an earlier refused create, could not read the process table: one whose record is marked
+// (PodReapRecord.Unswept), or that is remembered because the mark could not be
+// written (Runtime.unsweptPods). It does nothing for any other pod id. It returns
+// ErrPodNotSwept (wrapped) when the table still cannot be read, and
+// ErrPodGroupStillAlive (wrapped) when it could but the result cannot be
+// recorded; the pod id then stays marked or remembered and the next create tries
+// again. Otherwise the mark and the note are cleared,
+// what the sweep left alive is recorded, and refuseBesideLiveNativeGroup
+// decides on it, so it must run before that, and both before createPod, whose
+// failure removes the pod dir that identifies the pod's processes.
+//
+// The caller holds the create claim of podID and no pod is registered under it,
+// so no process with the pod's policy is the new pod's: the sweep needs no
+// cutoff, and reaches a process that a survivor started after the daemon did.
+//
+// A pod whose dir is gone cannot be swept, now or at a later start. That does
+// not refuse the create, as it does not keep a record at startup.
+func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
+	records, dir, err := r.podReapRecordsForCreate(podID)
+	if err != nil {
+		return err
+	}
+	marked := slices.DeleteFunc(slices.Clone(records), func(rec podProcRecord) bool { return !rec.Unswept })
+	if len(marked) == 0 {
+		if !r.unsweptRemembered(podID) {
+			return nil
+		}
+		// The mark was never written. Any record of the pod will do to name what
+		// the sweep finds; there may be none.
+		marked = records[:min(1, len(records))]
+	}
+	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
+	refusal := ErrPodGroupStillAlive
+	if swept.unread {
+		refusal = ErrPodNotSwept
+	}
+	for i, rec := range marked {
+		rec.PodID = podID // a record that names no pod is its directory's
+		res := podSweepResult{unread: swept.unread}
+		if i == 0 {
+			res.survivors = swept.survivors // one record names them
+		}
+		if err := r.recordSweep(rec, res); err != nil {
+			r.log.Warn("not creating a pod: the result of its repeated descendant sweep could not be recorded",
+				"pod", podID, "recordDir", dir, "err", err)
+			return fmt.Errorf("create pod %s: %w", podID, refusal)
+		}
+	}
+	if swept.unread {
+		r.log.Warn("not creating a pod: the process table could not be read when its processes were last looked for and still cannot, so an old process of it may be alive",
+			"pod", podID, "recordDir", dir)
+		return fmt.Errorf("create pod %s: %w", podID, refusal)
+	}
+	if len(marked) == 0 && len(swept.survivors) > 0 {
+		// No record names them, so the create guard cannot see them. The pod id
+		// stays remembered and the next create sweeps again.
+		r.log.Warn("not creating a pod: processes of it survived its repeated descendant sweep and it has no reap record to name them",
+			"pod", podID, "count", len(swept.survivors))
+		return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+	}
+	r.forgetUnswept(podID)
+	return nil
+}
+
+// settleUnswept is sweepUnsweptPod for a DeletePod of a pod id this daemon does
+// not hold. It sweeps again, and when nothing of the pod is left it retires the
+// pod's reap records and ends the mark and the note, so the pod dir can go. It
+// returns errPodUnswept when the process table still cannot be read or the sweep
+// did not really look (podSweepResult.unlooked), errPodReapStoreUnreadable,
+// without a sweep, when the pod's records cannot be read, and errPodStillRunning
+// when a process outlived the sweep or a recorded group is still alive, which is
+// not signalled, as at startup. The mark or the note then stands, so a later
+// delete or create sweeps again, and the records name what is known to live.
+//
+// The caller holds the removingDir mark of podID, which keeps every create of it
+// out, no pod is registered under it, and the startup reap has begun, so as in
+// sweepUnsweptPod no process with the pod's policy is a new pod's.
+func (r *Runtime) settleUnswept(ctx context.Context, podID string) error {
+	dir, err := r.podReapDir(podID)
+	if err != nil {
+		return err
+	}
+	records, err := r.readPodReapRecordsIn(podID, dir)
+	if err != nil {
+		r.log.Warn("a deleted pod's process-group records cannot be read: a recorded group may still be alive",
+			"pod", podID, "recordDir", dir, "err", err)
+		return errPodReapStoreUnreadable
+	}
+	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
+	if len(swept.survivors) > 0 && len(records) > 0 {
+		rec := records[0]
+		left := r.descendantSurvivors(swept.survivors)
+		if err := r.updatePodProcRecord(podID, rec.Container, rec.Pgid, rec.StartUnixNano, func(rec *podProcRecord) {
+			rec.Survivors = mergeSurvivors(rec.Survivors, left)
+		}); err != nil {
+			r.log.Warn("record the survivors of a deleted pod's repeated descendant sweep", "pod", podID, "err", err)
+		}
+	}
+	switch {
+	case swept.unread:
+		return errPodUnswept
+	case len(swept.survivors) > 0:
+		return errPodStillRunning
+	case swept.unlooked:
+		return errPodUnswept
+	}
+	owned := r.ownedPgids()
+	for _, rec := range records {
+		if g, alive := r.recordedGroupAlive(rec, owned[rec.Pgid]); alive {
+			r.log.Warn("a recorded process group of a deleted pod is still alive (not signalled)",
+				"pod", podID, "container", g.container, "pgid", g.pgid, "survivors", g.survivors, "why", g.why, "recordDir", dir)
+			return errPodStillRunning
+		}
+	}
+	r.removePodReapRecords(podID)
+	r.forgetUnswept(podID)
+	return nil
 }
 
 // awaitMembersGone waits until every member has exited (its pid is gone or

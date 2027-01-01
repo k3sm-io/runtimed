@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -205,4 +206,60 @@ func TestCreatePodRefusedWhileAnotherCreateIsInFlight(t *testing.T) {
 			t.Errorf("file the failed create placed: stat err = %v, want it gone with its pod dir", err)
 		}
 	})
+}
+
+// TestCreateRegistersDuringAnUntrackedDelete: a delete that arrives while the
+// pod's create is in flight finds no pod to stop. The create may register the pod
+// before that delete ends, and a second delete may by then be tearing it down. The
+// first one leaves the pod and the second one's marks alone.
+func TestCreateRegistersDuringAnUntrackedDelete(t *testing.T) {
+	f := newInFlightFixture(t, "pod-registered-late", false)
+	// The delete takes holdMu before it looks at the pod dir, so it is held there.
+	// The create is past its own use of it.
+	f.rt.holdMu.Lock()
+	letDelete := sync.OnceFunc(f.rt.holdMu.Unlock)
+	t.Cleanup(letDelete)
+	type result struct {
+		resp *runtimev1.DeletePodResponse
+		err  error
+	}
+	deleted := make(chan result, 1)
+	go func() {
+		resp, err := f.rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: f.podID})
+		deleted <- result{resp, err}
+	}()
+	// The go test timeout is the guard against a delete that records nothing.
+	for recorded := false; !recorded; goruntime.Gosched() {
+		f.rt.mu.Lock()
+		recorded = f.rt.deleting[f.podID] != nil
+		f.rt.mu.Unlock()
+	}
+
+	f.releaseFirst()
+	r := f.firstResult()
+	assertCreated(t, r.resp, r.err)
+	// The marks DeletePod sets as it begins to tear down a registered pod.
+	teardown := &podTeardown{done: make(chan struct{})}
+	f.rt.mu.Lock()
+	f.rt.deleting[f.podID] = teardown
+	f.rt.removingDir[f.podID] = true
+	f.rt.mu.Unlock()
+
+	letDelete()
+	if d := <-deleted; d.err != nil || d.resp.GetError() != nil {
+		t.Errorf("DeletePod = (%v, %v), want success: it found no pod", d.resp, d.err)
+	}
+	f.rt.mu.Lock()
+	kept, removing := f.rt.deleting[f.podID] == teardown, f.rt.removingDir[f.podID]
+	f.rt.mu.Unlock()
+	if !kept || !removing {
+		t.Errorf("the teardown's entry kept = %v, its removingDir mark kept = %v, want both", kept, removing)
+	}
+	f.rt.finishTeardown(f.podID, teardown, &runtimev1.DeletePodResponse{}, nil)
+	if _, ok := f.rt.lookupPod(f.podID); !ok {
+		t.Error("the delete that found no pod unregistered it")
+	}
+	if b, err := os.ReadFile(f.sp.place); err != nil || string(b) != "first" {
+		t.Errorf("file the create placed = (%q, %v), want it intact", b, err)
+	}
 }

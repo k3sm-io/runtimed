@@ -68,6 +68,8 @@ func (r *Runtime) endCreatingLocked(podID string) {
 //   - a durable process record under the pod-reap store names a process group
 //     a previous run left, and a reap-store read error is a doubt (a reap
 //     directory with no record file in it is not a record);
+//   - a pod whose last sweep could not read the process table may have a process
+//     that no record names (podUnswept);
 //   - a vm backend that still holds the pod's helper live (a guest being
 //     stopped by a DeletePod that already forgot the pod) holds the pod;
 //   - a vm host helper that still runs for the pod, unadopted, holds a guest,
@@ -78,13 +80,23 @@ func (r *Runtime) podUntracked(id image.PodID) bool {
 	return untracked
 }
 
-// errPodReapStoreUnreadable is podTracking's doubt when the pod-reap store
-// cannot be read for the pod.
+// errPodReapStoreUnreadable is podTracking's doubt when the pod-reap store, or a
+// record in it, cannot be read for the pod. What a record would say is then
+// unknown, a mark that the pod is still to be swept included.
 var errPodReapStoreUnreadable = errors.New("the pod reap store cannot be read")
+
+// errPodUnswept is podTracking's doubt when the last sweep for the pod's
+// processes could not look (podUnswept).
+var errPodUnswept = errors.New("the pod's processes could not be looked for, so one may still run")
+
+// errPodStillRunning is why a deleted pod that was swept again is still held: the
+// sweep could look, and something of the pod is alive (settleUnswept).
+var errPodStillRunning = errors.New("a process of the pod may still be alive after it was looked for again")
 
 // podTracking is podUntracked with the doubt behind a false, if any: an error
 // when it answered false because a store could not be read or parsed (the pod
-// reap store, or the vm reap store through ProbeUnadoptedHelper), and nil when
+// reap store, or the vm reap store through ProbeUnadoptedHelper) or because the
+// pod is still to be swept for processes (errPodUnswept), and nil when
 // something provably holds the pod or the startup reap has not run. A caller
 // that skips a cleanup on a doubt says so; one held pod is not news.
 func (r *Runtime) podTracking(id image.PodID) (untracked bool, doubt error) {
@@ -97,8 +109,14 @@ func (r *Runtime) podTracking(id image.PodID) (untracked bool, doubt error) {
 	if !reaped || live || inFlight {
 		return false, nil
 	}
+	// Asked before the store is listed: a remembered pod is unswept whatever the
+	// store says.
+	unswept, readable := r.podUnswept(podID)
+	if unswept {
+		return false, errPodUnswept
+	}
 	has, ok := r.podHasReapRecord(podID)
-	if !ok {
+	if !ok || has && !readable {
 		return false, errPodReapStoreUnreadable
 	}
 	if has {
