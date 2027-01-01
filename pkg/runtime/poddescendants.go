@@ -366,8 +366,8 @@ type podSweepResult struct {
 	// tries, which ends the sweep: it could not look, so an empty survivors does
 	// not mean that none is left.
 	unread bool
-	// unlooked is set when the sweep read the table, or had no need to, but what
-	// it says of the pod proves nothing: no process table or policy probe is
+	// unlooked is set when the sweep did not fail to read the table and still
+	// proves nothing about the pod: no process table or policy probe is
 	// wired, the pod dir or a reap store was gone before it or by its end, or the
 	// probe was blind in the last read (podProbeStats.blind). Each is logged, but
 	// only settleUnswept acts on it, because it discards what a later sweep would
@@ -634,10 +634,11 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 // not hold. It sweeps again, and when nothing of the pod is left it retires the
 // pod's reap records and ends the mark and the note, so the pod dir can go. It
 // returns errPodUnswept when the process table still cannot be read or the sweep
-// did not really look (podSweepResult.unlooked), and errPodStillRunning when a process outlived the sweep or a recorded group is
-// still alive, which is not signalled, as at startup. The mark or the note then
-// stands, so a later delete or create sweeps again, and the records name what is
-// known to live.
+// did not really look (podSweepResult.unlooked), errPodReapStoreUnreadable,
+// without a sweep, when the pod's records cannot be read, and errPodStillRunning
+// when a process outlived the sweep or a recorded group is still alive, which is
+// not signalled, as at startup. The mark or the note then stands, so a later
+// delete or create sweeps again, and the records name what is known to live.
 //
 // The caller holds the removingDir mark of podID, which keeps every create of it
 // out, no pod is registered under it, and the startup reap has begun, so as in
@@ -651,7 +652,7 @@ func (r *Runtime) settleUnswept(ctx context.Context, podID string) error {
 	if err != nil {
 		r.log.Warn("a deleted pod's process-group records cannot be read: a recorded group may still be alive",
 			"pod", podID, "recordDir", dir, "err", err)
-		return errPodStillRunning
+		return errPodReapStoreUnreadable
 	}
 	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
 	if len(swept.survivors) > 0 && len(records) > 0 {

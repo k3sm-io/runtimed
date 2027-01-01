@@ -1577,8 +1577,8 @@ func TestDeleteOfAnUnsweptPodSaysSo(t *testing.T) {
 						t.Errorf("recorded survivors = %+v, want %+v", recs[0].Survivors, want)
 					}
 				}
-				if got, want := rt.podUnswept(podID), tc.wantMsg != ""; got != want {
-					t.Errorf("the pod is still to be swept = %v, want %v", got, want)
+				if got, ok := rt.podUnswept(podID); !ok || got != (tc.wantMsg != "") {
+					t.Errorf("the pod is still to be swept = %v (readable %v), want %v", got, ok, tc.wantMsg != "")
 				}
 			})
 		})
@@ -1601,13 +1601,31 @@ func TestDeleteThatCouldNotLookKeepsTheDoubt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// damaged plants a record that does not parse.
+	damaged := func(t *testing.T, reapDir string) {
+		t.Helper()
+		if err := os.Mkdir(reapDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(reapDir, record), []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// noDirectory puts a file in the record directory's place.
+	noDirectory := func(t *testing.T, reapDir string) {
+		t.Helper()
+		if err := os.WriteFile(reapDir, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		// setup runs after the startup reap, which found nothing.
 		setup func(t *testing.T, rt *Runtime, id podIdentity, reapDir string)
 		// dirGone: the setup removes the pod dir.
 		dirGone bool
-		// wantRecord is the path under the pod's reap dir that must stay.
+		// wantRecord is the path under the pod's reap dir that must stay, empty
+		// for the reap dir itself.
 		wantRecord string
 		// wantAlive are the pod's processes left after the deletes.
 		wantAlive []int
@@ -1652,6 +1670,20 @@ func TestDeleteThatCouldNotLookKeepsTheDoubt(t *testing.T) {
 					}
 					return table()
 				}
+			}},
+		{name: "a record cannot be read", wantRecord: record, wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, _ podIdentity, reapDir string) { damaged(t, reapDir) }},
+		{name: "a record cannot be read and the pod is remembered", wantRecord: record, wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, _ podIdentity, reapDir string) {
+				damaged(t, reapDir)
+				rt.rememberUnswept(podID)
+			}},
+		{name: "the record directory cannot be listed", wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, _ podIdentity, reapDir string) { noDirectory(t, reapDir) }},
+		{name: "the record directory cannot be listed and the pod is remembered", wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, _ podIdentity, reapDir string) {
+				noDirectory(t, reapDir)
+				rt.rememberUnswept(podID)
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

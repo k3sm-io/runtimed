@@ -187,7 +187,8 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 // carries. The pod is forgotten all the same, so a later delete of the id is
 // the unknown-pod success and says nothing about those processes. A pod this
 // daemon does not hold gets the same answer when its repeated sweep cannot look
-// either or leaves something alive; the next delete sweeps again.
+// either or leaves something alive, and when its reap records cannot be read;
+// the next delete tries again.
 func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
 	// Never let a reclaim request enter the normal live-pod teardown.
 	if token, ok := strings.CutPrefix(req.GetPodId(), files.ReclaimPrefix); ok {
@@ -237,7 +238,7 @@ func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest
 		// something.
 		_, doubt := r.tryRemoveUntrackedPodDir(context.WithoutCancel(ctx), podID, "")
 		switch {
-		case errors.Is(doubt, errPodUnswept):
+		case errors.Is(doubt, errPodUnswept), errors.Is(doubt, errPodReapStoreUnreadable):
 			resp = deletedWithSurvivors("the pod was deleted, but its processes could not be looked for and may still be running")
 		case errors.Is(doubt, errPodStillRunning):
 			resp = deletedWithSurvivors("the pod was deleted, but some of its processes may still be running")

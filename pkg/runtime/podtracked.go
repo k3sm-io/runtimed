@@ -80,8 +80,9 @@ func (r *Runtime) podUntracked(id image.PodID) bool {
 	return untracked
 }
 
-// errPodReapStoreUnreadable is podTracking's doubt when the pod-reap store
-// cannot be read for the pod.
+// errPodReapStoreUnreadable is podTracking's doubt when the pod-reap store, or a
+// record in it, cannot be read for the pod. What a record would say is then
+// unknown, a mark that the pod is still to be swept included.
 var errPodReapStoreUnreadable = errors.New("the pod reap store cannot be read")
 
 // errPodUnswept is podTracking's doubt when the last sweep for the pod's
@@ -108,12 +109,15 @@ func (r *Runtime) podTracking(id image.PodID) (untracked bool, doubt error) {
 	if !reaped || live || inFlight {
 		return false, nil
 	}
-	has, ok := r.podHasReapRecord(podID)
-	if !ok {
-		return false, errPodReapStoreUnreadable
-	}
-	if r.podUnswept(podID) {
+	// Asked before the store is listed: a remembered pod is unswept whatever the
+	// store says.
+	unswept, readable := r.podUnswept(podID)
+	if unswept {
 		return false, errPodUnswept
+	}
+	has, ok := r.podHasReapRecord(podID)
+	if !ok || has && !readable {
+		return false, errPodReapStoreUnreadable
 	}
 	if has {
 		return false, nil
