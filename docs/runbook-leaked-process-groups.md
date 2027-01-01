@@ -526,8 +526,9 @@ its own.
   had already found, so it can be empty of them. A pod delete then reports that
   a process may still be running. At a daemon start, and when a create fails
   after it started a container, the kept record is marked `"unswept": true`, and
-  the pod is swept again by the next create of the pod id or by the next daemon
-  start, whichever comes first. What that means for the pod:
+  the pod is swept again by the next create of the pod id, by a delete of it when
+  the daemon does not hold the pod, or by the next daemon start, whichever comes
+  first. What that means for the pod:
   - **The mark could not be written** (`record the survivors of the startup
     descendant sweep` or `record the survivors of a deleted pod's process tree`
     in the log, with an `err`): the daemon remembers the pod id instead, until it
@@ -546,9 +547,10 @@ its own.
     comes and the dir stays until you remove it: see "Removing a kept pod dir"
     below.
   - **A delete of a pod the daemon does not hold** (one not attached again after
-    a restart) sweeps again first. When the table can be read, the sweep kills
-    what it finds, and the record and the dir go. When it still cannot be read, or
-    something of the pod is still alive, the delete reports that processes of the
+    a restart) sweeps again first. When the sweep can look, it kills what
+    it finds, and the record and the dir go. When the table still cannot be read,
+    the sweep is blind, the pod dir or a reap store is gone, the pod's records
+    cannot be read, or something of the pod is still alive, the delete reports that processes of the
     pod may still be running, and logs `not removing a deleted pod's dir` with the
     reason. The record and the dir then stay, and the next delete that reaches
     the daemon, or the next daemon start, sweeps again.
@@ -556,8 +558,16 @@ its own.
   **Removing a kept pod dir.** Do not remove it by hand: while the doubt lasts,
   the dir is what the next sweep finds the pod's processes by. Restart the daemon
   first. Its start sweeps the pod if a reap record names it. Check that the log
-  has no new `could not read the process table` line for the pod. On an installed
-  server, then preview what can go, and check that the pod's UID is in the list:
+  of that start has none of these for the pod's UID: `could not read the process
+  table`, `sweep is blind`, `survived the sweep`. If it has one, keep the dir, go
+  by that line's entry in this section, and restart again once its cause is gone.
+
+  A pod with no directory of its UID under `<root>/podreap` before the restart is
+  not swept by that start, and the log says nothing of it. The daemon then cannot
+  tell whether a process of the pod still runs. Restart the Mac before you go on:
+  no process of the pod outlives that.
+
+  On an installed server, then preview what can go, and check that the pod's UID is in the list:
 
   ```
   sudo k3sm files reclaim
