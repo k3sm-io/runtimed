@@ -122,8 +122,13 @@ func (id podIdentity) present() bool {
 type podProbeVerdict int
 
 const (
-	// probeFailed: a query failed (the process exited, or libsandbox refused).
+	// probeFailed: the first query failed (the process exited, or libsandbox
+	// refused), so nothing is known about the process.
 	probeFailed podProbeVerdict = iota
+	// probeFailedLate: a later query failed, after the policy had allowed a stat
+	// of the pod's dir. Few processes that are not the pod's get that far, so
+	// this is most likely one of the pod's that could not be confirmed.
+	probeFailedLate
 	// probeNotSandboxed: the process runs under no Seatbelt policy.
 	probeNotSandboxed
 	// probeOtherPolicy: sandboxed, under a policy that is not the pod's.
@@ -155,14 +160,14 @@ func (id podIdentity) classify(probe podPolicyProbe, pid int) podProbeVerdict {
 	sb, any, ok := probe(pid, sandbox.PolicyReadMetadata, id.statCanary)
 	switch {
 	case !ok:
-		return probeFailed
+		return probeFailedLate
 	case !sb || any:
 		return probeOtherPolicy
 	}
 	sb, write, ok := probe(pid, sandbox.PolicyWriteData, id.writeCanary)
 	switch {
 	case !ok:
-		return probeFailed
+		return probeFailedLate
 	case !sb || write:
 		return probeOtherPolicy
 	}
@@ -209,8 +214,11 @@ type podProbeStats struct {
 	examined int
 	// sandboxed is how many answered as running under any Seatbelt policy.
 	sandboxed int
-	// failed is how many had a query fail although they still ran.
+	// failed is how many had a query fail, at any step, although they still ran.
 	failed int
+	// failedLate is how many of failed had already passed the first query
+	// (probeFailedLate).
+	failedLate int
 	// members is how many hold the pod's policy and predate the cutoff.
 	members int
 	// nodesGone is set when a node the identity names stopped being a real
@@ -239,18 +247,24 @@ func (s podProbeStats) blind() string {
 	return ""
 }
 
-// broken is the part of blind that is about the probe itself and not about some
-// processes: no query of this read was answered, or the answers were the same for
-// every process of a host that must have both kinds. It returns "" otherwise.
+// broken is the part of blind that leaves the whole read unusable: no query of it
+// was answered, a query failed for a process that had passed for the pod's until
+// then, or the answers were the same for every process of a host that must have
+// both kinds. It returns "" otherwise.
+//
+// "All sandboxed" is judged over the processes that answered (examined minus
+// failed): over all of them, one failed query would hide it.
 func (s podProbeStats) broken() string {
 	switch {
 	case s.examined == 0:
 		return ""
 	case s.failed == s.examined:
 		return "every policy query failed"
+	case s.failedLate > 0:
+		return "a policy query failed for a process that may be the pod's"
 	case s.examined >= podProbeBlindFloor && s.sandboxed == 0:
 		return "no process on the host answers as sandboxed"
-	case s.examined >= podProbeBlindFloor && s.sandboxed == s.examined:
+	case s.examined-s.failed >= podProbeBlindFloor && s.sandboxed == s.examined-s.failed:
 		return "every process on the host answers as sandboxed"
 	}
 	return ""
@@ -315,6 +329,9 @@ func (r *Runtime) podMembers(id podIdentity, s podSweep) ([]podMember, podProbeS
 		switch v {
 		case probeFailed:
 			st.failed++
+		case probeFailedLate:
+			st.failed++
+			st.failedLate++
 		case probeOtherPolicy:
 			st.sandboxed++
 		case probeMember:
@@ -386,27 +403,32 @@ type podSweepResult struct {
 	// table (podProbeStats.blind), if only for one process: a process of the pod
 	// may have been missed. Only settleUnswept acts on it (see inDoubt).
 	unlooked bool
-	// probeBroken is set when the policy probe gave no usable answer for the whole
-	// of the last read (podProbeStats.broken), so an empty survivors does not mean
+	// probeBroken is set when what the policy probe said left the last read
+	// unusable (podProbeStats.broken), so an empty survivors does not mean
 	// that none is left. unlooked is then set too.
 	probeBroken bool
 	// unidentified is set when the sweep had nothing to tell the pod's processes
 	// by: no process table or policy probe is wired, or the pod dir or a reap
 	// store was gone before it or by its end. It is not part of inDoubt, because
 	// repeating the sweep does not help while the dir is gone: a create refused
-	// for it, or a record kept for it at startup, would be so for good. Only
-	// settleUnswept, which would otherwise remove the pod's records, acts on it.
+	// for it, or a record kept for it at startup, would be so for good. Two
+	// callers act on it: settleUnswept, which would otherwise remove the pod's
+	// records, and the delete of a pod the daemon holds, which reports it
+	// (stopHostPod) and keeps nothing for it.
 	unidentified bool
+	// unwired is set, with unidentified, when that is only because no process
+	// table or policy probe is wired. The daemon always wires both.
+	unwired bool
 }
 
 // inDoubt reports whether the sweep could not look for the pod's processes
 // although the pod could be identified: the process table could not be read, or
-// the policy probe was broken for the whole read. Every caller of
+// what the policy probe said was unusable. Every caller of
 // sweepPodDescendants must treat such a result as "a process may still run",
 // never as "nothing is left".
 //
-// A query that failed for only some processes (unlooked without probeBroken) is
-// logged and is not doubt here. The query is private to macOS, and whether it
+// A first query that failed for only some processes (unlooked without probeBroken)
+// is logged and is not doubt here. The query is private to macOS, and whether it
 // always fails for some process of a healthy Mac is not measured. If it does,
 // doubt would make every pod delete on the node report a survivor and refuse every
 // create over a marked pod. The "sweep is blind" warning carries the count
@@ -427,7 +449,7 @@ const podSweepRounds = 8
 func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSweep) podSweepResult {
 	var res podSweepResult
 	if r.procTable == nil || r.policyProbe == nil {
-		res.unidentified = true
+		res.unidentified, res.unwired = true, true
 		return res
 	}
 	id, ok := r.podIdentityFor(podID)
@@ -482,6 +504,10 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		// A probe asked about a path that is gone answers "denied", so every
 		// process then reads as another pod's.
 		res.unidentified = stopped || !id.present()
+		if res.unidentified && !stopped {
+			r.log.Warn("pod descendant sweep ended without the pod dir or a reap store, so a pod process that left its process group may have been missed",
+				"pod", podID)
+		}
 		return res
 	}
 
@@ -540,7 +566,7 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 func (r *Runtime) reportPodProbe(podID string, st podProbeStats) {
 	if why := st.blind(); why != "" {
 		r.log.Warn("pod descendant sweep is blind: the Seatbelt policy probe gave no usable answer for some or all processes, so a pod process that left its process group may be missed",
-			"pod", podID, "why", why, "examined", st.examined, "sandboxed", st.sandboxed, "failed", st.failed)
+			"pod", podID, "why", why, "examined", st.examined, "sandboxed", st.sandboxed, "failed", st.failed, "failedLate", st.failedLate)
 		return
 	}
 	r.log.Debug("pod descendant sweep probed the process table",

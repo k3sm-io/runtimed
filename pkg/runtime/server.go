@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -530,7 +532,9 @@ type hostStop struct {
 // It returns how many of the pod's processes may still be running: the
 // survivors of the two sweeps, and a container's process whose exit was never
 // observed and that the process table does not show gone. It is at least 1 when
-// the descendant sweep could not look (podSweepResult.inDoubt).
+// the descendant sweep could not look (podSweepResult.inDoubt), or when it could
+// not identify the processes of a pod that may have had any
+// (podSweepResult.unidentified).
 func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	podID := p.box.GetPodId()
 
@@ -805,8 +809,17 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// not touch them) have served their purpose, except those that lead the
 	// next startup reap to a process that may still run (keepSurvivorRecords).
 	r.retirePodReapRecords(podID, survivors)
-	if swept.inDoubt() && len(left) == 0 {
-		// The sweep could not look, which is no evidence that nothing is left:
+	// A pod that could not be identified may have left a process too. The one
+	// exception is a pod with no container process on a node with no reap store:
+	// the first container of any pod makes the store, so nothing ever ran there.
+	unnamed := swept.unidentified && !swept.unwired
+	if unnamed && len(signalled) == 0 {
+		if _, err := os.Lstat(r.podReapRoot()); errors.Is(err, fs.ErrNotExist) {
+			unnamed = false
+		}
+	}
+	if (swept.inDoubt() || unnamed) && len(left) == 0 {
+		// An empty result of such a sweep is no evidence that nothing is left:
 		// report the one process that may be, as notShownGone does for a leader.
 		return 1
 	}
