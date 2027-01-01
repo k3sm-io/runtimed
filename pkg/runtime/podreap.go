@@ -1623,18 +1623,28 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	// compares a time taken in this process with the kernel's start times, and
 	// a clock step between the two would misplace a process. What the sweep
 	// leaves alive is recorded by exact instance for the next start.
+	//
+	// A sweep that could not read the process table keeps a record too, even
+	// with no survivor to name: the loops above may have dropped the pod's
+	// records, and a pod no record names is not swept again. Such a record does
+	// not refuse a create of the pod id once its group is empty
+	// (recordedGroupAlive), and the next container start of the pod then prunes
+	// it (podReapEntryDone).
 	for _, podID := range sweepIDs {
 		swept := r.sweepPodDescendants(context.Background(), podID,
 			podSweep{bornBefore: r.startedAtNano, bornBeforeMono: r.startedAtMono})
-		if len(swept.survivors) == 0 {
+		if len(swept.survivors) == 0 && !swept.unread {
 			continue
 		}
 		i := slices.IndexFunc(records, func(rec podProcRecord) bool { return rec.PodID == podID })
 		if i < 0 {
 			// A directory over the entry limit, with no usable record among the
-			// entries that were read: no group to file the survivors under.
-			r.log.Warn("processes of a pod survived the startup sweep and are not recorded: the pod has no usable reap record",
-				"pod", podID, "count", len(swept.survivors))
+			// entries that were read: no group to file the survivors under. The
+			// directory stays, so the next start sweeps the pod again.
+			if len(swept.survivors) > 0 {
+				r.log.Warn("processes of a pod survived the startup sweep and are not recorded: the pod has no usable reap record",
+					"pod", podID, "count", len(swept.survivors))
+			}
 			continue
 		}
 		r.recordStartupSurvivors(records[i], swept.survivors)
