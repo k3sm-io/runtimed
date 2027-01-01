@@ -933,7 +933,9 @@ func (r *Runtime) createPod(ctx context.Context, box *runtimev1.PodBox) (_ *pod,
 // published, within the pod's own grace (podDefaultGrace). Nothing is
 // published, because the pod was never ADDED, and the network, the shim dirs
 // and the pod dir are createPod's and CreatePod's own unwinds, so it sets
-// neither hook.
+// neither hook. When the stop's descendant sweep could not read the process
+// table, the pod id is remembered and its record marked as unswept, and CreatePod
+// keeps the pod dir, so that the next create of the id sweeps first.
 //
 // As in DeletePod, a main whose process has already exited (it ran to
 // completion before the refusal) is never signalled, because its group is

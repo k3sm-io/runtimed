@@ -551,8 +551,8 @@ func (r *Runtime) recordStartupSurvivors(rec podProcRecord, swept podSweepResult
 	}
 }
 
-// sweepUnsweptPod is CreatePod's second look at a pod id whose startup sweep
-// could not read the process table: one whose record is marked
+// sweepUnsweptPod is CreatePod's second look at a pod id whose startup sweep,
+// or whose sweep at the end of an earlier refused create, could not read the process table: one whose record is marked
 // (PodReapRecord.Unswept), or that is remembered because the mark could not be
 // written (Runtime.unsweptPods). It does nothing for any other pod id. It returns
 // ErrPodGroupStillAlive (wrapped) when the table still cannot be read, or when

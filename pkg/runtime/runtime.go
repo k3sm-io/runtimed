@@ -610,8 +610,9 @@ type Runtime struct {
 	// reapStoreMu.
 	reapLimitWarned map[string]bool
 	// unsweptPods holds the pods a descendant sweep could not look for and
-	// whose reap record may not say so (PodReapRecord.Unswept), because the
-	// mark could not be written. A create of one sweeps first, as it does over
+	// whose reap record may not say so (PodReapRecord.Unswept): the startup
+	// reap adds one when the mark could not be written, and a refused create's
+	// unwind adds every one, marked or not. A create of one sweeps first, as it does over
 	// a marked record (sweepUnsweptPod), which takes the pod out once it has its
 	// answer. It lasts as long as the daemon; the next start sweeps every pod a
 	// record names. Guarded by reapStoreMu.

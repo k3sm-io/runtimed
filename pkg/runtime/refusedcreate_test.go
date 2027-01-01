@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -468,6 +469,123 @@ func TestRefusedCreateLeavesNoLiveContainer(t *testing.T) {
 						t.Errorf("attempt %d: pgid %d exited on its own before the refusal but was signalled %v", attempt, pgid, sigs)
 					}
 				}
+			}
+		})
+	}
+}
+
+// TestFailedCreateUnwoundBlindKeepsThePodDir: a create that fails after it
+// spawned a container sweeps for processes that left their group. When that
+// sweep cannot read the process table, the pod dir stays, because it is what
+// identifies such a process, and the next create of the pod id sweeps before it
+// runs anything, whether or not the record could be marked. When the sweep has
+// its answer, the dir goes as before.
+func TestFailedCreateUnwoundBlindKeepsThePodDir(t *testing.T) {
+	const (
+		podID = "pod-blind-unwind"
+		first = 3001 // liveGroups' first spawn
+	)
+	for _, tc := range []struct {
+		name string
+		// blind: the process table cannot be read during the first create.
+		blind bool
+		// failWrites: no reap record can be written once that create fails.
+		failWrites bool
+	}{
+		{name: "the sweep has its answer"},
+		{name: "the sweep cannot look", blind: true},
+		{name: "the sweep cannot look and the record cannot be marked", blind: true, failWrites: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newLiveGroups(t)
+			// 100 and 101 stand for processes of the refused pod that left
+			// their group and tree; the rest are not the pod's.
+			h := newMixHost()
+			var unreadable, failWrites atomic.Bool
+			unreadable.Store(tc.blind)
+			rt := newTestRuntime(t, Deps{
+				Spawner:     g,
+				Waiter:      g,
+				SignalGroup: g.signal,
+				ProcGroup:   g.procGroup,
+				ProcTable: func() ([]supervisor.ProcEntry, bool) {
+					if unreadable.Load() {
+						return nil, false
+					}
+					return h.table()
+				},
+				ProcStartTime: h.start,
+				ProcSession:   h.session,
+				KillProcess:   h.kill,
+			})
+			// Registered after the runtime, so it runs before rt.Close.
+			t.Cleanup(g.exitAll)
+			failWritesOn(rt, &failWrites)
+			g.onFailSpawn = func() { failWrites.Store(tc.failWrites) }
+			// Derived by hand: the pod dir does not exist before the create.
+			podDir := filepath.Dir(derivedRootfs(t, rt, podID))
+			rt.policyProbe = fakeProbe(podIdentity{anchor: podDir, statCanary: rt.podReapRoot(), writeCanary: rt.cache.PodsRoot()}, podMix(podIdentity{}))
+			dirKept := func() bool {
+				t.Helper()
+				_, err := os.Lstat(podDir)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+				return err == nil
+			}
+
+			box := hostBinBox(rt, podID)
+			box.Containers = []*runtimev1.Container{
+				{Name: "c1", Image: "/bin/sleep"},
+				{Name: "c2", Image: NativeImage, Command: []string{"/bin/sleep", markFailSpawn}},
+			}
+			resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil || resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_SPAWN {
+				t.Fatalf("CreatePod = (%v, %v), want a SPAWN failure", resp, err)
+			}
+			if got := g.livePIDs(); len(got) != 0 {
+				t.Errorf("groups %v still run after the refusal", got)
+			}
+			if got := dirKept(); got != tc.blind {
+				t.Fatalf("pod dir kept = %v, want %v", got, tc.blind)
+			}
+			var wantAlive []int
+			if tc.blind {
+				wantAlive = []int{100, 101}
+			}
+			if got := alive(h, 100, 101); !slices.Equal(got, wantAlive) {
+				t.Errorf("escaped processes alive after the refusal = %v, want %v", got, wantAlive)
+			}
+
+			if tc.blind {
+				if !tc.failWrites {
+					recs, _, err := rt.listPodProcRecords()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(recs) != 1 || recs[0].Pgid != first || !recs[0].Unswept {
+						t.Errorf("records after the refusal = %+v, want group %d's, marked", recs, first)
+					}
+				}
+				// A retry that cannot look either runs nothing and keeps the dir.
+				failWrites.Store(false)
+				resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
+				if !errors.Is(err, ErrPodGroupStillAlive) {
+					t.Fatalf("retry while the table cannot be read = (%v, %v), want ErrPodGroupStillAlive", resp, err)
+				}
+				if got := g.spawned(); got != 1 {
+					t.Errorf("%d groups spawned after the refused retry, want the first create's 1", got)
+				}
+				if !dirKept() {
+					t.Error("the refused retry removed the pod dir")
+				}
+				unreadable.Store(false)
+			}
+
+			resp, err = rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
+			assertCreated(t, resp, err)
+			if got := alive(h, 100, 101, 200, 300, 400, 500); !slices.Equal(got, []int{200, 300, 400, 500}) {
+				t.Errorf("alive beside the created pod = %v, want every process but the refused pod's", got)
 			}
 		})
 	}

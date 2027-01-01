@@ -160,9 +160,9 @@ type PodReapRecord struct {
 	// the record only once none is. Absent from every record written before the
 	// field existed, which decodes as none.
 	Survivors []ReapSurvivor `json:"survivors,omitempty"`
-	// Unswept is set when the startup sweep for the pod's descendants could not
-	// read the process table, so a process of the pod may run that no record
-	// names. A create of the pod id sweeps again before anything else
+	// Unswept is set when a sweep for the pod's descendants, the startup reap's
+	// or a refused create's, could not read the process table, so a process of
+	// the pod may run that no record names. A create of the pod id sweeps again before anything else
 	// (sweepUnsweptPod), which clears it, and no container start prunes the
 	// record while it is set (podReapEntryDone). Absent from every record
 	// written before the field existed, which decodes as not set.
@@ -620,10 +620,14 @@ func (r *Runtime) withPodReapDirLocked(podID string, fn func(root, d *os.File)) 
 // removePodProcRecord drops a container's process-group record once its group
 // is observed empty (best-effort: a leftover record is harmless — the reap's
 // identity check drops it unsignaled). The pod's directory goes with its last
-// record.
+// record. A pod remembered as unswept keeps its records: the exit watcher of a
+// refused create's container may get here after the unwind has marked one.
 func (r *Runtime) removePodProcRecord(podID string, pgid int) {
 	r.reapStoreMu.Lock()
 	defer r.reapStoreMu.Unlock()
+	if r.unsweptPods[podID] {
+		return
+	}
 	r.withPodReapDirLocked(podID, func(root, d *os.File) {
 		_ = removePodReapEntry(d, podReapRecordName(pgid), 0)
 		r.dropEmptyPodReapDirLocked(root, d, podID)
@@ -732,6 +736,10 @@ type keptSurvivors struct {
 	// (containerProc.leaderStart).
 	leaderStart int64
 	survivors   []ReapSurvivor
+	// unswept marks the kept record (PodReapRecord.Unswept). Only a refused
+	// create's unwind sets it: a delete removes the pod dir, without which a
+	// later sweep cannot identify the pod's processes.
+	unswept bool
 }
 
 // retainPodProcRecord keeps a container's record (<podreap>/<podID>/<pgid>.json)
@@ -805,7 +813,7 @@ func readPodReapRecord(dir, name string) ([]byte, error) {
 
 // retirePodReapRecords is DeletePod's record teardown: every record of the pod
 // goes, except one whose container's tree left survivors, which is kept naming
-// them (retainPodProcRecord). Best-effort.
+// them, as retainPodProcRecord does. Best-effort.
 func (r *Runtime) retirePodReapRecords(podID string, keep map[int]keptSurvivors) {
 	if len(keep) == 0 {
 		r.removePodReapRecords(podID)
@@ -833,7 +841,11 @@ func (r *Runtime) retirePodReapRecords(podID string, keep map[int]keptSurvivors)
 	// itself, and recreates the directory if it has to.
 	r.reapStoreMu.Unlock()
 	for pgid, k := range keep {
-		if err := r.retainPodProcRecord(podID, k.container, pgid, k.leaderStart, k.survivors); err != nil {
+		err := r.updatePodProcRecord(podID, k.container, pgid, k.leaderStart, func(rec *podProcRecord) {
+			rec.Survivors = k.survivors
+			rec.Unswept = rec.Unswept || k.unswept
+		})
+		if err != nil {
 			r.log.Warn("record the survivors of a deleted pod's process tree", "pod", podID, "container", k.container, "err", err)
 		}
 	}

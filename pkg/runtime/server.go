@@ -125,7 +125,15 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		// This cleanup is also what clears an invalid reachability record the
 		// create refused (image.ErrPodReferencesInvalid), so a retry starts
 		// clean; a failure here leaves that record, so it is logged.
-		if existed && refusedForVolumeShape(err) {
+		//
+		// A pod the unwind could not sweep keeps its dir too: the next create
+		// sweeps first, and only the dir identifies the pod's processes. Any
+		// earlier note on the pod id was cleared by sweepUnsweptPod above, so a
+		// note here is this unwind's.
+		if r.unsweptRemembered(box.GetPodId()) {
+			r.log.Warn("keeping the directory of a pod that could not be created: the process table could not be read, so a process of it may still run; the next create of the pod looks again first",
+				"pod", box.GetPodId())
+		} else if existed && refusedForVolumeShape(err) {
 			r.log.Warn("keeping the directory an earlier run of the pod left; deleting the pod removes it", "pod", box.GetPodId())
 		} else {
 			r.removePodDirOrWarn(box.GetPodId())
@@ -710,6 +718,20 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 		left[pid] = struct{}{}
 	}
 	r.keepSurvivorRecords(podID, survivors, signalled, leaders, swept)
+	if s.ownCreate && swept.unread {
+		// The pod id is likely to be created again, and a process that left its
+		// group may still run: the next create must sweep first
+		// (sweepUnsweptPod). CreatePod keeps the pod dir on this note, because
+		// the sweep identifies the pod's processes by it. Noted before the
+		// records are written, so that no exit watcher removes a marked one.
+		// With no container process there is no record to mark, and the note,
+		// which ends with this daemon run, is all there is.
+		r.rememberUnswept(podID)
+		for pgid, k := range survivors {
+			k.unswept = true
+			survivors[pgid] = k
+		}
+	}
 
 	if s.swept != nil {
 		s.swept()
