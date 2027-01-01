@@ -674,13 +674,14 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// is how this sweep finds it (poddescendants.go). It gets whatever remains
 	// of the pod's grace between SIGTERM and SIGKILL. It runs before the reap
 	// records are retired and before DeletePod removes the pod dir, which the
-	// identity probe names.
+	// identity probe names. What it leaves alive is recorded by exact instance
+	// for the next startup reap, because nothing can identify it by policy
+	// once the pod dir is gone.
 	remaining := time.Until(deadline)
 	if remaining < 0 {
 		remaining = 0
 	}
-	var descendants []podMember
-	r.sweepPodDescendants(ctx, podID, podSweep{
+	swept := r.sweepPodDescendants(ctx, podID, podSweep{
 		grace: remaining,
 		mayProceed: func() bool {
 			r.mu.Lock()
@@ -694,18 +695,15 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 			q, live := r.pods[podID]
 			return (!live || q == p) && r.creating[podID] <= own
 		},
-		survived: func(members []podMember) {
-			descendants = members
-			for _, m := range members {
-				left[m.pid] = struct{}{}
-			}
-		},
 	})
+	for _, m := range swept.survivors {
+		left[m.pid] = struct{}{}
+	}
 	leaders := r.notShownGone(unobserved)
 	for _, pid := range leaders {
 		left[pid] = struct{}{}
 	}
-	r.keepSurvivorRecords(podID, survivors, signalled, leaders, descendants)
+	r.keepSurvivorRecords(podID, survivors, signalled, leaders, swept.survivors)
 
 	if s.swept != nil {
 		s.swept()
@@ -836,19 +834,13 @@ func (r *Runtime) keepSurvivorRecords(podID string, keep map[int]keptSurvivors, 
 			named[podMember{pid: s.Pid, start: s.StartUnixNano}] = true
 		}
 	}
-	var add []ReapSurvivor
+	var unnamed []podMember
 	for _, m := range descendants {
-		if named[m] {
-			continue
+		if !named[m] {
+			unnamed = append(unnamed, m)
 		}
-		// The reap re-checks the start and the session before it signals, so a
-		// pid reused since the sweep is never a target.
-		sid, ok := r.procSession(m.pid)
-		if !ok {
-			sid = 0
-		}
-		add = append(add, ReapSurvivor{Pid: m.pid, StartUnixNano: m.start, Sid: sid})
 	}
+	add := r.descendantSurvivors(unnamed)
 	if len(add) == 0 {
 		return
 	}

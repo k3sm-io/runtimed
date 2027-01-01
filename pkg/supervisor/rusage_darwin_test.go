@@ -20,6 +20,7 @@ package supervisor
 
 import (
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -183,4 +184,43 @@ func TestHostTimebaseIsUsable(t *testing.T) {
 		t.Fatalf("host mach timebase %d/%d is not usable", tb.Numer, tb.Denom)
 	}
 	t.Logf("host mach timebase = %d/%d", tb.Numer, tb.Denom)
+}
+
+// TestProcStartAbstimeIsTheMonotonicStart pins what the startup descendant
+// sweep relies on (pkg/runtime, podSweep.bornBeforeMono): a process's
+// ri_proc_start_abstime is on the clock AbstimeNow reads, so a child started
+// between two readings reports a start between them, and this process, which
+// started earlier, reports one before both. A kernel that changed the field's
+// clock or unit fails here instead of sparing or killing the wrong process.
+func TestProcStartAbstimeIsTheMonotonicStart(t *testing.T) {
+	self, ok := ProcStartAbstime(os.Getpid())
+	if !ok {
+		t.Fatal("ProcStartAbstime(self): not ok")
+	}
+	before := AbstimeNow()
+	if self == 0 || self >= before {
+		t.Fatalf("self started at %d, want a non-zero time before now (%d)", self, before)
+	}
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start a child: %v", err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	after := AbstimeNow()
+	child, ok := ProcStartAbstime(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("ProcStartAbstime(child): not ok")
+	}
+	if child < before || child > after {
+		t.Errorf("child started at %d, want within [%d, %d] (the readings around its start)", child, before, after)
+	}
+	if again, ok := ProcStartAbstime(cmd.Process.Pid); !ok || again != child {
+		t.Errorf("a second read gave %d (ok %v), want the same start %d", again, ok, child)
+	}
+	if _, ok := ProcStartAbstime(0x7FFFFFFE); ok {
+		t.Error("ProcStartAbstime(non-existent pid) is ok")
+	}
+	if _, ok := ProcStartAbstime(0); ok {
+		t.Error("ProcStartAbstime(0) is ok")
+	}
 }

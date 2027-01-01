@@ -789,6 +789,11 @@ func Generate(sp *runtimev1.SandboxProfile, opts GenerateOptions) (string, error
 	if err := validateExtraPaths(dataVol, protectedPrefixes, sp.GetExtraReadPaths(), sp.GetExtraWritePaths(), opts.ReadOnlyPaths, opts.WritePaths, opts.ReadPaths, opts.WriteFiles, opts.ReadFiles); err != nil {
 		return "", err
 	}
+	// The read-only sub-scope is the one group above rendered AFTER the
+	// protected denies, so it must not CONTAIN a protected tree either.
+	if err := validateReadOnlyScope(dataVol, protectedPrefixes, opts.ReadOnlyPaths); err != nil {
+		return "", err
+	}
 	// A writable mount root re-allows write after the read-only denies, so it
 	// must lie strictly inside the pod's own data volume: anything else could
 	// re-open a path the profile denies.
@@ -1845,6 +1850,33 @@ func validateExtraPaths(dataVol string, protectedPrefixes []string, groups ...[]
 				if underAnyForm(p, pre) {
 					return fmt.Errorf("%w: %q is under protected %q; relocate the runtime root off this prefix with the k3sm server --pod-root flag", ErrProtectedPath, raw, pre)
 				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateReadOnlyScope refuses a read-only sub-scope path that contains a
+// protected tree. validateExtraPaths refuses a path UNDER a protected prefix,
+// which is enough for the groups Generate renders before the protected denies:
+// an ancestor of a protected tree (the work-dir, /var/lib) is harmless there,
+// because the denies come later and win. The read-only sub-scope is rendered
+// after them (so its write deny wins inside the data volume), and its
+// (allow file-read*) on such an ancestor would be the last match for every
+// pod's dir, the reap stores and the control-plane trees. The runtime only ever
+// passes mounts inside the pod's own data volume here (mount.ScopeFor); this is
+// the sink that holds if a caller ever does not. Found by
+// TestNoProfileNamesAnotherPodsDir.
+func validateReadOnlyScope(dataVol string, protectedPrefixes, paths []string) error {
+	cleanData := filepath.Clean(dataVol)
+	for _, raw := range paths {
+		p := filepath.Clean(raw)
+		if p == "" || p == "." || isUnder(p, cleanData) {
+			continue
+		}
+		for _, pre := range protectedPrefixes {
+			if underAnyForm(pre, p) {
+				return fmt.Errorf("%w: read-only mount %q contains protected %q, and its read grant is rendered after that deny", ErrProtectedPath, raw, pre)
 			}
 		}
 	}
