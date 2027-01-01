@@ -1785,6 +1785,65 @@ func TestCallsDuringTheSweepOfADeleteAreHeldOff(t *testing.T) {
 	assertNoMarks(t, rt)
 }
 
+// TestWaitingDeleteGetsTheDoubt: a second delete that waits for the sweep of the
+// first gets the first one's reply, here that the pod's processes could not be
+// looked for. It does not sweep for itself and is not told of a success.
+func TestWaitingDeleteGetsTheDoubt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const podID = "pod-waited-doubt"
+		rt, _ := sweepRig(t, podID, newMixHost(), podMix)
+		if err := rt.ReapOrphanedPods(); err != nil {
+			t.Fatal(err)
+		}
+		rt.rememberUnswept(podID)
+		var reads atomic.Int32
+		release := make(chan struct{})
+		rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+			if reads.Add(1) == 1 {
+				<-release
+			}
+			return nil, false
+		}
+		type result struct {
+			resp *runtimev1.DeletePodResponse
+			err  error
+		}
+		start := func() chan result {
+			ch := make(chan result, 1)
+			go func() {
+				resp, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID})
+				ch <- result{resp, err}
+			}()
+			synctest.Wait()
+			return ch
+		}
+		first := start()
+		if n := reads.Load(); n != 1 {
+			t.Errorf("the first delete read the process table %d times, want it held in its first read", n)
+		}
+		second := start()
+		select {
+		case r := <-second:
+			t.Errorf("second DeletePod = (%v, %v) during the first one's sweep, want it to wait", r.resp, r.err)
+			second <- r
+		default:
+		}
+
+		close(release)
+		a, b := <-first, <-second
+		if a.err != nil || a.resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS {
+			t.Errorf("first DeletePod = (%v, %v), want the survivors reply", a.resp, a.err)
+		}
+		if b.err != nil || b.resp != a.resp {
+			t.Errorf("second DeletePod = (%p, %v), want the first's own response %p", b.resp, b.err, a.resp)
+		}
+		if n := reads.Load(); n != podTableReads {
+			t.Errorf("the process table was read %d times, want the %d tries of one sweep", n, podTableReads)
+		}
+		assertNoMarks(t, rt)
+	})
+}
+
 // TestContainerStartKeepsAnUnsweptRecord: the prune before a container start
 // takes the record of an empty group, but not one whose pod is still to be
 // swept, so a later step of that start that fails has not lost it.
