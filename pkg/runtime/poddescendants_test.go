@@ -419,39 +419,44 @@ func TestSweepPodDescendantsKillsOnlyThePods(t *testing.T) {
 }
 
 // TestSweepThatCannotReadTheTable: a process table that cannot be read shows
-// nothing, so a sweep whose last read failed says that it could not look, names
-// what an earlier read had found, and logs the failure once.
+// nothing. A failed read is tried again, and a sweep that gets its answer that
+// way is like any other. One that fails podTableReads times in a row ends the
+// sweep, which says once that it could not look and names what an earlier read
+// had found.
 func TestSweepThatCannotReadTheTable(t *testing.T) {
-	kill := func(pids ...int) []pidSignal {
-		var out []pidSignal
-		for _, pid := range pids {
-			out = append(out, pidSignal{pid, syscall.SIGKILL})
-		}
-		return out
-	}
+	const term, kill = syscall.SIGTERM, syscall.SIGKILL
+	never := func(int) bool { return false }
+	firstOnly := func(n int) bool { return n == 1 }
 	for _, tc := range []struct {
 		name  string
 		grace time.Duration
 		// readable says whether the n-th read, counted from 1, succeeds.
-		readable      func(n int) bool
+		readable func(n int) bool
+		// immortal: 101 survives SIGKILL.
+		immortal      bool
 		reregistered  bool
+		wantReads     int
 		wantUnread    bool
 		wantSurvivors []podMember
 		wantSignals   []pidSignal
 	}{
-		{name: "no read succeeds", readable: func(int) bool { return false }, wantUnread: true},
-		{name: "no read succeeds, with a grace", grace: time.Second, readable: func(int) bool { return false }, wantUnread: true},
-		{name: "the reads after the first signals fail", readable: func(n int) bool { return n == 1 }, wantUnread: true,
-			wantSurvivors: []podMember{{pid: 101, start: 11}}, wantSignals: kill(100, 101)},
-		{name: "the final read succeeds", readable: func(n int) bool { return n > 1 },
-			wantSurvivors: []podMember{{pid: 100, start: 10}, {pid: 101, start: 11}}},
-		{name: "the reads fail and the pod id was registered again", readable: func(n int) bool { return n == 1 }, reregistered: true,
-			wantUnread: true, wantSignals: kill(100, 101)},
+		{name: "two failed reads, then a normal sweep", readable: func(n int) bool { return n > 2 },
+			wantReads: 5, wantSignals: []pidSignal{{100, kill}, {101, kill}}},
+		{name: "two failed reads after the SIGTERM, then a normal sweep", grace: time.Second,
+			readable:  func(n int) bool { return n != 2 && n != 3 },
+			wantReads: 6, wantSignals: []pidSignal{{100, term}, {101, term}, {101, kill}}},
+		{name: "every read fails", readable: never, wantReads: podTableReads, wantUnread: true},
+		{name: "every read fails, with a grace", grace: time.Second, readable: never, wantReads: podTableReads, wantUnread: true},
+		{name: "every read after the first signals fails", readable: firstOnly, immortal: true,
+			wantReads: 1 + podTableReads, wantUnread: true,
+			wantSurvivors: []podMember{{pid: 101, start: 11}}, wantSignals: []pidSignal{{100, kill}, {101, kill}}},
+		{name: "the reads fail and the pod id was registered again", readable: firstOnly, immortal: true, reregistered: true,
+			wantReads: 1 + podTableReads, wantUnread: true, wantSignals: []pidSignal{{100, kill}, {101, kill}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newMixHost()
-				h.immortal = map[int]bool{101: true}
+				h.immortal = map[int]bool{101: tc.immortal}
 				rt, _, logs := sweepRigLogged(t, "pod-unread", h, podMix)
 				reads := 0
 				rt.procTable = func() ([]supervisor.ProcEntry, bool) {
@@ -464,20 +469,26 @@ func TestSweepThatCannotReadTheTable(t *testing.T) {
 				res := rt.sweepPodDescendants(context.Background(), "pod-unread", podSweep{grace: tc.grace, mayProceed: func() bool {
 					return !tc.reregistered || reads == 1
 				}})
+				if reads != tc.wantReads {
+					t.Errorf("the process table was read %d times, want %d", reads, tc.wantReads)
+				}
 				if res.unread != tc.wantUnread {
 					t.Errorf("unread = %v, want %v", res.unread, tc.wantUnread)
 				}
-				slices.SortFunc(res.survivors, func(a, b podMember) int { return a.pid - b.pid })
 				if !slices.Equal(res.survivors, tc.wantSurvivors) {
 					t.Errorf("survivors = %v, want %v", res.survivors, tc.wantSurvivors)
 				}
 				got := h.signals()
-				slices.SortFunc(got, func(a, b pidSignal) int { return a.pid - b.pid })
+				slices.SortStableFunc(got, func(a, b pidSignal) int { return a.pid - b.pid })
 				if !slices.Equal(got, tc.wantSignals) {
 					t.Errorf("signals = %v, want %v", got, tc.wantSignals)
 				}
-				if n := strings.Count(logs.String(), "could not read the process table"); n != 1 {
-					t.Errorf("the failed read was logged %d times, want once:\n%s", n, logs.String())
+				wantLogged := 0
+				if tc.wantUnread {
+					wantLogged = 1
+				}
+				if n := strings.Count(logs.String(), "could not read the process table"); n != wantLogged {
+					t.Errorf("the doubt was logged %d times, want %d:\n%s", n, wantLogged, logs.String())
 				}
 			})
 		})
@@ -992,6 +1003,66 @@ func TestStartupReapSaysWhenSurvivorsCannotBeRecorded(t *testing.T) {
 		}
 		if len(entries) != maxPodReapDirEntries+1 {
 			t.Errorf("%d entries in the record directory, want the %d it had", len(entries), maxPodReapDirEntries+1)
+		}
+	})
+}
+
+// TestStartupSweepThatCouldNotLookIsRepeated: a pod whose startup sweep could
+// not read the process table keeps a record, though its recorded group is gone,
+// so the next start sweeps it again and then drops the record. The kept record
+// does not refuse a create of the pod id.
+func TestStartupSweepThatCouldNotLookIsRepeated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const podID = "pod-again"
+		h := newMixHost()
+		rt, _, logs := sweepRigLogged(t, podID, h, podMix)
+		readable := false
+		rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+			if !readable {
+				return nil, false
+			}
+			return h.table()
+		}
+		rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
+		if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1}); err != nil {
+			t.Fatal(err)
+		}
+		records := func() []podProcRecord {
+			t.Helper()
+			recs, _, err := rt.listPodProcRecords()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return recs
+		}
+
+		if err := rt.ReapOrphanedPods(); err != nil {
+			t.Fatal(err)
+		}
+		if s := h.signals(); len(s) != 0 {
+			t.Errorf("signals %v sent by a sweep that could not look", s)
+		}
+		if n := strings.Count(logs.String(), "could not read the process table"); n != 1 {
+			t.Errorf("the doubt was logged %d times, want once:\n%s", n, logs.String())
+		}
+		recs := records()
+		if len(recs) != 1 || recs[0].Pgid != 4242 || recs[0].StartUnixNano != 1 || len(recs[0].Survivors) != 0 {
+			t.Fatalf("records after the first start = %+v, want the pod's one, naming no survivor", recs)
+		}
+		if err := rt.refuseBesideLiveNativeGroup(podID); err != nil {
+			t.Errorf("create guard over the kept record = %v, want no refusal: its group is empty", err)
+		}
+
+		// The next start. ReapOrphanedPods runs this once per Runtime.
+		readable = true
+		if err := rt.reapOrphanedPodsOnce(); err != nil {
+			t.Fatal(err)
+		}
+		if got := alive(h, 100, 101, 200, 300, 400, 500); !slices.Equal(got, []int{200, 300, 400, 500}) {
+			t.Errorf("alive after the second start = %v, want every process but the pod's", got)
+		}
+		if recs := records(); len(recs) != 0 {
+			t.Errorf("records after the second start = %+v, want none", recs)
 		}
 	})
 }

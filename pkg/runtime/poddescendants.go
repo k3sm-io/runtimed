@@ -260,13 +260,21 @@ func (r *Runtime) predates(s podSweep, e supervisor.ProcEntry) bool {
 	return s.bornBefore != 0 && e.StartUnixNano < s.bornBefore
 }
 
+// podTableReads is how many times in a row one look at the process table is
+// tried before the sweep gives up. The tries follow each other at once: the
+// package has no clock seam to wait on.
+const podTableReads = 3
+
 // podMembers lists the live processes whose policy is id's and that predate
 // the sweep's cutoff, with what the probe said over the whole table. ok is
-// false when the table could not be read or the identity's nodes went away
-// (podProbeStats.nodesGone tells the two apart).
+// false when the table could not be read in podTableReads tries or the
+// identity's nodes went away (podProbeStats.nodesGone tells the two apart).
 func (r *Runtime) podMembers(id podIdentity, s podSweep) ([]podMember, podProbeStats, bool) {
 	var st podProbeStats
 	entries, ok := r.procTable()
+	for n := 1; !ok && n < podTableReads; n++ {
+		entries, ok = r.procTable()
+	}
 	if !ok {
 		return nil, st, false
 	}
@@ -353,8 +361,9 @@ type podSweepResult struct {
 	// sweep ended. Empty when the sweep was aborted. When unread is set they are
 	// only the ones an earlier read listed that still run.
 	survivors []podMember
-	// unread is set when the sweep's last read of the process table failed: it
-	// could not look, so an empty survivors does not mean that none is left.
+	// unread is set when the process table could not be read, in podTableReads
+	// tries, which ends the sweep: it could not look, so an empty survivors does
+	// not mean that none is left.
 	unread bool
 }
 
@@ -379,12 +388,13 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 			"pod", podID)
 		return res
 	}
-	reported, warned, unreadLogged, stopped := false, false, false, false
+	reported, warned, stopped := false, false, false
 	var last []podMember // what the last read that succeeded listed
 	// list reads the table. It reports once per sweep what the probe said, and
-	// once more if a later read is the first to find the probe blind.
+	// once more if a later read is the first to find the probe blind. Once the
+	// table could not be read it is not read again.
 	list := func() ([]podMember, bool) {
-		if stopped {
+		if stopped || res.unread {
 			return nil, false
 		}
 		members, st, ok := r.podMembers(id, s)
@@ -394,13 +404,10 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 				"pod", podID)
 			return nil, false
 		}
-		res.unread = !ok
 		if !ok {
-			if !unreadLogged {
-				unreadLogged = true
-				r.log.Warn("pod descendant sweep could not read the process table, so a pod process that left its process group may still run",
-					"pod", podID)
-			}
+			res.unread = true
+			r.log.Warn("pod descendant sweep could not read the process table, so a pod process that left its process group may still run",
+				"pod", podID)
 			return nil, false
 		}
 		last = members
@@ -520,7 +527,8 @@ func mergeSurvivors(have, add []ReapSurvivor) []ReapSurvivor {
 // the pod dir is gone by then. Until they exit, the create guard refuses the
 // pod id beside them, as it does after a delete. rec is any record of the pod
 // from this start. Its own file may be gone by now, so its leader start goes
-// with it (retainPodProcRecord).
+// with it (retainPodProcRecord). left is empty when the sweep could not look:
+// the record then only keeps the pod id for the next start to sweep.
 func (r *Runtime) recordStartupSurvivors(rec podProcRecord, left []podMember) {
 	survivors := mergeSurvivors(slices.Clone(rec.Survivors), r.descendantSurvivors(left))
 	if err := r.retainPodProcRecord(rec.PodID, rec.Container, rec.Pgid, rec.StartUnixNano, survivors); err != nil {

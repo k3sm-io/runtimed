@@ -517,11 +517,14 @@ its own.
   deleted pod is not found. In the last case one may have been missed. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
   on that macOS version: those tests compare the probe with what the kernel
   enforces and say which assumption broke.
-- **`pod descendant sweep could not read the process table`**: the daemon could
-  not look for such processes, so one may still run. A pod delete then reports
-  that a process may still be running, and keeps one of the pod's reap records.
-  The record names only survivors the sweep had already found, so it can be
-  empty of them.
+- **`pod descendant sweep could not read the process table`**: three tries in a
+  row failed, so the daemon could not look for such processes and one may still
+  run. One of the pod's reap records is kept. It names only survivors the sweep
+  had already found, so it can be empty of them. A pod delete then reports that
+  a process may still be running. After a daemon start, the next start sweeps the
+  pod again. A kept record that names no survivor does not refuse a create of
+  the pod id once its process group is empty, and the next container start of
+  that pod removes it.
 - **`pod processes outside its process group survived the sweep`**: the sweep
   sent `SIGKILL` and a process was still there. Its pid, start time and session
   are recorded in one of the pod's reap records (`survivors` in
