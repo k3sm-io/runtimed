@@ -570,8 +570,8 @@ func TestFailedCreateUnwoundBlindKeepsThePodDir(t *testing.T) {
 				// A retry that cannot look either runs nothing and keeps the dir.
 				failWrites.Store(false)
 				resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
-				if !errors.Is(err, ErrPodGroupStillAlive) {
-					t.Fatalf("retry while the table cannot be read = (%v, %v), want ErrPodGroupStillAlive", resp, err)
+				if !errors.Is(err, ErrPodNotSwept) {
+					t.Fatalf("retry while the table cannot be read = (%v, %v), want ErrPodNotSwept", resp, err)
 				}
 				if got := g.spawned(); got != 1 {
 					t.Errorf("%d groups spawned after the refused retry, want the first create's 1", got)

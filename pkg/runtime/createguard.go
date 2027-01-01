@@ -94,8 +94,8 @@ func (e *podCreateInFlightError) GRPCStatus() *status.Status {
 // removed, see docs/runbook-leaked-process-groups.md).
 //
 // A pod id whose startup sweep for descendants could not read the process table
-// is swept again first, which kills what it finds. The create is refused with
-// this error when the table still cannot be read (sweepUnsweptPod).
+// is swept again first, which kills what it finds (sweepUnsweptPod). When the
+// table still cannot be read, the create is refused with ErrPodNotSwept instead.
 //
 // FAIL CLOSED per pod id: a record directory for this id that exists but
 // cannot be read or holds anything the daemon does not write there
@@ -115,6 +115,16 @@ func (e *podCreateInFlightError) GRPCStatus() *status.Status {
 // publish it in the pod's status, which anyone holding pods/get can read, so
 // the record directory, the process group and the reason go to the daemon log.
 var ErrPodGroupStillAlive = errors.New("runtime: a recorded process group of the pod is still alive")
+
+// ErrPodNotSwept is returned (wrapped) by CreatePod for a pod id whose old
+// processes could not be looked for: the process table could not be read when
+// the daemon last swept the pod, and still cannot. Nothing says that one is
+// alive, and nothing says that none is, so the create is refused as it is for
+// ErrPodGroupStillAlive, and a later CreatePod looks again (sweepUnsweptPod).
+//
+// The returned error carries the pod id and this sentinel only, for the reason
+// ErrPodGroupStillAlive gives.
+var ErrPodNotSwept = errors.New("runtime: the process table could not be read, so an old process of the pod may still be alive")
 
 // liveRecordedGroup is one recorded group the create guard found alive.
 type liveRecordedGroup struct {

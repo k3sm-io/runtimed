@@ -555,9 +555,10 @@ func (r *Runtime) recordStartupSurvivors(rec podProcRecord, swept podSweepResult
 // or whose sweep at the end of an earlier refused create, could not read the process table: one whose record is marked
 // (PodReapRecord.Unswept), or that is remembered because the mark could not be
 // written (Runtime.unsweptPods). It does nothing for any other pod id. It returns
-// ErrPodGroupStillAlive (wrapped) when the table still cannot be read, or when
-// the result cannot be recorded; the pod id then stays marked or remembered and
-// the next create tries again. Otherwise the mark and the note are cleared,
+// ErrPodNotSwept (wrapped) when the table still cannot be read, and
+// ErrPodGroupStillAlive (wrapped) when it could but the result cannot be
+// recorded; the pod id then stays marked or remembered and the next create tries
+// again. Otherwise the mark and the note are cleared,
 // what the sweep left alive is recorded, and refuseBesideLiveNativeGroup
 // decides on it, so it must run before that, and both before createPod, whose
 // failure removes the pod dir that identifies the pod's processes.
@@ -583,6 +584,10 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 		marked = records[:min(1, len(records))]
 	}
 	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
+	refusal := ErrPodGroupStillAlive
+	if swept.unread {
+		refusal = ErrPodNotSwept
+	}
 	for i, rec := range marked {
 		rec.PodID = podID // a record that names no pod is its directory's
 		res := podSweepResult{unread: swept.unread}
@@ -592,13 +597,13 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 		if err := r.recordSweep(rec, res); err != nil {
 			r.log.Warn("not creating a pod: the result of its repeated descendant sweep could not be recorded",
 				"pod", podID, "recordDir", dir, "err", err)
-			return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+			return fmt.Errorf("create pod %s: %w", podID, refusal)
 		}
 	}
 	if swept.unread {
 		r.log.Warn("not creating a pod: the process table could not be read when its processes were last looked for and still cannot, so an old process of it may be alive",
 			"pod", podID, "recordDir", dir)
-		return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+		return fmt.Errorf("create pod %s: %w", podID, refusal)
 	}
 	if len(marked) == 0 && len(swept.survivors) > 0 {
 		// No record names them, so the create guard cannot see them. The pod id

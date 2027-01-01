@@ -1185,16 +1185,17 @@ func TestCreateOverAnUnreadRecordSweepsAgain(t *testing.T) {
 		// readable: the process table can be read at the create.
 		readable bool
 		immortal bool
-		wantErr  bool
+		// wantErr is the refusal, nil when the create succeeds.
+		wantErr error
 		// wantAlive are the pod's old processes left after the create.
 		wantAlive []int
 		// wantMark: the record still says that the pod is to be swept.
 		wantMark      bool
 		wantSurvivors []ReapSurvivor
 	}{
-		{name: "the table still cannot be read", wantErr: true, wantAlive: []int{100, 101}, wantMark: true},
+		{name: "the table still cannot be read", wantErr: ErrPodNotSwept, wantAlive: []int{100, 101}, wantMark: true},
 		{name: "the table can be read", readable: true},
-		{name: "a process outlives the second sweep", readable: true, immortal: true, wantErr: true, wantAlive: []int{101},
+		{name: "a process outlives the second sweep", readable: true, immortal: true, wantErr: ErrPodGroupStillAlive, wantAlive: []int{101},
 			wantSurvivors: []ReapSurvivor{{Pid: 101, StartUnixNano: 11, Sid: 101}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1236,18 +1237,18 @@ func TestCreateOverAnUnreadRecordSweepsAgain(t *testing.T) {
 			if got := alive(h, 200, 300, 400, 500); !slices.Equal(got, []int{200, 300, 400, 500}) {
 				t.Errorf("other processes alive after the create = %v, want all of them", got)
 			}
-			if !tc.wantErr {
+			if tc.wantErr == nil {
 				assertCreated(t, resp, err)
 				if names := reapEntryNames(t, rt, podID); slices.Contains(names, "4242.json") {
 					t.Errorf("reap records = %v, want the old group's pruned once the sweep had its answer", names)
 				}
 				return
 			}
-			if !errors.Is(err, ErrPodGroupStillAlive) {
-				t.Fatalf("CreatePod = (%v, %v), want ErrPodGroupStillAlive", resp, err)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("CreatePod = (%v, %v), want %v", resp, err, tc.wantErr)
 			}
 			// Nothing but the pod id and the fixed text: a pod's owner reads it.
-			if want := "create pod " + podID + ": " + ErrPodGroupStillAlive.Error(); err.Error() != want {
+			if want := "create pod " + podID + ": " + tc.wantErr.Error(); err.Error() != want {
 				t.Errorf("refusal = %q, want exactly %q", err, want)
 			}
 			if _, ok := rt.lookupPod(podID); ok {
@@ -1302,9 +1303,9 @@ func TestCreateAfterAFailedMarkWriteSweepsAgain(t *testing.T) {
 		wantMark bool
 	}{
 		{name: "both work again", readable: true, writable: true},
-		{name: "the table still cannot be read", writable: true, wantErr: ErrPodGroupStillAlive, wantAlive: []int{100, 101}, wantMark: true},
+		{name: "the table still cannot be read", writable: true, wantErr: ErrPodNotSwept, wantAlive: []int{100, 101}, wantMark: true},
 		{name: "the record still cannot be written", readable: true, wantErr: ErrPodGroupStillAlive},
-		{name: "neither works yet", wantErr: ErrPodGroupStillAlive, wantAlive: []int{100, 101}},
+		{name: "neither works yet", wantErr: ErrPodNotSwept, wantAlive: []int{100, 101}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newMixHost()
