@@ -1585,6 +1585,113 @@ func TestDeleteOfAnUnsweptPodSaysSo(t *testing.T) {
 	}
 }
 
+// TestDeleteThatCouldNotLookKeepsTheDoubt: a delete of an unswept pod that gets
+// no answer about the pod's processes says so, each time, and removes nothing a
+// later sweep needs, whatever kept it from looking.
+func TestDeleteThatCouldNotLookKeepsTheDoubt(t *testing.T) {
+	const (
+		podID  = "pod-unlooked"
+		pgid   = 4242
+		record = "4242.json"
+		want   = "the pod was deleted, but its processes could not be looked for and may still be running"
+	)
+	marked := func(t *testing.T, rt *Runtime) {
+		t.Helper()
+		if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: 1, Unswept: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// setup runs after the startup reap, which found nothing.
+		setup func(t *testing.T, rt *Runtime, id podIdentity, reapDir string)
+		// dirGone: the setup removes the pod dir.
+		dirGone bool
+		// wantRecord is the path under the pod's reap dir that must stay.
+		wantRecord string
+		// wantAlive are the pod's processes left after the deletes.
+		wantAlive []int
+	}{
+		{name: "every policy query fails", wantRecord: record, wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, _ podIdentity, _ string) {
+				marked(t, rt)
+				rt.policyProbe = func(int, sandbox.PolicyOp, string) (bool, bool, bool) { return false, false, false }
+			}},
+		{name: "the policy query fails for one running process", wantRecord: record,
+			setup: func(t *testing.T, rt *Runtime, id podIdentity, _ string) {
+				marked(t, rt)
+				answers := podMix(id)
+				delete(answers, 300)
+				rt.policyProbe = fakeProbe(id, answers)
+			}},
+		{name: "no policy probe is wired", wantRecord: record, wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, _ podIdentity, _ string) {
+				marked(t, rt)
+				rt.policyProbe = nil
+			}},
+		{name: "the pod dir is gone", dirGone: true, wantRecord: record, wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, id podIdentity, _ string) {
+				marked(t, rt)
+				if err := os.RemoveAll(id.anchor); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "the pod dir goes away during the sweep", dirGone: true, wantRecord: record, wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, id podIdentity, _ string) {
+				marked(t, rt)
+				// As the real probe does, deny every path that is not there.
+				probe, table := rt.policyProbe, rt.procTable
+				rt.policyProbe = func(pid int, op sandbox.PolicyOp, path string) (bool, bool, bool) {
+					sandboxed, allowed, ok := probe(pid, op, path)
+					_, err := os.Lstat(path)
+					return sandboxed, allowed && err == nil, ok
+				}
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+					if err := os.RemoveAll(id.anchor); err != nil {
+						t.Error(err)
+					}
+					return table()
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMixHost()
+			rt, id, logs := sweepRigLogged(t, podID, h, podMix)
+			rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
+			if err := rt.ReapOrphanedPods(); err != nil {
+				t.Fatal(err)
+			}
+			reapDir, err := rt.podReapDir(podID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, rt, id, reapDir)
+
+			for range 2 {
+				assertDeleteReply(t, rt, podID, want)
+			}
+
+			if got := alive(h, 100, 101); !slices.Equal(got, tc.wantAlive) {
+				t.Errorf("the pod's processes alive after the deletes = %v, want %v", got, tc.wantAlive)
+			}
+			if got := alive(h, 200, 300, 400, 500); len(got) != 4 {
+				t.Errorf("other processes alive after the deletes = %v, want all of them", got)
+			}
+			if !tc.dirGone {
+				if _, err := os.Lstat(id.anchor); err != nil {
+					t.Errorf("the pod dir was not kept: %v", err)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(reapDir, tc.wantRecord)); err != nil {
+				t.Errorf("the reap record was not kept: %v", err)
+			}
+			if n := strings.Count(logs.String(), "not removing a deleted pod's dir"); n != 2 {
+				t.Errorf("%d warnings about the kept dir, want one for each delete:\n%s", n, logs.String())
+			}
+		})
+	}
+}
+
 // TestCallsDuringTheSweepOfADeleteAreHeldOff: while the delete of an unswept pod
 // sweeps, a second delete of the id waits for its answer, never taking a success
 // it has not earned, and a create is refused, so the sweep cannot meet the

@@ -366,6 +366,13 @@ type podSweepResult struct {
 	// tries, which ends the sweep: it could not look, so an empty survivors does
 	// not mean that none is left.
 	unread bool
+	// unlooked is set when the sweep read the table, or had no need to, but what
+	// it says of the pod proves nothing: no process table or policy probe is
+	// wired, the pod dir or a reap store was gone before it or by its end, or the
+	// probe was blind in the last read (podProbeStats.blind). Each is logged, but
+	// only settleUnswept acts on it, because it discards what a later sweep would
+	// need.
+	unlooked bool
 }
 
 // podSweepRounds bounds the SIGKILL passes: a member forked between one table
@@ -381,10 +388,12 @@ const podSweepRounds = 8
 func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSweep) podSweepResult {
 	var res podSweepResult
 	if r.procTable == nil || r.policyProbe == nil {
+		res.unlooked = true
 		return res
 	}
 	id, ok := r.podIdentityFor(podID)
 	if !ok {
+		res.unlooked = true
 		r.log.Warn("pod descendant sweep skipped: the pod dir or a reap store is gone, so its processes cannot be identified",
 			"pod", podID)
 		return res
@@ -412,7 +421,9 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 			return nil, false
 		}
 		last = members
-		if blind := st.blind() != ""; !reported || blind && !warned {
+		blind := st.blind() != ""
+		res.unlooked = blind // the last read decides
+		if !reported || blind && !warned {
 			reported, warned = true, blind
 			r.reportPodProbe(podID, st)
 		}
@@ -428,6 +439,9 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 	signalled := make(map[podMember]struct{})
 	finish := func() podSweepResult {
 		res.signalled = len(signalled)
+		// A probe asked about a path that is gone answers "denied", so every
+		// process then reads as another pod's.
+		res.unlooked = res.unlooked || stopped || !id.present()
 		return res
 	}
 
@@ -619,14 +633,14 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 // settleUnswept is sweepUnsweptPod for a DeletePod of a pod id this daemon does
 // not hold. It sweeps again, and when nothing of the pod is left it retires the
 // pod's reap records and ends the mark and the note, so the pod dir can go. It
-// returns errPodUnswept when the process table still cannot be read, and
-// errPodStillRunning when a process outlived the sweep or a recorded group is
+// returns errPodUnswept when the process table still cannot be read or the sweep
+// did not really look (podSweepResult.unlooked), and errPodStillRunning when a process outlived the sweep or a recorded group is
 // still alive, which is not signalled, as at startup. The mark or the note then
 // stands, so a later delete or create sweeps again, and the records name what is
 // known to live.
 //
 // The caller holds the removingDir mark of podID, which keeps every create of it
-// out, no pod is registered under it, and the startup reap has run, so as in
+// out, no pod is registered under it, and the startup reap has begun, so as in
 // sweepUnsweptPod no process with the pod's policy is a new pod's.
 func (r *Runtime) settleUnswept(ctx context.Context, podID string) error {
 	dir, err := r.podReapDir(podID)
@@ -654,6 +668,8 @@ func (r *Runtime) settleUnswept(ctx context.Context, podID string) error {
 		return errPodUnswept
 	case len(swept.survivors) > 0:
 		return errPodStillRunning
+	case swept.unlooked:
+		return errPodUnswept
 	}
 	owned := r.ownedPgids()
 	for _, rec := range records {
