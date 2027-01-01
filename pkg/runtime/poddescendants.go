@@ -526,9 +526,10 @@ func mergeSurvivors(have, add []ReapSurvivor) []ReapSurvivor {
 // sweep left alive, so the next start retries them by exact instance even if
 // the pod dir is gone by then. Until they exit, the create guard refuses the
 // pod id beside them, as it does after a delete. rec is any record of the pod
-// from this start. Its own file may be gone by now, so its leader start goes
-// with it (retainPodProcRecord). left is empty when the sweep could not look:
-// the record then only keeps the pod id for the next start to sweep.
+// from this start, whose file is still there: the reap removes none before the
+// sweeps have ended, and a write that fails leaves it as it was. left is empty
+// when the sweep could not look: the record then only keeps the pod id for the
+// next start to sweep.
 func (r *Runtime) recordStartupSurvivors(rec podProcRecord, left []podMember) {
 	survivors := mergeSurvivors(slices.Clone(rec.Survivors), r.descendantSurvivors(left))
 	if err := r.retainPodProcRecord(rec.PodID, rec.Container, rec.Pgid, rec.StartUnixNano, survivors); err != nil {

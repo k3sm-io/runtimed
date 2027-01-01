@@ -944,8 +944,7 @@ func TestStartupReapSweepsByTheMonotonicCutoff(t *testing.T) {
 		if len(recs) != 1 || !slices.Equal(recs[0].Survivors, want) {
 			t.Fatalf("records after the startup reap = %+v, want one naming %+v", recs, want)
 		}
-		// The reap dropped the gone group's record, so the leader start comes
-		// from the record this start read.
+		// The gone group's record is kept to name the survivor.
 		if recs[0].Pgid != 4242 || recs[0].StartUnixNano != 1 {
 			t.Errorf("record = %+v, want group 4242 with the leader start 1", recs[0])
 		}
@@ -1065,4 +1064,107 @@ func TestStartupSweepThatCouldNotLookIsRepeated(t *testing.T) {
 			t.Errorf("records after the second start = %+v, want none", recs)
 		}
 	})
+}
+
+// TestStartupReapKeepsOldRecordsUntilTheSweepEnds: the record of a group that
+// needs nothing more is still on disk whenever the descendant sweep reads the
+// process table, so a daemon that dies there has not lost the pod id. It goes
+// once the sweep has found nothing left, and stays as it was when the sweep
+// could not look, even if the rewrite fails.
+func TestStartupReapKeepsOldRecordsUntilTheSweepEnds(t *testing.T) {
+	const (
+		podID = "pod-order"
+		pgid  = 4242
+		start = int64(77)
+	)
+	for _, tc := range []struct {
+		name string
+		// leaderAlive: the recorded group still runs, so the reap kills it.
+		leaderAlive bool
+		readable    bool
+		// blockWrite makes every write of the record fail.
+		blockWrite bool
+		wantKept   bool
+	}{
+		{name: "an empty group, and the sweep gets its answer", readable: true},
+		{name: "a killed group, and the sweep gets its answer", leaderAlive: true, readable: true},
+		{name: "an empty group, and the sweep cannot look", wantKept: true},
+		{name: "a killed group, and the sweep cannot look", leaderAlive: true, wantKept: true},
+		{name: "the sweep cannot look and the record cannot be written", blockWrite: true, wantKept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newMixHost()
+				rt, _ := sweepRig(t, podID, h, podMix)
+				rt.procGroup = func(int) ([]supervisor.ProcMember, bool) {
+					if !tc.leaderAlive {
+						return nil, true
+					}
+					return []supervisor.ProcMember{{Pid: pgid, StartUnixNano: start}}, true
+				}
+				killed := 0
+				rt.signalGroup = func(int, os.Signal) error {
+					killed++
+					return nil
+				}
+				rec := podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: start, RuntimeVersion: "old-build", ShimDir: "/nonexistent/shim"}
+				if err := rt.writePodProcRecord(rec); err != nil {
+					t.Fatal(err)
+				}
+				if tc.blockWrite {
+					// A directory in the tmp file's place.
+					dir, err := rt.podReapDir(podID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("%d%s", pgid, podReapTmpSuffix)), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				records := func() []podProcRecord {
+					t.Helper()
+					recs, _, err := rt.listPodProcRecords()
+					if err != nil {
+						t.Fatal(err)
+					}
+					return recs
+				}
+				reads := 0
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+					reads++
+					if recs := records(); len(recs) != 1 {
+						t.Errorf("read %d of the process table: %d records on disk, want the pod's one", reads, len(recs))
+					}
+					if !tc.readable {
+						return nil, false
+					}
+					return h.table()
+				}
+
+				if err := rt.ReapOrphanedPods(); err != nil {
+					t.Fatal(err)
+				}
+				if reads == 0 {
+					t.Error("the process table was never read")
+				}
+				if tc.leaderAlive != (killed == 1) {
+					t.Errorf("the recorded group was signalled %d times, leader alive = %v", killed, tc.leaderAlive)
+				}
+				recs := records()
+				if !tc.wantKept {
+					if len(recs) != 0 {
+						t.Errorf("records after the reap = %+v, want none", recs)
+					}
+					return
+				}
+				if len(recs) != 1 {
+					t.Fatalf("records after the reap = %+v, want the pod's one", recs)
+				}
+				got := recs[0]
+				if got.Pgid != rec.Pgid || got.StartUnixNano != rec.StartUnixNano || got.RuntimeVersion != rec.RuntimeVersion || got.ShimDir != rec.ShimDir {
+					t.Errorf("the kept record = %+v, want the fields of %+v", got, rec)
+				}
+			})
+		})
+	}
 }

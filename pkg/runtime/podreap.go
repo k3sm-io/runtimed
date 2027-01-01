@@ -1555,6 +1555,10 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 
 	records, pinned := r.reapRecordedSurvivors(store.records)
 	kill, drop, keepWarn := startupPodReapDecision(records, owned, r.procGroup)
+	// done are the records whose group needs nothing more. Their files stay
+	// until the descendant sweeps below have ended: until then they are all that
+	// names their pod to the next start, should this one die or a write fail.
+	var done []podProcRecord
 	for _, rec := range kill {
 		if !r.mayReapGroup(rec.Pgid) {
 			r.log.Warn("startup pod reap: refusing to signal a recorded process group that is out of range or the daemon's own (record kept)",
@@ -1586,7 +1590,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 			continue
 		}
 		if !pinned[keyOf(rec)] {
-			r.removePodProcRecord(rec.PodID, rec.Pgid)
+			done = append(done, rec)
 		}
 	}
 	for _, rec := range keepWarn {
@@ -1597,7 +1601,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 				r.log.Warn("startup pod reap: dropping a record whose process group is not the pod's (nothing signalled)",
 					"pod", rec.PodID, "container", rec.Container, "pgid", rec.Pgid,
 					"reason", notPodsReason, "members", loggedMembers(members), "memberCount", len(members))
-				r.removePodProcRecord(rec.PodID, rec.Pgid)
+				done = append(done, rec)
 			}
 			continue
 		}
@@ -1611,7 +1615,7 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	}
 	for _, rec := range drop {
 		if !pinned[keyOf(rec)] {
-			r.removePodProcRecord(rec.PodID, rec.Pgid)
+			done = append(done, rec)
 		}
 	}
 	// The previous run's pods that nothing re-attached may have left processes
@@ -1625,11 +1629,12 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	// leaves alive is recorded by exact instance for the next start.
 	//
 	// A sweep that could not read the process table keeps a record too, even
-	// with no survivor to name: the loops above may have dropped the pod's
-	// records, and a pod no record names is not swept again. Such a record does
-	// not refuse a create of the pod id once its group is empty
-	// (recordedGroupAlive), and the next container start of the pod then prunes
-	// it (podReapEntryDone).
+	// with no survivor to name: a pod no record names is not swept again. The
+	// kept record is taken out of done whether or not its rewrite worked, so a
+	// failed write leaves the old one. Such a record does not refuse a create of
+	// the pod id once its group is empty (recordedGroupAlive), and the next
+	// container start of the pod then prunes it (podReapEntryDone).
+	kept := make(map[recordKey]bool)
 	for _, podID := range sweepIDs {
 		swept := r.sweepPodDescendants(context.Background(), podID,
 			podSweep{bornBefore: r.startedAtNano, bornBeforeMono: r.startedAtMono})
@@ -1647,7 +1652,13 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 			}
 			continue
 		}
+		kept[keyOf(records[i])] = true
 		r.recordStartupSurvivors(records[i], swept.survivors)
+	}
+	for _, rec := range done {
+		if !kept[keyOf(rec)] {
+			r.removePodProcRecord(rec.PodID, rec.Pgid)
+		}
 	}
 	for _, f := range store.quarantine {
 		r.log.Warn("removing malformed reap record", "path", f)
