@@ -88,6 +88,10 @@ var errPodReapStoreUnreadable = errors.New("the pod reap store cannot be read")
 // processes could not look (podUnswept).
 var errPodUnswept = errors.New("the process table could not be read when the pod's processes were last looked for, so one may still run")
 
+// errPodStillRunning is why a deleted pod that was swept again is still held: the
+// sweep could look, and something of the pod is alive (settleUnswept).
+var errPodStillRunning = errors.New("a process of the pod may still be alive after it was looked for again")
+
 // podTracking is podUntracked with the doubt behind a false, if any: an error
 // when it answered false because a store could not be read or parsed (the pod
 // reap store, or the vm reap store through ProbeUnadoptedHelper) or because the

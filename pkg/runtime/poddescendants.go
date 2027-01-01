@@ -616,6 +616,58 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 	return nil
 }
 
+// settleUnswept is sweepUnsweptPod for a DeletePod of a pod id this daemon does
+// not hold. It sweeps again, and when nothing of the pod is left it retires the
+// pod's reap records and ends the mark and the note, so the pod dir can go. It
+// returns errPodUnswept when the process table still cannot be read, and
+// errPodStillRunning when a process outlived the sweep or a recorded group is
+// still alive, which is not signalled, as at startup. The mark or the note then
+// stands, so a later delete or create sweeps again, and the records name what is
+// known to live.
+//
+// The caller holds the removingDir mark of podID, which keeps every create of it
+// out, no pod is registered under it, and the startup reap has run, so as in
+// sweepUnsweptPod no process with the pod's policy is a new pod's.
+func (r *Runtime) settleUnswept(ctx context.Context, podID string) error {
+	dir, err := r.podReapDir(podID)
+	if err != nil {
+		return err
+	}
+	records, err := r.readPodReapRecordsIn(podID, dir)
+	if err != nil {
+		r.log.Warn("a deleted pod's process-group records cannot be read: a recorded group may still be alive",
+			"pod", podID, "recordDir", dir, "err", err)
+		return errPodStillRunning
+	}
+	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
+	if len(swept.survivors) > 0 && len(records) > 0 {
+		rec := records[0]
+		left := r.descendantSurvivors(swept.survivors)
+		if err := r.updatePodProcRecord(podID, rec.Container, rec.Pgid, rec.StartUnixNano, func(rec *podProcRecord) {
+			rec.Survivors = mergeSurvivors(rec.Survivors, left)
+		}); err != nil {
+			r.log.Warn("record the survivors of a deleted pod's repeated descendant sweep", "pod", podID, "err", err)
+		}
+	}
+	switch {
+	case swept.unread:
+		return errPodUnswept
+	case len(swept.survivors) > 0:
+		return errPodStillRunning
+	}
+	owned := r.ownedPgids()
+	for _, rec := range records {
+		if g, alive := r.recordedGroupAlive(rec, owned[rec.Pgid]); alive {
+			r.log.Warn("a recorded process group of a deleted pod is still alive (not signalled)",
+				"pod", podID, "container", g.container, "pgid", g.pgid, "survivors", g.survivors, "why", g.why, "recordDir", dir)
+			return errPodStillRunning
+		}
+	}
+	r.removePodReapRecords(podID)
+	r.forgetUnswept(podID)
+	return nil
+}
+
 // awaitMembersGone waits until every member has exited (its pid is gone or
 // names another instance), the wait elapses, or ctx ends.
 func (r *Runtime) awaitMembersGone(ctx context.Context, members []podMember, wait time.Duration) {

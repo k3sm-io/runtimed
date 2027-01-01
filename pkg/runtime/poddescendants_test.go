@@ -32,6 +32,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"k3sm.io/runtimed/pkg/sandbox"
 	"k3sm.io/runtimed/pkg/supervisor"
 
@@ -1467,73 +1470,180 @@ func TestSecondCreateDuringTheRepeatedSweepIsRefused(t *testing.T) {
 }
 
 // TestDeleteOfAnUnsweptPodSaysSo: a delete of a pod that was not re-attached,
-// whose last sweep could not read the process table, does not answer plain
-// success. It says that the pod's processes may still run, logs one warning with
-// the pod id, and keeps the pod dir and the record the next start sweeps by.
+// whose last sweep could not read the process table, sweeps again first. With an
+// answer and nothing left it is an ordinary delete. While the table still cannot
+// be read, or when something of the pod lives on, it does not answer plain
+// success: it says so, logs one warning with the pod id, and keeps the pod dir
+// and the record a later sweep needs.
 func TestDeleteOfAnUnsweptPodSaysSo(t *testing.T) {
 	const (
-		podID  = "pod-undeleted"
-		doubt  = "the pod was deleted, but its processes could not be looked for and may still be running"
-		record = "4242.json"
+		podID   = "pod-undeleted"
+		pgid    = 4242
+		unswept = "the pod was deleted, but its processes could not be looked for and may still be running"
+		running = "the pod was deleted, but some of its processes may still be running"
 	)
+	both := []int{100, 101}
 	for _, tc := range []struct {
 		name string
 		// record: the pod has a reap record, marked when marked is set.
 		record, marked bool
-		// remembered: only the daemon's memory says that the pod is unswept.
+		// remembered: the daemon's memory says that the pod is unswept.
 		remembered bool
-		wantMsg    string
-		wantDir    bool
+		// readable: the process table can be read at the delete.
+		readable bool
+		// immortal: 101 outlives SIGKILL. groupAlive: the recorded leader runs.
+		immortal, groupAlive bool
+		wantMsg              string
+		// wantAlive are the pod's processes left after the delete.
+		wantAlive []int
+		// wantKept: the pod dir, and the record if there was one, stay.
+		wantKept bool
 	}{
-		{name: "a marked record", record: true, marked: true, wantMsg: doubt, wantDir: true},
-		{name: "a record whose mark could not be written", record: true, remembered: true, wantMsg: doubt, wantDir: true},
-		{name: "remembered with no record", remembered: true, wantMsg: doubt, wantDir: true},
-		{name: "an ordinary record", record: true, wantDir: true},
-		{name: "nothing is known of the pod"},
+		{name: "a marked record, still unreadable", record: true, marked: true, wantMsg: unswept, wantAlive: both, wantKept: true},
+		{name: "a record whose mark could not be written, still unreadable", record: true, remembered: true, wantMsg: unswept, wantAlive: both, wantKept: true},
+		{name: "remembered with no record, still unreadable", remembered: true, wantMsg: unswept, wantAlive: both, wantKept: true},
+		{name: "a marked record, readable again", record: true, marked: true, readable: true},
+		{name: "a record whose mark could not be written, readable again", record: true, remembered: true, readable: true},
+		{name: "remembered with no record, readable again", remembered: true, readable: true},
+		{name: "a process outlives the sweep", record: true, marked: true, readable: true, immortal: true, wantMsg: running, wantAlive: []int{101}, wantKept: true},
+		{name: "the recorded group is alive", record: true, marked: true, readable: true, groupAlive: true, wantMsg: running, wantKept: true},
+		{name: "an ordinary record", record: true, readable: true, wantAlive: both, wantKept: true},
+		{name: "nothing is known of the pod", readable: true, wantAlive: both},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt, _, logs := sweepRigLogged(t, podID, newMixHost(), podMix)
-			// Before the reap runs, every pod is held without a doubt.
-			if err := rt.ReapOrphanedPods(); err != nil {
-				t.Fatal(err)
-			}
-			if tc.record {
-				if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1, Unswept: tc.marked}); err != nil {
+			// The sweep waits between its passes while a process lives.
+			synctest.Test(t, func(t *testing.T) {
+				h := newMixHost()
+				h.immortal = map[int]bool{101: tc.immortal}
+				rt, _, logs := sweepRigLogged(t, podID, h, podMix)
+				rt.procGroup = func(int) ([]supervisor.ProcMember, bool) {
+					if tc.groupAlive {
+						return []supervisor.ProcMember{{Pid: pgid, StartUnixNano: 1}}, true
+					}
+					return nil, true
+				}
+				// Before the reap runs, every pod is held without a doubt.
+				if err := rt.ReapOrphanedPods(); err != nil {
 					t.Fatal(err)
 				}
-			}
-			if tc.remembered {
-				rt.rememberUnswept(podID)
-			}
-
-			// A repeated delete knows no more than the first.
-			for range 2 {
-				assertDeleteReply(t, rt, podID, tc.wantMsg)
-			}
-
-			warned := 0
-			for _, line := range strings.Split(logs.String(), "\n") {
-				if strings.Contains(line, "level=WARN") && strings.Contains(line, "pod="+podID) && strings.Contains(line, errPodUnswept.Error()) {
-					warned++
+				if tc.record {
+					if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: 1, Unswept: tc.marked}); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-			wantWarned := 0
-			if tc.wantMsg != "" {
-				wantWarned = 2 // one for each delete
-			}
-			if warned != wantWarned {
-				t.Errorf("%d warnings name the pod and the doubt, want %d:\n%s", warned, wantWarned, logs.String())
-			}
-			if _, ok := rt.podIdentityFor(podID); ok != tc.wantDir {
-				t.Errorf("pod dir kept = %v, want %v", ok, tc.wantDir)
-			}
-			if tc.record {
-				if got := reapEntryNames(t, rt, podID); !slices.Equal(got, []string{record}) {
-					t.Errorf("reap records = %v, want %s kept", got, record)
+				if tc.remembered {
+					rt.rememberUnswept(podID)
 				}
-			}
+				if !tc.readable {
+					rt.procTable = func() ([]supervisor.ProcEntry, bool) { return nil, false }
+				}
+
+				// A repeated delete looks again, and finds the same.
+				for range 2 {
+					assertDeleteReply(t, rt, podID, tc.wantMsg)
+				}
+
+				if got := alive(h, both...); !slices.Equal(got, tc.wantAlive) {
+					t.Errorf("the pod's processes alive after the delete = %v, want %v", got, tc.wantAlive)
+				}
+				if got := alive(h, 200, 300, 400, 500); len(got) != 4 {
+					t.Errorf("other processes alive after the delete = %v, want all of them", got)
+				}
+				warned := 0
+				for _, line := range strings.Split(logs.String(), "\n") {
+					if strings.Contains(line, "level=WARN") && strings.Contains(line, "pod="+podID) && strings.Contains(line, "not removing a deleted pod's dir") {
+						warned++
+					}
+				}
+				wantWarned := 0
+				if tc.wantMsg != "" {
+					wantWarned = 2 // one for each delete
+				}
+				if warned != wantWarned {
+					t.Errorf("%d warnings name the pod and the doubt, want %d:\n%s", warned, wantWarned, logs.String())
+				}
+				if _, ok := rt.podIdentityFor(podID); ok != tc.wantKept {
+					t.Errorf("pod dir kept = %v, want %v", ok, tc.wantKept)
+				}
+				recs, _, err := rt.listPodProcRecords()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, want := len(recs) == 1, tc.record && tc.wantKept; got != want {
+					t.Errorf("records after the delete = %+v, want the pod's kept: %v", recs, want)
+				}
+				if tc.immortal && len(recs) == 1 {
+					if want := []ReapSurvivor{{Pid: 101, StartUnixNano: 11, Sid: 101}}; !slices.Equal(recs[0].Survivors, want) {
+						t.Errorf("recorded survivors = %+v, want %+v", recs[0].Survivors, want)
+					}
+				}
+				if got, want := rt.podUnswept(podID), tc.wantMsg != ""; got != want {
+					t.Errorf("the pod is still to be swept = %v, want %v", got, want)
+				}
+			})
 		})
 	}
+}
+
+// TestCallsDuringTheSweepOfADeleteAreHeldOff: while the delete of an unswept pod
+// sweeps, a second delete of the id waits for its answer, never taking a success
+// it has not earned, and a create is refused, so the sweep cannot meet the
+// processes of a new pod.
+func TestCallsDuringTheSweepOfADeleteAreHeldOff(t *testing.T) {
+	const podID = "pod-two-deletes"
+	h := newMixHost()
+	rt, _ := sweepRig(t, podID, h, podMix)
+	if err := rt.ReapOrphanedPods(); err != nil {
+		t.Fatal(err)
+	}
+	rt.rememberUnswept(podID)
+
+	var reads atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+		if reads.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return h.table()
+	}
+	letGo := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(letGo)
+	type result struct {
+		resp *runtimev1.DeletePodResponse
+		err  error
+	}
+	first := make(chan result, 1)
+	go func() {
+		resp, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID})
+		first <- result{resp, err}
+	}()
+	// The go test timeout is the guard against a delete that does neither.
+	select {
+	case <-entered:
+	case r := <-first:
+		t.Fatalf("first DeletePod = (%v, %v) before its sweep", r.resp, r.err)
+	}
+
+	// A wait under an ended context returns at once, and only a wait fails.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if resp, err := rt.DeletePod(ended, &runtimev1.DeletePodRequest{PodId: podID}); status.Code(err) != codes.Canceled {
+		t.Errorf("second DeletePod during the sweep = (%v, %v), want it to wait and end with its context", resp, err)
+	}
+	resp, err := rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
+	if !errors.Is(err, errPodDirRemoving) {
+		t.Errorf("CreatePod during the sweep = (%v, %v), want errPodDirRemoving", resp, err)
+	}
+
+	letGo()
+	if r := <-first; r.err != nil || r.resp.GetError() != nil {
+		t.Errorf("first DeletePod = (%v, %v), want success", r.resp, r.err)
+	}
+	if got := alive(h, 100, 101); len(got) != 0 {
+		t.Errorf("the pod's processes %v outlived its delete", got)
+	}
+	assertNoMarks(t, rt)
 }
 
 // TestContainerStartKeepsAnUnsweptRecord: the prune before a container start

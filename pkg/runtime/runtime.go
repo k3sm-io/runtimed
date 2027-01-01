@@ -656,7 +656,8 @@ type Runtime struct {
 	// a dir that removal would then delete.
 	removingDir map[string]bool
 	// deleting names, under mu, the DeletePod teardown in flight per pod id,
-	// from the moment the pod leaves pods until its teardown ends. A DeletePod
+	// from the moment the pod leaves pods until its teardown ends, and the delete
+	// in flight of a pod that is not in pods. A DeletePod
 	// that finds its id here waits for that teardown (see podTeardown).
 	deleting map[string]*podTeardown
 

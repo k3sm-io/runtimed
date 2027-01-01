@@ -101,7 +101,8 @@ var volumeShapeRefusals = []error{
 // what another pod did to the claim, so its owner must be able to copy the files
 // out. Deleting the pod removes the directory. A new refusal of this kind
 // belongs in the list. Any other failed create still removes the directory, so
-// that a retry starts clean.
+// that a retry starts clean, except one whose unwind could not look for the
+// pod's processes (Runtime.unsweptPods).
 func refusedForVolumeShape(err error) bool {
 	return slices.ContainsFunc(volumeShapeRefusals, func(refusal error) bool { return errors.Is(err, refusal) })
 }
@@ -133,6 +134,10 @@ var errPodDirRemoving = errors.New("runtime: the pod's dir is being removed by a
 // flight) or is refused (errPodDirRemoving); none can build a dir this then
 // deletes. A second DeletePod meanwhile leaves the removal to the first.
 //
+// A pod that is still to be swept for processes (errPodUnswept) is swept here,
+// under that mark, unless the caller is a reclaim, which stops nothing. The dir
+// is then removed like any other, or kept on settleUnswept's doubt.
+//
 // A dir kept on podTracking's doubt (a store that could not be read or parsed,
 // or a pod still to be swept) is logged once at Warn with the pod and the reason,
 // so a cleanup the doubt disables is visible. The doubt is returned too; it is
@@ -155,6 +160,11 @@ func (r *Runtime) tryRemoveUntrackedPodDir(ctx context.Context, podID, reclaimID
 		r.mu.Unlock()
 	}()
 	untracked, doubt := r.podTracking(id)
+	if reclaimID == "" && errors.Is(doubt, errPodUnswept) {
+		if doubt = r.settleUnswept(ctx, podID); doubt == nil {
+			untracked, doubt = r.podTracking(id)
+		}
+	}
 	if doubt != nil {
 		r.log.Warn("not removing a deleted pod's dir: whether something still holds the pod cannot be told",
 			"pod", podID, "reason", doubt)
