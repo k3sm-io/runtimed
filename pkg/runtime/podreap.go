@@ -1629,9 +1629,15 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 		if len(swept.survivors) == 0 {
 			continue
 		}
-		if i := slices.IndexFunc(records, func(rec podProcRecord) bool { return rec.PodID == podID }); i >= 0 {
-			r.recordStartupSurvivors(records[i], swept.survivors)
+		i := slices.IndexFunc(records, func(rec podProcRecord) bool { return rec.PodID == podID })
+		if i < 0 {
+			// A directory over the entry limit, with no usable record among the
+			// entries that were read: no group to file the survivors under.
+			r.log.Warn("processes of a pod survived the startup sweep and are not recorded: the pod has no usable reap record",
+				"pod", podID, "count", len(swept.survivors))
+			continue
 		}
+		r.recordStartupSurvivors(records[i], swept.survivors)
 	}
 	for _, f := range store.quarantine {
 		r.log.Warn("removing malformed reap record", "path", f)

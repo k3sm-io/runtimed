@@ -19,6 +19,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -824,6 +825,58 @@ func TestStartupReapSweepsByTheMonotonicCutoff(t *testing.T) {
 		}
 		if err := rt.refuseBesideLiveNativeGroup(podID); !errors.Is(err, ErrPodGroupStillAlive) {
 			t.Errorf("create guard beside the recorded survivor = %v, want ErrPodGroupStillAlive", err)
+		}
+	})
+}
+
+// TestStartupReapSaysWhenSurvivorsCannotBeRecorded: a pod whose record
+// directory is over the entry limit is swept even when none of the entries read
+// is a record. A survivor then has no record to be named in, which must be
+// logged, and nothing is written.
+func TestStartupReapSaysWhenSurvivorsCannotBeRecorded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const podID = "pod-norec"
+		h := newMixHost()
+		h.immortal = map[int]bool{101: true}
+		rt, _, logs := sweepRigLogged(t, podID, h, podMix)
+		dir, err := rt.podReapDir(podID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Debris of interrupted writes, which is no record.
+		for i := range maxPodReapDirEntries + 1 {
+			name := fmt.Sprintf("%d%s", 10000+i, podReapTmpSuffix)
+			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rt.ReapOrphanedPods(); err != nil {
+			t.Fatal(err)
+		}
+		if got := alive(h, 100, 101); !slices.Equal(got, []int{101}) {
+			t.Errorf("alive after the startup reap = %v, want only the unkillable 101", got)
+		}
+		warned := 0
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, "survived the startup sweep and are not recorded") {
+				warned++
+				if !strings.Contains(line, "level=WARN") || !strings.Contains(line, "pod="+podID) || !strings.Contains(line, "count=1") {
+					t.Errorf("warning = %q, want level WARN, the pod id and count=1", line)
+				}
+			}
+		}
+		if warned != 1 {
+			t.Errorf("%d warnings about the unrecorded survivor, want 1:\n%s", warned, logs.String())
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != maxPodReapDirEntries+1 {
+			t.Errorf("%d entries in the record directory, want the %d it had", len(entries), maxPodReapDirEntries+1)
 		}
 	})
 }
