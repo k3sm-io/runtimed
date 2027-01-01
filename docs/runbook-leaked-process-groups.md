@@ -541,13 +541,36 @@ its own.
     start does not remove a marked record.
   - **After a failed create**, the pod dir stays too (`keeping the directory of a
     pod that could not be created`), because only the dir identifies the pod's
-    processes. Do not remove it by hand.
+    processes. It can hold the pod's Secret files. If the same pod id is created
+    again, a later delete of that pod removes the dir. If not, usually no delete
+    comes and the dir stays until you remove it: see "Removing a kept pod dir"
+    below.
   - **A delete of a pod the daemon does not hold** (one not attached again after
-    a restart) reports that the pod's processes may still be running, and logs
-    `not removing a deleted pod's dir` with the reason. The record and the dir
-    stay. The next daemon start sweeps the pod and then drops the record, but it
-    does not remove the dir: delete the pod again after that, or remove the dir
-    once no process of the pod runs.
+    a restart) sweeps again first. When the table can be read, the sweep kills
+    what it finds, and the record and the dir go. When it still cannot be read, or
+    something of the pod is still alive, the delete reports that processes of the
+    pod may still be running, and logs `not removing a deleted pod's dir` with the
+    reason. The record and the dir then stay, and the next delete that reaches
+    the daemon, or the next daemon start, sweeps again.
+
+  **Removing a kept pod dir.** Do not remove it by hand: while the doubt lasts,
+  the dir is what the next sweep finds the pod's processes by. Restart the daemon
+  first. Its start sweeps the pod if a reap record names it. Check that the log
+  has no new `could not read the process table` line for the pod. On an installed
+  server, then preview what can go, and check that the pod's UID is in the list:
+
+  ```
+  sudo k3sm files reclaim
+  ```
+
+  A dir is listed only when its pod is gone from the cluster and the dir has not
+  changed for an hour. To remove the listed dirs, all of them and with no undo:
+
+  ```
+  sudo k3sm files reclaim --yes
+  ```
+
+  The daemon refuses a pod it still holds or has still to sweep.
 - **`pod processes outside its process group survived the sweep`**: the sweep
   sent `SIGKILL` and a process was still there. Its pid, start time and session
   are recorded in one of the pod's reap records (`survivors` in
