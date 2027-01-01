@@ -126,8 +126,12 @@ const (
 	// refused), so nothing is known about the process.
 	probeFailed podProbeVerdict = iota
 	// probeFailedLate: a later query failed, after the policy had allowed a stat
-	// of the pod's dir. Few processes that are not the pod's get that far, so
-	// this is most likely one of the pod's that could not be confirmed.
+	// of the pod's dir. The process may be the pod's and could not be confirmed.
+	// It need not be: many of macOS's own sandbox profiles allow
+	// file-read-metadata with no path filter, and a process under one passes the
+	// first query too. The error is in the safe direction: such a process can put
+	// a sweep in doubt and never makes one look clean. How often a later query
+	// fails on a healthy node (podProbeStats.failedLate) is not measured yet.
 	probeFailedLate
 	// probeNotSandboxed: the process runs under no Seatbelt policy.
 	probeNotSandboxed
@@ -188,8 +192,16 @@ func (r *Runtime) podIdentityFor(podID string) (podIdentity, bool) {
 // memberVerdict is classify plus the node re-check: a process is taken for the
 // pod's only when the three nodes are still real directories AFTER its policy
 // was asked about them, so no "denied" it gave can be a missing path's.
+//
+// A process whose later query failed may be the pod's, so it is asked again, as
+// the process table is read again: up to podTableReads times in all, one right
+// after the other. One failure that passes then neither spares a process of the
+// pod nor puts the sweep in doubt.
 func (r *Runtime) memberVerdict(id podIdentity, pid int) podProbeVerdict {
 	v := id.classify(r.policyProbe, pid)
+	for n := 1; v == probeFailedLate && n < podTableReads; n++ {
+		v = id.classify(r.policyProbe, pid)
+	}
 	if v == probeMember && !id.present() {
 		return probeNodesGone
 	}
@@ -248,12 +260,13 @@ func (s podProbeStats) blind() string {
 }
 
 // broken is the part of blind that leaves the whole read unusable: no query of it
-// was answered, a query failed for a process that had passed for the pod's until
-// then, or the answers were the same for every process of a host that must have
+// was answered, a later query kept failing for a process that may be the pod's
+// (probeFailedLate), or the answers were the same for every process of a host that must have
 // both kinds. It returns "" otherwise.
 //
 // "All sandboxed" is judged over the processes that answered (examined minus
-// failed): over all of them, one failed query would hide it.
+// failed): over all of them, one failed query would hide it. The floor is still
+// the size of the host, however few of its processes answered.
 func (s podProbeStats) broken() string {
 	switch {
 	case s.examined == 0:
@@ -264,7 +277,7 @@ func (s podProbeStats) broken() string {
 		return "a policy query failed for a process that may be the pod's"
 	case s.examined >= podProbeBlindFloor && s.sandboxed == 0:
 		return "no process on the host answers as sandboxed"
-	case s.examined-s.failed >= podProbeBlindFloor && s.sandboxed == s.examined-s.failed:
+	case s.examined >= podProbeBlindFloor && s.sandboxed == s.examined-s.failed:
 		return "every process on the host answers as sandboxed"
 	}
 	return ""
@@ -286,8 +299,9 @@ func (r *Runtime) predates(s podSweep, e supervisor.ProcEntry) bool {
 	return s.bornBefore != 0 && e.StartUnixNano < s.bornBefore
 }
 
-// podTableReads is how many times in a row one look at the process table is
-// tried before the sweep gives up. The tries follow each other at once: the
+// podTableReads is how many times in a row one look at the process table, or at
+// the policy of one process that may be the pod's (memberVerdict), is tried before
+// the sweep gives up. The tries follow each other at once: the
 // package has no clock seam to wait on.
 const podTableReads = 3
 
@@ -306,6 +320,7 @@ func (r *Runtime) podMembers(id podIdentity, s podSweep) ([]podMember, podProbeS
 	}
 	self := os.Getpid()
 	var out []podMember
+	failed := map[podMember]podProbeVerdict{}
 	for _, e := range entries {
 		if e.Pid <= 1 || e.Pid == self || e.Zombie {
 			continue
@@ -329,9 +344,11 @@ func (r *Runtime) podMembers(id podIdentity, s podSweep) ([]podMember, podProbeS
 		switch v {
 		case probeFailed:
 			st.failed++
+			failed[podMember{pid: e.Pid, start: e.StartUnixNano}] = v
 		case probeFailedLate:
 			st.failed++
 			st.failedLate++
+			failed[podMember{pid: e.Pid, start: e.StartUnixNano}] = v
 		case probeOtherPolicy:
 			st.sandboxed++
 		case probeMember:
@@ -342,7 +359,34 @@ func (r *Runtime) podMembers(id podIdentity, s podSweep) ([]podMember, podProbeS
 			}
 		}
 	}
+	r.dropZombies(failed, &st)
 	return out, st, true
+}
+
+// dropZombies takes out of st every process of failed, the ones with a failed
+// query, that is a zombie by now. It has exited, so its failed query says nothing
+// about the probe, but its start time can still be read until it is reaped
+// (sameInstance), and only the process table tells. The table is read again only
+// when a query failed. When it cannot be read, the failures stand.
+func (r *Runtime) dropZombies(failed map[podMember]podProbeVerdict, st *podProbeStats) {
+	if len(failed) == 0 {
+		return
+	}
+	entries, ok := r.procTable()
+	if !ok {
+		return
+	}
+	for _, e := range entries {
+		v, asked := failed[podMember{pid: e.Pid, start: e.StartUnixNano}]
+		if !asked || !e.Zombie {
+			continue
+		}
+		st.examined--
+		st.failed--
+		if v == probeFailedLate {
+			st.failedLate--
+		}
+	}
 }
 
 // sameInstance reports whether m's pid still names the instance that was listed.

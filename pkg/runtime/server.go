@@ -810,10 +810,14 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// next startup reap to a process that may still run (keepSurvivorRecords).
 	r.retirePodReapRecords(podID, survivors)
 	// A pod that could not be identified may have left a process too. The one
-	// exception is a pod with no container process on a node with no reap store:
-	// the first container of any pod makes the store, so nothing ever ran there.
+	// exception is a pod that never had a process, on a node with no reap store:
+	// it cannot be identified because no container has made the store yet. The
+	// missing store alone does not say so, since one can be lost.
+	p.mu.Lock()
+	ran := p.spawned || p.adopted
+	p.mu.Unlock()
 	unnamed := swept.unidentified && !swept.unwired
-	if unnamed && len(signalled) == 0 {
+	if unnamed && !ran {
 		if _, err := os.Lstat(r.podReapRoot()); errors.Is(err, fs.ErrNotExist) {
 			unnamed = false
 		}
