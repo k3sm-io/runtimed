@@ -122,9 +122,22 @@ var ErrPodGroupStillAlive = errors.New("runtime: a recorded process group of the
 // alive, and nothing says that none is, so the create is refused as it is for
 // ErrPodGroupStillAlive, and a later CreatePod looks again (sweepUnsweptPod).
 //
+// It matches ErrPodGroupStillAlive too (errors.Is), though its text does not say
+// so: a caller that waits on that refusal for the old processes to go must wait
+// on this one. The reverse does not hold.
+//
 // The returned error carries the pod id and this sentinel only, for the reason
 // ErrPodGroupStillAlive gives.
-var ErrPodNotSwept = errors.New("runtime: the process table could not be read, so an old process of the pod may still be alive")
+var ErrPodNotSwept error = podNotSweptError{}
+
+// podNotSweptError is the type of ErrPodNotSwept.
+type podNotSweptError struct{}
+
+func (podNotSweptError) Error() string {
+	return "runtime: the process table could not be read, so an old process of the pod may still be alive"
+}
+
+func (podNotSweptError) Unwrap() error { return ErrPodGroupStillAlive }
 
 // liveRecordedGroup is one recorded group the create guard found alive.
 type liveRecordedGroup struct {

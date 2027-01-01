@@ -1251,6 +1251,14 @@ func TestCreateOverAnUnreadRecordSweepsAgain(t *testing.T) {
 			if want := "create pod " + podID + ": " + tc.wantErr.Error(); err.Error() != want {
 				t.Errorf("refusal = %q, want exactly %q", err, want)
 			}
+			// Every refusal is one to wait on, and only the blind one says that
+			// nothing could be looked for.
+			if !errors.Is(err, ErrPodGroupStillAlive) {
+				t.Errorf("refusal %v does not match ErrPodGroupStillAlive", err)
+			}
+			if got, want := errors.Is(err, ErrPodNotSwept), !tc.readable; got != want {
+				t.Errorf("refusal matches ErrPodNotSwept = %v, want %v", got, want)
+			}
 			if _, ok := rt.lookupPod(podID); ok {
 				t.Error("the refused pod was registered")
 			}
