@@ -516,13 +516,18 @@ its own.
   deleted pod is not found. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
   on that macOS version: those tests compare the probe with what the kernel
   enforces and say which assumption broke.
-- **`processes that still hold a deleted pod's Seatbelt policy are recorded
-  for the next startup reap`**: the sweep sent `SIGKILL` and a process was
-  still there. Its pid, start time and session are now in the pod's reap
-  record (`survivors`), and the next daemon start kills exactly that instance
-  if it is still alive. Nothing to do unless it comes back on every start;
-  then find the pid in `<root>/podreap/<podID>/*.json` and look at why it
-  cannot die (`ps -o pid,stat,command -p <pid>`).
+- **`pod processes outside its process group survived the sweep`**: the sweep
+  sent `SIGKILL` and a process was still there. Its pid, start time and session
+  are recorded in one of the pod's reap records (`survivors` in
+  `<root>/podreap/<podID>/<pgid>.json`), and the next daemon start kills exactly
+  that instance if it is still alive. While it lives, a create of the same pod
+  id is refused (`recorded survivors alive`, above). Nothing to do unless it
+  comes back on every start; then find the pid in the record and look at why it
+  cannot die (`ps -o pid,stat,command -p <pid>`). Two cases differ. A survivor
+  recorded without a `sid` is not killed by the next start, because its session
+  could not be read. And when the log also says that the survivors are not
+  recorded, or that there is no container process group to record them under, no
+  record names them, and a later start finds them only while the pod dir exists.
 - **`pod descendant sweep stopped: the pod dir or a reap store went away`**:
   a directory the probe names was removed while the sweep ran. The sweep
   stops at once, because the probe reads a missing path as "denied" and could
