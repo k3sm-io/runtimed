@@ -540,18 +540,24 @@ func (r *Runtime) recordSweep(rec podProcRecord, swept podSweepResult) error {
 // from this start, whose file is still there: the reap removes none before the
 // sweeps have ended, and a write that fails leaves it as it was. When the sweep
 // could not look, the record keeps the pod id to be swept again, by a create of
-// it (sweepUnsweptPod) or by the next start.
+// it (sweepUnsweptPod) or by the next start. When that mark could not be written,
+// the pod id is remembered instead, for the creates of this run.
 func (r *Runtime) recordStartupSurvivors(rec podProcRecord, swept podSweepResult) {
 	if err := r.recordSweep(rec, swept); err != nil {
 		r.log.Warn("record the survivors of the startup descendant sweep", "pod", rec.PodID, "err", err)
+		if swept.unread {
+			r.rememberUnswept(rec.PodID)
+		}
 	}
 }
 
 // sweepUnsweptPod is CreatePod's second look at a pod id whose startup sweep
-// could not read the process table (PodReapRecord.Unswept). It does nothing for
-// any other pod id. It returns ErrPodGroupStillAlive (wrapped) when the table
-// still cannot be read, or when the result cannot be recorded; the records then
-// keep the mark and the next create tries again. Otherwise the mark is cleared,
+// could not read the process table: one whose record is marked
+// (PodReapRecord.Unswept), or that is remembered because the mark could not be
+// written (Runtime.unsweptPods). It does nothing for any other pod id. It returns
+// ErrPodGroupStillAlive (wrapped) when the table still cannot be read, or when
+// the result cannot be recorded; the pod id then stays marked or remembered and
+// the next create tries again. Otherwise the mark and the note are cleared,
 // what the sweep left alive is recorded, and refuseBesideLiveNativeGroup
 // decides on it, so it must run before that, and both before createPod, whose
 // failure removes the pod dir that identifies the pod's processes.
@@ -567,12 +573,17 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 	if err != nil {
 		return err
 	}
-	records = slices.DeleteFunc(records, func(rec podProcRecord) bool { return !rec.Unswept })
-	if len(records) == 0 {
-		return nil
+	marked := slices.DeleteFunc(slices.Clone(records), func(rec podProcRecord) bool { return !rec.Unswept })
+	if len(marked) == 0 {
+		if !r.unsweptRemembered(podID) {
+			return nil
+		}
+		// The mark was never written. Any record of the pod will do to name what
+		// the sweep finds; there may be none.
+		marked = records[:min(1, len(records))]
 	}
 	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
-	for i, rec := range records {
+	for i, rec := range marked {
 		rec.PodID = podID // a record that names no pod is its directory's
 		res := podSweepResult{unread: swept.unread}
 		if i == 0 {
@@ -585,10 +596,18 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 		}
 	}
 	if swept.unread {
-		r.log.Warn("not creating a pod: the process table could not be read at the daemon's start and still cannot, so a process of its previous run may be alive",
+		r.log.Warn("not creating a pod: the process table could not be read when its processes were last looked for and still cannot, so an old process of it may be alive",
 			"pod", podID, "recordDir", dir)
 		return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
 	}
+	if len(marked) == 0 && len(swept.survivors) > 0 {
+		// No record names them, so the create guard cannot see them. The pod id
+		// stays remembered and the next create sweeps again.
+		r.log.Warn("not creating a pod: processes of it survived its repeated descendant sweep and it has no reap record to name them",
+			"pod", podID, "count", len(swept.survivors))
+		return fmt.Errorf("create pod %s: %w", podID, ErrPodGroupStillAlive)
+	}
+	r.forgetUnswept(podID)
 	return nil
 }
 

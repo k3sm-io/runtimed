@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -1264,6 +1265,125 @@ func TestCreateOverAnUnreadRecordSweepsAgain(t *testing.T) {
 			}
 			if recs[0].Unswept != tc.wantMark || !slices.Equal(recs[0].Survivors, tc.wantSurvivors) {
 				t.Errorf("record = %+v, want unswept %v and survivors %+v", recs[0], tc.wantMark, tc.wantSurvivors)
+			}
+		})
+	}
+}
+
+// failWritesOn makes every reap record write of rt fail while on is set, with
+// nothing left on disk, as a full disk does. The create guard sees no trace of
+// such a failure.
+func failWritesOn(rt *Runtime, on *atomic.Bool) {
+	write := rt.writeReapRecord
+	rt.writeReapRecord = func(d *os.File, rec podProcRecord) error {
+		if on.Load() {
+			return errors.New("no space left on device")
+		}
+		return write(d, rec)
+	}
+}
+
+// TestCreateAfterAFailedMarkWriteSweepsAgain: when the startup sweep could not
+// read the process table and the mark that says so could not be written either,
+// the record on disk looks like any other, and the create guard alone would let
+// the pod id through. A create sweeps first all the same, for as long as the
+// daemon has not had its answer.
+func TestCreateAfterAFailedMarkWriteSweepsAgain(t *testing.T) {
+	const podID = "pod-unmarked"
+	for _, tc := range []struct {
+		name string
+		// readable and writable: what works again at the first create.
+		readable, writable bool
+		// wantErr is the first create's refusal, nil when it succeeds.
+		wantErr error
+		// wantAlive are the pod's old processes left after the first create.
+		wantAlive []int
+		// wantMark: the first create could write the mark.
+		wantMark bool
+	}{
+		{name: "both work again", readable: true, writable: true},
+		{name: "the table still cannot be read", writable: true, wantErr: ErrPodGroupStillAlive, wantAlive: []int{100, 101}, wantMark: true},
+		{name: "the record still cannot be written", readable: true, wantErr: ErrPodGroupStillAlive},
+		{name: "neither works yet", wantErr: ErrPodGroupStillAlive, wantAlive: []int{100, 101}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMixHost()
+			rt, _ := sweepRig(t, podID, h, podMix)
+			var unreadable, failWrites atomic.Bool
+			rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+				if unreadable.Load() {
+					return nil, false
+				}
+				return h.table()
+			}
+			failWritesOn(rt, &failWrites)
+			rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
+			if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1}); err != nil {
+				t.Fatal(err)
+			}
+			marked := func() bool {
+				t.Helper()
+				recs, _, err := rt.listPodProcRecords()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(recs) != 1 || recs[0].Pgid != 4242 {
+					t.Fatalf("records = %+v, want the pod's one", recs)
+				}
+				return recs[0].Unswept
+			}
+			create := func() (*runtimev1.CreatePodResponse, error) {
+				return rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
+			}
+
+			unreadable.Store(true)
+			failWrites.Store(true)
+			if err := rt.ReapOrphanedPods(); err != nil {
+				t.Fatal(err)
+			}
+			// The premise: nothing on disk tells the create to look again.
+			if marked() {
+				t.Fatal("the record was marked although its write failed")
+			}
+			if err := rt.refuseBesideLiveNativeGroup(podID); err != nil {
+				t.Fatalf("create guard = %v, want no refusal of its own", err)
+			}
+			if s := h.signals(); len(s) != 0 {
+				t.Fatalf("signals %v sent by a startup sweep that could not look", s)
+			}
+
+			unreadable.Store(!tc.readable)
+			failWrites.Store(!tc.writable)
+			resp, err := create()
+			if got := alive(h, 100, 101); !slices.Equal(got, tc.wantAlive) {
+				t.Errorf("the pod's old processes alive after the create = %v, want %v", got, tc.wantAlive)
+			}
+			if tc.wantErr == nil {
+				assertCreated(t, resp, err)
+			} else {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("CreatePod = (%v, %v), want %v", resp, err, tc.wantErr)
+				}
+				if want := "create pod " + podID + ": " + tc.wantErr.Error(); err.Error() != want {
+					t.Errorf("refusal = %q, want exactly %q", err, want)
+				}
+				if _, ok := rt.podIdentityFor(podID); !ok {
+					t.Error("the refused create removed the pod dir that identifies the pod's processes")
+				}
+				if got := marked(); got != tc.wantMark {
+					t.Errorf("record marked = %v, want %v", got, tc.wantMark)
+				}
+				// Once both work, the next create sweeps and goes ahead.
+				unreadable.Store(false)
+				failWrites.Store(false)
+				resp, err = create()
+				assertCreated(t, resp, err)
+			}
+			if got := alive(h, 100, 101, 200, 300, 400, 500); !slices.Equal(got, []int{200, 300, 400, 500}) {
+				t.Errorf("alive once the pod is created = %v, want every process but the pod's old ones", got)
+			}
+			if rt.unsweptRemembered(podID) {
+				t.Error("the pod is still remembered as unswept after a sweep that had its answer")
 			}
 		})
 	}

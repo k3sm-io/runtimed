@@ -609,6 +609,16 @@ type Runtime struct {
 	// logged (addPodProcRecord), until their records are removed. Guarded by
 	// reapStoreMu.
 	reapLimitWarned map[string]bool
+	// unsweptPods holds the pods a descendant sweep could not look for and
+	// whose reap record may not say so (PodReapRecord.Unswept), because the
+	// mark could not be written. A create of one sweeps first, as it does over
+	// a marked record (sweepUnsweptPod), which takes the pod out once it has its
+	// answer. It lasts as long as the daemon; the next start sweeps every pod a
+	// record names. Guarded by reapStoreMu.
+	unsweptPods map[string]bool
+	// writeReapRecord writes one record file (writePodReapRecordFile). Set in
+	// New; tests replace it to fail a write. Called under reapStoreMu.
+	writeReapRecord func(d *os.File, rec podProcRecord) error
 
 	// fingerprint identifies the build of this daemon (runtimeFingerprint). It
 	// is written into every podreap record and AttachPod adopts only records
@@ -1434,6 +1444,7 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		pods:           make(map[string]*pod),
 		creating:       make(map[string]int),
 		createClaims:   make(map[string]bool),
+		unsweptPods:    make(map[string]bool),
 		removingDir:    make(map[string]bool),
 		deleting:       make(map[string]*podTeardown),
 		codeSignStatus: codeSignStatus,
@@ -1450,6 +1461,8 @@ func New(cfg Config, deps Deps) (*Runtime, error) {
 		startedAtMono:  startedAtMono,
 		shimDialer:     shimDialer,
 		rootLock:       lock,
+
+		writeReapRecord: writePodReapRecordFile,
 	}
 	// The links of pods deleted while this daemon was down.
 	rt.sweepDanglingUserDirLinks()

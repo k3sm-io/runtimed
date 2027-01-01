@@ -169,6 +169,28 @@ type PodReapRecord struct {
 	Unswept bool `json:"unswept,omitempty"`
 }
 
+// rememberUnswept notes, for the rest of this daemon run, that podID is still
+// to be swept (Runtime.unsweptPods).
+func (r *Runtime) rememberUnswept(podID string) {
+	r.reapStoreMu.Lock()
+	defer r.reapStoreMu.Unlock()
+	r.unsweptPods[podID] = true
+}
+
+// forgetUnswept ends rememberUnswept's note, once a sweep has had its answer.
+func (r *Runtime) forgetUnswept(podID string) {
+	r.reapStoreMu.Lock()
+	defer r.reapStoreMu.Unlock()
+	delete(r.unsweptPods, podID)
+}
+
+// unsweptRemembered reports whether rememberUnswept's note stands for podID.
+func (r *Runtime) unsweptRemembered(podID string) bool {
+	r.reapStoreMu.Lock()
+	defer r.reapStoreMu.Unlock()
+	return r.unsweptPods[podID]
+}
+
 // ReapSurvivor is one process of a container's tree that outlived the sweep at
 // the container's exit, named by its exact instance: a reader signals it only
 // while its pid reports exactly StartUnixNano. Sid is the session it was in,
@@ -381,7 +403,7 @@ func (r *Runtime) addPodProcRecordLocked(rec podProcRecord) error {
 	if !room {
 		return fmt.Errorf("write reap record for pod %s: %w", rec.PodID, errPodReapRecordLimit)
 	}
-	return writePodReapRecordFile(d, rec)
+	return r.writeReapRecord(d, rec)
 }
 
 // prunePodReapRecordsLocked removes from d, podID's opened reap record
@@ -485,7 +507,7 @@ func (r *Runtime) writePodProcRecord(rec podProcRecord) error {
 		return fmt.Errorf("create reap record dir for pod %s: %w", rec.PodID, err)
 	}
 	defer func() { _ = d.Close() }() // a directory: nothing to lose on close
-	return writePodReapRecordFile(d, rec)
+	return r.writeReapRecord(d, rec)
 }
 
 // podReapRecordName is the file name of process group pgid's record.
@@ -1664,6 +1686,9 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 			if len(swept.survivors) > 0 {
 				r.log.Warn("processes of a pod survived the startup sweep and are not recorded: the pod has no usable reap record",
 					"pod", podID, "count", len(swept.survivors))
+			}
+			if swept.unread {
+				r.rememberUnswept(podID) // no record to mark
 			}
 			continue
 		}
