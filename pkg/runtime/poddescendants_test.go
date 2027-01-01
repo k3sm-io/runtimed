@@ -1390,6 +1390,74 @@ func TestCreateAfterAFailedMarkWriteSweepsAgain(t *testing.T) {
 	}
 }
 
+// TestSecondCreateDuringTheRepeatedSweepIsRefused: the sweep before a create has
+// no cutoff, so it would take the processes of a pod created meanwhile under the
+// same id for the old pod's. The create that sweeps holds the create claim of the
+// id throughout: a second create is refused with ErrPodCreateInFlight, without
+// waiting and without a sweep of its own.
+func TestSecondCreateDuringTheRepeatedSweepIsRefused(t *testing.T) {
+	const podID = "pod-two-creates"
+	h := newMixHost()
+	rt, _ := sweepRig(t, podID, h, podMix)
+	rt.procGroup = func(int) ([]supervisor.ProcMember, bool) { return nil, true }
+	// The startup reap is over and left the pod's record marked.
+	if err := rt.ReapOrphanedPods(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: 4242, StartUnixNano: 1, Unswept: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first read of the process table is the sweep's. It is held until the
+	// second create has been answered.
+	var reads atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+		if reads.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return h.table()
+	}
+	letGo := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(letGo)
+	create := func() (*runtimev1.CreatePodResponse, error) {
+		return rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(rt, podID)})
+	}
+	first := make(chan inFlightResult, 1)
+	go func() {
+		resp, err := create()
+		first <- inFlightResult{resp, err}
+	}()
+	// The go test timeout is the guard against a create that does neither.
+	select {
+	case <-entered:
+	case r := <-first:
+		t.Fatalf("first CreatePod = (%v, %v) before its sweep", r.resp, r.err)
+	}
+
+	resp, err := create()
+	if !errors.Is(err, ErrPodCreateInFlight) {
+		t.Fatalf("second CreatePod = (%v, %v), want ErrPodCreateInFlight", resp, err)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Errorf("the process table was read %d times before the sweep went on, want only the first create's read", n)
+	}
+	if s := h.signals(); len(s) != 0 {
+		t.Errorf("signals %v sent while the sweep was held", s)
+	}
+	if _, ok := rt.lookupPod(podID); ok {
+		t.Error("the pod was registered while the sweep was held")
+	}
+
+	letGo()
+	r := <-first
+	assertCreated(t, r.resp, r.err)
+	if got := alive(h, 100, 101, 200, 300, 400, 500); !slices.Equal(got, []int{200, 300, 400, 500}) {
+		t.Errorf("alive once the pod is created = %v, want every process but the pod's old ones", got)
+	}
+}
+
 // TestDeleteOfAnUnsweptPodSaysSo: a delete of a pod that was not re-attached,
 // whose last sweep could not read the process table, does not answer plain
 // success. It says that the pod's processes may still run, logs one warning with
