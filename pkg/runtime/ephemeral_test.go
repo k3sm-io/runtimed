@@ -241,7 +241,7 @@ func TestUpdatePodAppendsEphemeralContainer(t *testing.T) {
 		// none of it may be adopted.
 		req.SignaturePolicy = runtimev1.SignaturePolicy_SIGNATURE_POLICY_REQUIRE_NOTARIZED
 		req.PodSecurityContext = &runtimev1.PodSecurityContext{RunAsUser: 4242}
-		req.Annotations = map[string]string{"k3sm.io/signature-policy": "unrestricted"}
+		req.Annotations = map[string]string{"example.test/widened": "unrestricted"}
 		req.Volumes = append(req.Volumes, &runtimev1.Volume{Name: "extra", EmptyDir: &runtimev1.EmptyDirVolumeSource{}})
 
 		resp := h.update(t, req)
