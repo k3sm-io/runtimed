@@ -233,6 +233,9 @@ details are in the daemon log, in a warning with the same `pod` value:
   carries `container`, `pgid`, `survivors`, `why` and `recordDir`.
 - `not creating a pod whose process-group records cannot be read: a recorded group may still be alive`
   carries `recordDir` and `err`.
+- `not creating a pod: the process table could not be read when its processes were last looked for and still cannot, so an old process of it may be alive`
+  carries `recordDir`. No group is known to be alive. See "A different warning"
+  below.
 
 The daemon checks once per create and never retries by itself. When the
 processes are gone, the pod is created only if its creator asks again. If the
@@ -521,14 +524,30 @@ its own.
   row failed, so the daemon could not look for such processes and one may still
   run. One of the pod's reap records is kept. It names only survivors the sweep
   had already found, so it can be empty of them. A pod delete then reports that
-  a process may still be running. At a daemon start, the kept record is marked
-  `"unswept": true`, and the pod is swept again by the next create of the pod id
-  or by the next daemon start, whichever comes first. That create is refused
-  while the table still cannot be read (`not creating a pod: the process table
-  could not be read` in the log), and the record keeps its mark. Once the table
-  can be read, the sweep kills what it finds and clears the mark, and the create
-  goes ahead unless a recorded process is still alive. A container start does
-  not remove a marked record.
+  a process may still be running. At a daemon start, and when a create fails
+  after it started a container, the kept record is marked `"unswept": true`, and
+  the pod is swept again by the next create of the pod id or by the next daemon
+  start, whichever comes first. What that means for the pod:
+  - **The mark could not be written** (`record the survivors of the startup
+    descendant sweep` or `record the survivors of a deleted pod's process tree`
+    in the log, with an `err`): the daemon remembers the pod id instead, until it
+    stops. A create sweeps first all the same. The file does not show it.
+  - **A create of the pod id** is refused while the table still cannot be read.
+    The error says that the process table could not be read, and the log has `not
+    creating a pod: the process table could not be read`. Once the table can be
+    read, the sweep kills what it finds and clears the mark, and the create goes
+    ahead unless a recorded process is still alive. A second create that arrives
+    during the sweep is refused, because another create is in flight. A container
+    start does not remove a marked record.
+  - **After a failed create**, the pod dir stays too (`keeping the directory of a
+    pod that could not be created`), because only the dir identifies the pod's
+    processes. Do not remove it by hand.
+  - **A delete of a pod the daemon does not hold** (one not attached again after
+    a restart) reports that the pod's processes may still be running, and logs
+    `not removing a deleted pod's dir` with the reason. The record and the dir
+    stay. The next daemon start sweeps the pod and then drops the record, but it
+    does not remove the dir: delete the pod again after that, or remove the dir
+    once no process of the pod runs.
 - **`pod processes outside its process group survived the sweep`**: the sweep
   sent `SIGKILL` and a process was still there. Its pid, start time and session
   are recorded in one of the pod's reap records (`survivors` in

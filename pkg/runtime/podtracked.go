@@ -68,6 +68,8 @@ func (r *Runtime) endCreatingLocked(podID string) {
 //   - a durable process record under the pod-reap store names a process group
 //     a previous run left, and a reap-store read error is a doubt (a reap
 //     directory with no record file in it is not a record);
+//   - a pod whose last sweep could not read the process table may have a process
+//     that no record names (podUnswept);
 //   - a vm backend that still holds the pod's helper live (a guest being
 //     stopped by a DeletePod that already forgot the pod) holds the pod;
 //   - a vm host helper that still runs for the pod, unadopted, holds a guest,
