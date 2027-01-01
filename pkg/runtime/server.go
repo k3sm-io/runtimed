@@ -466,7 +466,8 @@ type hostStop struct {
 //
 // It returns how many of the pod's processes may still be running: the
 // survivors of the two sweeps, and a container's process whose exit was never
-// observed and that the process table does not show gone.
+// observed and that the process table does not show gone. It is at least 1 when
+// the descendant sweep could not read the process table.
 func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	podID := p.box.GetPodId()
 
@@ -674,13 +675,14 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// is how this sweep finds it (poddescendants.go). It gets whatever remains
 	// of the pod's grace between SIGTERM and SIGKILL. It runs before the reap
 	// records are retired and before DeletePod removes the pod dir, which the
-	// identity probe names.
+	// identity probe names. What it leaves alive is recorded by exact instance
+	// for the next startup reap, because nothing can identify it by policy
+	// once the pod dir is gone.
 	remaining := time.Until(deadline)
 	if remaining < 0 {
 		remaining = 0
 	}
-	var descendants []podMember
-	r.sweepPodDescendants(ctx, podID, podSweep{
+	swept := r.sweepPodDescendants(ctx, podID, podSweep{
 		grace: remaining,
 		mayProceed: func() bool {
 			r.mu.Lock()
@@ -694,18 +696,15 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 			q, live := r.pods[podID]
 			return (!live || q == p) && r.creating[podID] <= own
 		},
-		survived: func(members []podMember) {
-			descendants = members
-			for _, m := range members {
-				left[m.pid] = struct{}{}
-			}
-		},
 	})
+	for _, m := range swept.survivors {
+		left[m.pid] = struct{}{}
+	}
 	leaders := r.notShownGone(unobserved)
 	for _, pid := range leaders {
 		left[pid] = struct{}{}
 	}
-	r.keepSurvivorRecords(podID, survivors, signalled, leaders, descendants)
+	r.keepSurvivorRecords(podID, survivors, signalled, leaders, swept)
 
 	if s.swept != nil {
 		s.swept()
@@ -729,6 +728,11 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// not touch them) have served their purpose, except those that lead the
 	// next startup reap to a process that may still run (keepSurvivorRecords).
 	r.retirePodReapRecords(podID, survivors)
+	if swept.unread && len(left) == 0 {
+		// The sweep could not look, which is no evidence that nothing is left:
+		// report the one process that may be, as notShownGone does for a leader.
+		return 1
+	}
 	return len(left)
 }
 
@@ -810,9 +814,12 @@ func (r *Runtime) sweepPodTrees(podID string, p *pod) map[int]keptSurvivors {
 // A descendant whose session cannot be read is recorded with none. The reap
 // signals no such process, but the create guard still refuses beside it.
 //
+// When the descendant sweep could not read the process table, one record is kept
+// even if it names no survivor: its absence would say that the pod left nothing.
+//
 // procs are the pod's container processes. It must run before the pod dir and
 // the records are removed.
-func (r *Runtime) keepSurvivorRecords(podID string, keep map[int]keptSurvivors, procs map[*supervisor.Process]*containerProc, leaders []int, descendants []podMember) {
+func (r *Runtime) keepSurvivorRecords(podID string, keep map[int]keptSurvivors, procs map[*supervisor.Process]*containerProc, leaders []int, swept podSweepResult) {
 	byPgid := make(map[int]*containerProc, len(procs))
 	for proc, cp := range procs {
 		if pgid := proc.PID(); pgid > 1 {
@@ -836,20 +843,14 @@ func (r *Runtime) keepSurvivorRecords(podID string, keep map[int]keptSurvivors, 
 			named[podMember{pid: s.Pid, start: s.StartUnixNano}] = true
 		}
 	}
-	var add []ReapSurvivor
-	for _, m := range descendants {
-		if named[m] {
-			continue
+	var unnamed []podMember
+	for _, m := range swept.survivors {
+		if !named[m] {
+			unnamed = append(unnamed, m)
 		}
-		// The reap re-checks the start and the session before it signals, so a
-		// pid reused since the sweep is never a target.
-		sid, ok := r.procSession(m.pid)
-		if !ok {
-			sid = 0
-		}
-		add = append(add, ReapSurvivor{Pid: m.pid, StartUnixNano: m.start, Sid: sid})
 	}
-	if len(add) == 0 {
+	add := r.descendantSurvivors(unnamed)
+	if len(add) == 0 && (!swept.unread || len(keep) > 0) {
 		return
 	}
 	pgid := 0
@@ -866,8 +867,10 @@ func (r *Runtime) keepSurvivorRecords(podID string, keep map[int]keptSurvivors, 
 		}
 	}
 	if pgid == 0 {
-		r.log.Warn("no container process group to record a deleted pod's surviving processes under; the next daemon start will not find them",
-			"pod", podID, "count", len(add))
+		if len(add) > 0 {
+			r.log.Warn("no container process group to record a deleted pod's surviving processes under; the next daemon start will not find them",
+				"pod", podID, "count", len(add))
+		}
 		return
 	}
 	k, kept := keep[pgid]

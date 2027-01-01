@@ -26,6 +26,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 
+	"k3sm.io/runtimed/pkg/supervisor"
+
 	runtimev1 "k3sm.io/apis/runtime/v1"
 )
 
@@ -100,7 +102,9 @@ func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
 		escapeeParent int
 		// podPolicy: the escapee runs under the pod's Seatbelt policy.
 		podPolicy bool
-		want      string
+		// unreadable: the process table cannot be read from the delete on.
+		unreadable bool
+		want       string
 	}{
 		{name: "everything stops"},
 		{name: "exit not observed but the process table shows it gone", unobserved: true},
@@ -109,6 +113,7 @@ func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
 		{name: "the leader ignores SIGKILL and is not tracked", deaf: true, untracked: true, want: oneLeft},
 		{name: "a child in its own session survives", escapeeParent: leader, want: oneLeft},
 		{name: "a reparented process under the pod's policy survives", escapeeParent: 1, podPolicy: true, want: oneLeft},
+		{name: "the process table cannot be read for the descendant sweep", podPolicy: true, unreadable: true, want: oneLeft},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const podID = "pod-left"
@@ -143,6 +148,9 @@ func TestStopWithSurvivorsIsNotPlainSuccess(t *testing.T) {
 					t.Fatal("no policy identity for a created pod")
 				}
 				rt.policyProbe = fakeProbe(id, map[int]policyAnswer{escapee: podPolicy})
+			}
+			if tc.unreadable {
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) { return nil, false }
 			}
 
 			assertDeleteReply(t, rt, podID, tc.want)
@@ -263,8 +271,12 @@ func TestDeleteKeepsAReapRecordForEverySurvivorKind(t *testing.T) {
 		escapees map[int]int
 		// policy are the pids that run under the pod's Seatbelt policy.
 		policy []int
+		// unreadable: the process table cannot be read from the delete on, so the
+		// record is kept though it can name no survivor.
+		unreadable bool
 		// want are the survivors the one record names; wantKilled are the pids
-		// or groups the startup reap signals. Both empty: no record is left.
+		// or groups the startup reap signals. Both empty: no record is left,
+		// unless unreadable.
 		want       []ReapSurvivor
 		wantKilled []int
 	}{
@@ -277,6 +289,7 @@ func TestDeleteKeepsAReapRecordForEverySurvivorKind(t *testing.T) {
 			want: named(descendant), wantKilled: []int{descendant}},
 		{name: "a tree member and a reparented descendant", escapees: map[int]int{child: leader, descendant: 1}, policy: []int{child, descendant},
 			want: named(child, descendant), wantKilled: []int{child, descendant}},
+		{name: "a descendant the sweep could not look for", escapees: map[int]int{descendant: 1}, policy: []int{descendant}, unreadable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newLiveGroups(t)
@@ -313,12 +326,15 @@ func TestDeleteKeepsAReapRecordForEverySurvivorKind(t *testing.T) {
 				}
 				rt.policyProbe = fakeProbe(id, answers)
 			}
+			if tc.unreadable {
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) { return nil, false }
+			}
 
 			resp, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID})
 			if err != nil {
 				t.Fatalf("DeletePod: %v", err)
 			}
-			survived := len(tc.wantKilled) > 0
+			survived := len(tc.wantKilled) > 0 || tc.unreadable
 			if got := resp.GetFailureReason() == runtimev1.FailureReason_FAILURE_REASON_STOP_SURVIVORS; got != survived {
 				t.Fatalf("reply reports survivors = %v, want %v", got, survived)
 			}

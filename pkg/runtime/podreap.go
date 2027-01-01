@@ -1619,8 +1619,25 @@ func (r *Runtime) reapOrphanedPodsOnce() error {
 	// Each still runs under its pod's Seatbelt policy. Only processes
 	// that started before this run are candidates, so a pod this run created
 	// under the same id is never touched; SIGKILL at once, as for the groups.
+	// The monotonic cutoff decides where it can be read: the wall-clock one
+	// compares a time taken in this process with the kernel's start times, and
+	// a clock step between the two would misplace a process. What the sweep
+	// leaves alive is recorded by exact instance for the next start.
 	for _, podID := range sweepIDs {
-		r.sweepPodDescendants(context.Background(), podID, podSweep{bornBefore: r.startedAtNano})
+		swept := r.sweepPodDescendants(context.Background(), podID,
+			podSweep{bornBefore: r.startedAtNano, bornBeforeMono: r.startedAtMono})
+		if len(swept.survivors) == 0 {
+			continue
+		}
+		i := slices.IndexFunc(records, func(rec podProcRecord) bool { return rec.PodID == podID })
+		if i < 0 {
+			// A directory over the entry limit, with no usable record among the
+			// entries that were read: no group to file the survivors under.
+			r.log.Warn("processes of a pod survived the startup sweep and are not recorded: the pod has no usable reap record",
+				"pod", podID, "count", len(swept.survivors))
+			continue
+		}
+		r.recordStartupSurvivors(records[i], swept.survivors)
 	}
 	for _, f := range store.quarantine {
 		r.log.Warn("removing malformed reap record", "path", f)

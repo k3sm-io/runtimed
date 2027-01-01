@@ -322,3 +322,45 @@ func TestSetsidDescendantReapedDespiteRootfsSwap(t *testing.T) {
 		t.Errorf("the other pod's rootfs was damaged by the hostile pod's delete: %v", err)
 	}
 }
+
+// TestSetsidDescendantUnderNestedSandbox is the pod whose tool wraps its
+// commands in sandbox-exec: a setsid descendant asks for a second sandbox that
+// denies a stat of the pod's own dir, the one policy that would hide it from
+// the sweep. The descendant must not outlive the pod's delete whatever macOS
+// answers, and another pod's must. The answer is recorded in the log, and it
+// must be either applied or sandbox_apply's own refusal: any other failure
+// means the nested sandbox was never asked for.
+func TestSetsidDescendantUnderNestedSandbox(t *testing.T) {
+	g := newSetsidRig(t)
+	rt := g.runtime(t, "build-a")
+	t.Cleanup(func() { _ = rt.Close() })
+
+	const podID = "pod-setsid-nested"
+	rootfs := derivedRootfs(t, rt, podID)
+	if err := os.MkdirAll(rootfs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A profile matches the resolved path.
+	podDir, err := filepath.EvalSymlinks(filepath.Dir(rootfs))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := g.startSetsidPod(t, rt, "pod-setsid-beside", "stay")
+	victim := g.startSetsidPod(t, rt, podID, "nested:"+podDir)
+	report, err := os.ReadFile(filepath.Join(rootfs, "sleeper.pid.nested"))
+	if err != nil {
+		t.Fatalf("the fixture recorded no answer to the second sandbox: %v", err)
+	}
+	answer := strings.TrimSpace(string(report))
+	if answer != "applied" && !strings.Contains(answer, "sandbox_apply: Operation not permitted") {
+		t.Fatalf("the second sandbox neither applied nor was refused by sandbox_apply, so nothing was measured: %q", answer)
+	}
+	t.Logf("a pod process asked for a second sandbox denying %s: %s", podDir, answer)
+
+	if _, err := rt.DeletePod(context.Background(), &runtimev1.DeletePodRequest{PodId: podID}); err != nil {
+		t.Fatalf("DeletePod: %v", err)
+	}
+	awaitGone(t, victim, 5*time.Second, "the setsid descendant that asked for a second sandbox")
+	mustAlive(t, other, "another pod's setsid sleeper")
+}

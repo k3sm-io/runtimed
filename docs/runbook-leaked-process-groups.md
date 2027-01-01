@@ -500,6 +500,52 @@ The next daemon start would remove it too.
   exact-identity check so that a start kills such a group reopens the
   wrong-target kill this design exists to prevent.
 
+## A different warning: the pod descendant sweep
+
+A pod process that called `setsid` and lost its parent is in no recorded
+group, so nothing above applies to it. The daemon finds such a process by the
+Seatbelt policy it inherited from its pod (`pkg/runtime/poddescendants.go`) and
+stops it on pod delete and at daemon start. That sweep has four warnings of
+its own.
+
+- **`pod descendant sweep is blind`**: the policy probe (`sandbox_check`) gave
+  no usable answer. The `why` field says which: every query failed, no process
+  reads as sandboxed, every process does, or the query failed for some running
+  processes (the `failed` count). A healthy Mac always has both sandboxed and
+  unsandboxed processes, so the first three mean the probe changed, most
+  likely after a macOS update. Until it is fixed, a `setsid` descendant of a
+  deleted pod is not found. In the last case one may have been missed. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
+  on that macOS version: those tests compare the probe with what the kernel
+  enforces and say which assumption broke.
+- **`pod descendant sweep could not read the process table`**: the daemon could
+  not look for such processes, so one may still run. A pod delete then reports
+  that a process may still be running, and keeps one of the pod's reap records.
+  The record names only survivors the sweep had already found, so it can be
+  empty of them.
+- **`pod processes outside its process group survived the sweep`**: the sweep
+  sent `SIGKILL` and a process was still there. Its pid, start time and session
+  are recorded in one of the pod's reap records (`survivors` in
+  `<root>/podreap/<podID>/<pgid>.json`), and the next daemon start kills exactly
+  that instance if it is still alive. While it lives, a create of the same pod
+  id is refused (`recorded survivors alive`, above). Nothing to do unless it
+  comes back on every start; then find the pid in the record and look at why it
+  cannot die (`ps -o pid,stat,command -p <pid>`). Two cases differ. A survivor
+  recorded without a `sid` is not killed by the next start, because its session
+  could not be read. And when the log also says that the survivors are not
+  recorded, or that there is no container process group to record them under, no
+  record names them, and a later start finds them only while the pod dir exists.
+- **`pod descendant sweep stopped: the pod dir or a reap store went away`**:
+  a directory the probe names was removed while the sweep ran. The sweep
+  stops at once, because the probe reads a missing path as "denied" and could
+  then take another process for the pod's. Nothing was signalled after that
+  point. If the pod's processes are still running, the next daemon start
+  finds them only when the pod dir still exists.
+
+One case needs no handling. A process inside a pod cannot put a second
+sandbox on itself to hide from the probe: macOS refuses it (`sandbox_apply:
+Operation not permitted`, measured on macOS 27.2.1). A tool that wraps its
+commands in `sandbox-exec` does not run them inside a pod at all.
+
 ## Beyond this runbook
 
 Automatically reclaiming a genuinely leaked group on daemon restart,
