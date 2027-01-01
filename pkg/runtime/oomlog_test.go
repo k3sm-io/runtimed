@@ -77,13 +77,21 @@ func registeredPod(t *testing.T, rt *Runtime, podID string) *pod {
 
 // TestOOMKillLogNamesEachContainerAndItsSamples pins the node log's account of a
 // memory kill: one line per killed container with the pod's identity, the limit,
-// the main process's pid and that process's own samples, oldest first.
+// the main process's pid and that process's own samples, oldest first, all
+// written after the kill signals.
 func TestOOMKillLogNamesEachContainerAndItsSamples(t *testing.T) {
 	cfg, logs := jsonLogConfig()
 	w := newBlockingWaiter()
 	w.code, w.sig = 137, 9
 	rt := newTestRuntimeCfg(t, cfg, Deps{Waiter: w})
-	rt.signalGroup = (&recordingSignalGroup{onKill: w.release}).signal
+	const msg = "pod exceeded memory limit; OOMKilling"
+	rec := &recordingSignalGroup{onKill: func(pid int) {
+		if strings.Contains(logs.String(), msg) {
+			t.Errorf("a kill line was written before pid %d was signalled", pid)
+		}
+		w.release(pid)
+	}}
+	rt.signalGroup = rec.signal
 
 	box := hostBinBox(rt, "pod-oom-log")
 	box.Containers = append(box.Containers, &runtimev1.Container{Name: "side", Image: "/bin/sleep"})
@@ -111,8 +119,39 @@ func TestOOMKillLogNamesEachContainerAndItsSamples(t *testing.T) {
 		line("main", 1001, []any{"2026-01-02T03:04:05.000Z", "2026-01-02T03:04:06.000Z"}, []any{100.0, 320.0}),
 		line("side", 1002, []any{"2026-01-02T03:04:06.000Z"}, []any{20.0}),
 	}
+	if got := logRecords(t, logs, msg); !reflect.DeepEqual(got, want) {
+		t.Errorf("memory kill log lines:\n got %v\nwant %v", got, want)
+	}
+}
+
+// TestOOMKillLogWithoutALiveContainer pins the kill line of a pod whose
+// containers have all exited by the kill: one line with the pod's own figures,
+// no container, pid or samples, and nothing signalled.
+func TestOOMKillLogWithoutALiveContainer(t *testing.T) {
+	cfg, logs := jsonLogConfig()
+	rt := newTestRuntimeCfg(t, cfg, Deps{})
+	rec := &recordingSignalGroup{}
+	rt.signalGroup = rec.signal
+	p := &pod{
+		box:        hostBinBox(rt, "pod-oom-gone"),
+		containers: []*containerProc{testCP("main", exited(0), false, false)},
+	}
+
+	rt.oomKill(p, supervisor.MemoryBreach{
+		FootprintBytes: 340,
+		LimitBytes:     300,
+		Processes:      []supervisor.ProcessSamples{{PID: 1001, Samples: []supervisor.FootprintSample{{Bytes: 340}}}},
+	})
+
+	want := []map[string]any{{
+		"pod": "pod-oom-gone", "namespace": "default", "name": "p",
+		"footprint_bytes": 340.0, "limit_bytes": 300.0,
+	}}
 	if got := logRecords(t, logs, "pod exceeded memory limit; OOMKilling"); !reflect.DeepEqual(got, want) {
 		t.Errorf("memory kill log lines:\n got %v\nwant %v", got, want)
+	}
+	if sent := rec.sentSignals(); len(sent) != 0 {
+		t.Errorf("signalled %v with no live container", sent)
 	}
 }
 

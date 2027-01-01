@@ -1671,11 +1671,10 @@ func (r *Runtime) oomKill(p *pod, breach supervisor.MemoryBreach) {
 		if procDone(cp.proc) {
 			continue
 		}
-		targets = append(targets, memoryKillTarget{container: cp.name, proc: cp.proc})
+		targets = append(targets, memoryKillTarget{container: cp.name, proc: cp.proc, pid: cp.proc.ChildPID()})
 	}
 	p.mu.Unlock()
 
-	r.logMemoryKill(p.box, targets, breach)
 	for _, target := range targets {
 		proc := target.proc
 		if pid := proc.PID(); pid > 0 {
@@ -1685,21 +1684,26 @@ func (r *Runtime) oomKill(p *pod, breach supervisor.MemoryBreach) {
 			}
 		}
 	}
+	// Written after the signals, so that log writes do not widen the gap between
+	// the liveness check above and the kill.
+	r.logMemoryKill(p.box, targets, breach)
 }
 
-// memoryKillTarget is one container oomKill is about to signal.
+// memoryKillTarget is one container oomKill signals, captured before it does.
 type memoryKillTarget struct {
 	container string
 	proc      *supervisor.Process
+	// pid is the container's main process, the metered one (ChildPID).
+	pid int
 }
 
 // logMemoryKill writes the node log's account of a memory kill: one line per
-// container about to be signalled, naming its main process (the metered one,
-// ChildPID) and that process's recent samples, oldest first. The samples are two
+// container signalled, naming its main process (the metered one) and that
+// process's recent samples, oldest first. The samples are two
 // parallel lists because the daemon's text handler prints a list of structs
 // unreadably. footprint_bytes and limit_bytes are the pod's: the limit is
-// compared against the sum over its containers. With no container left to signal
-// the pod's own figures are still logged.
+// compared against the sum over its containers. With no live container to
+// signal the pod's own figures are still logged.
 func (r *Runtime) logMemoryKill(box *runtimev1.PodBox, targets []memoryKillTarget, breach supervisor.MemoryBreach) {
 	const msg = "pod exceeded memory limit; OOMKilling"
 	log := r.log.With("pod", box.GetPodId(), "namespace", box.GetNamespace(), "name", box.GetName(),
@@ -1713,7 +1717,7 @@ func (r *Runtime) logMemoryKill(box *runtimev1.PodBox, targets []memoryKillTarge
 		samples[ps.PID] = ps.Samples
 	}
 	for _, target := range targets {
-		pid := target.proc.ChildPID()
+		pid := target.pid
 		times := make([]string, 0, len(samples[pid]))
 		sizes := make([]uint64, 0, len(samples[pid]))
 		for _, s := range samples[pid] {

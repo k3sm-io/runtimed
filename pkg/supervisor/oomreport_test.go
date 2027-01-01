@@ -17,6 +17,7 @@ limitations under the License.
 package supervisor
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -125,5 +126,58 @@ func TestOOMKillLogsTheLimitAndRecentSamples(t *testing.T) {
 				t.Errorf("breach reports:\n got %+v\nwant %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// footprintFunc adapts a function to Footprinter.
+type footprintFunc func(pid int) (uint64, error)
+
+func (f footprintFunc) Footprint(pid int) (uint64, error) { return f(pid) }
+
+// TestMemorySamplerFailedReadLeavesAGap pins what one failed footprint read
+// does: the sum skips that process, which here ends the over-limit run, and its
+// history has no sample for that tick while its earlier samples are kept.
+func TestMemorySamplerFailedReadLeavesAGap(t *testing.T) {
+	const mib = 1 << 20
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	at := func(i int) time.Time { return base.Add(time.Duration(i) * time.Second) }
+
+	tick := 0
+	fp := footprintFunc(func(pid int) (uint64, error) {
+		if pid == 11 {
+			return 1 * mib, nil
+		}
+		if tick == 2 {
+			return 0, errors.New("no such process")
+		}
+		return 2 * mib, nil
+	})
+	var got []MemoryBreach
+	s := NewMemorySampler(fp, func() []int { return []int{10, 11} }, 2*mib, func(b MemoryBreach) { got = append(got, b) })
+
+	// 3 MiB is over the limit at every tick but the second, so the run of three
+	// starts again at tick 3.
+	for tick = 1; tick <= 5; tick++ {
+		s.sampleOnce(at(tick))
+		want := uint64(3 * mib)
+		if tick == 2 {
+			want = 1 * mib
+		}
+		if s.Last() != want {
+			t.Errorf("tick %d: sum = %d, want %d", tick, s.Last(), want)
+		}
+		if tick < 5 && len(got) != 0 {
+			t.Fatalf("tick %d: reported %+v before three consecutive over-limit samples", tick, got)
+		}
+	}
+	want := []MemoryBreach{{
+		FootprintBytes: 3 * mib, LimitBytes: 2 * mib,
+		Processes: []ProcessSamples{
+			{PID: 10, Samples: []FootprintSample{{at(1), 2 * mib}, {at(3), 2 * mib}, {at(4), 2 * mib}, {at(5), 2 * mib}}},
+			{PID: 11, Samples: []FootprintSample{{at(1), mib}, {at(2), mib}, {at(3), mib}, {at(4), mib}, {at(5), mib}}},
+		},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("breach reports:\n got %+v\nwant %+v", got, want)
 	}
 }
