@@ -131,7 +131,7 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 		// earlier note on the pod id was cleared by sweepUnsweptPod above, so a
 		// note here is this unwind's.
 		if r.unsweptRemembered(box.GetPodId()) {
-			r.log.Warn("keeping the directory of a pod that could not be created: the process table could not be read, so a process of it may still run; the next create of the pod looks again first",
+			r.log.Warn("keeping the directory of a pod that could not be created: its processes could not be looked for, so one may still run; the next create of the pod looks again first",
 				"pod", box.GetPodId())
 		} else if existed && refusedForVolumeShape(err) {
 			r.log.Warn("keeping the directory an earlier run of the pod left; deleting the pod removes it", "pod", box.GetPodId())
@@ -185,10 +185,12 @@ func (r *Runtime) CreatePod(ctx context.Context, req *runtimev1.CreatePodRequest
 // with a nil gRPC error and a response whose Error is set
 // (deletedWithSurvivors). It is the only structured error a DeletePodResponse
 // carries. The pod is forgotten all the same, so a later delete of the id is
-// the unknown-pod success and says nothing about those processes. A pod this
-// daemon does not hold gets the same answer when its repeated sweep cannot look
-// either or leaves something alive, and when its reap records cannot be read;
-// the next delete tries again.
+// usually the unknown-pod success and says nothing about those processes. A pod
+// this daemon does not hold gets the same answer when its repeated sweep cannot
+// look either or leaves something alive, and when its reap records cannot be read;
+// the next delete tries again. When the startup reap was skipped because its store
+// could not be read (podReapSkipped), every delete of a pod this daemon does not
+// hold, a repeated one included, gets that answer until the daemon restarts.
 func (r *Runtime) DeletePod(ctx context.Context, req *runtimev1.DeletePodRequest) (*runtimev1.DeletePodResponse, error) {
 	// Never let a reclaim request enter the normal live-pod teardown.
 	if token, ok := strings.CutPrefix(req.GetPodId(), files.ReclaimPrefix); ok {
@@ -450,6 +452,9 @@ func (r *Runtime) teardownPod(ctx context.Context, p *pod, req *runtimev1.Delete
 			if dataVol, err := r.rootfsPath(p.box); err == nil {
 				commitXcodeCache = r.stageXcodeCache(p.box, dataVol, succeeded)
 			}
+			// Limit: the dir goes even when the descendant sweep could not look.
+			// Without it no later sweep can identify the pod's processes, so one
+			// that was missed is then never found.
 			r.removePodDirOrWarn(req.GetPodId())
 			// Exposures are pod-lifetime but live outside the pod dir.
 			r.removeExposures(p.box)
@@ -525,7 +530,7 @@ type hostStop struct {
 // It returns how many of the pod's processes may still be running: the
 // survivors of the two sweeps, and a container's process whose exit was never
 // observed and that the process table does not show gone. It is at least 1 when
-// the descendant sweep could not read the process table.
+// the descendant sweep could not look (podSweepResult.inDoubt).
 func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	podID := p.box.GetPodId()
 
@@ -763,7 +768,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 		left[pid] = struct{}{}
 	}
 	r.keepSurvivorRecords(podID, survivors, signalled, leaders, swept)
-	if s.ownCreate && swept.unread {
+	if s.ownCreate && swept.inDoubt() {
 		// The pod id is likely to be created again, and a process that left its
 		// group may still run: the next create must sweep first
 		// (sweepUnsweptPod). CreatePod keeps the pod dir on this note, because
@@ -800,7 +805,7 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// not touch them) have served their purpose, except those that lead the
 	// next startup reap to a process that may still run (keepSurvivorRecords).
 	r.retirePodReapRecords(podID, survivors)
-	if swept.unread && len(left) == 0 {
+	if swept.inDoubt() && len(left) == 0 {
 		// The sweep could not look, which is no evidence that nothing is left:
 		// report the one process that may be, as notShownGone does for a leader.
 		return 1
@@ -886,8 +891,8 @@ func (r *Runtime) sweepPodTrees(podID string, p *pod) map[int]keptSurvivors {
 // A descendant whose session cannot be read is recorded with none. The reap
 // signals no such process, but the create guard still refuses beside it.
 //
-// When the descendant sweep could not read the process table, one record is kept
-// even if it names no survivor: its absence would say that the pod left nothing.
+// When the descendant sweep could not look (inDoubt), one record is kept even if
+// it names no survivor: its absence would say that the pod left nothing.
 //
 // procs are the pod's container processes. It must run before the pod dir and
 // the records are removed.
@@ -922,7 +927,7 @@ func (r *Runtime) keepSurvivorRecords(podID string, keep map[int]keptSurvivors, 
 		}
 	}
 	add := r.descendantSurvivors(unnamed)
-	if len(add) == 0 && (!swept.unread || len(keep) > 0) {
+	if len(add) == 0 && (!swept.inDoubt() || len(keep) > 0) {
 		return
 	}
 	pgid := 0

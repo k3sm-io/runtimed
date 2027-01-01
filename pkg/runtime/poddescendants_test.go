@@ -652,6 +652,35 @@ func TestPodProbeStatsBlind(t *testing.T) {
 	}
 }
 
+// TestPodProbeStatsBroken: a probe that failed for some processes is blind and not
+// broken; one that answered for none, or the same for all, is both.
+func TestPodProbeStatsBroken(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		st   podProbeStats
+		want bool
+	}{
+		{"an empty table", podProbeStats{}, false},
+		{"a healthy host", podProbeStats{examined: 400, sandboxed: 120}, false},
+		{"one query failed", podProbeStats{examined: 400, sandboxed: 120, failed: 1}, false},
+		{"all but one query failed", podProbeStats{examined: 400, sandboxed: 1, failed: 399}, false},
+		{"every query failed", podProbeStats{examined: 400, failed: 400}, true},
+		{"nothing answers as sandboxed", podProbeStats{examined: podProbeBlindFloor}, true},
+		{"everything answers as sandboxed", podProbeStats{examined: podProbeBlindFloor, sandboxed: podProbeBlindFloor}, true},
+		{"too few processes to judge", podProbeStats{examined: podProbeBlindFloor - 1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			why := tc.st.broken()
+			if got := why != ""; got != tc.want {
+				t.Errorf("broken() = %q, want a reason: %v", why, tc.want)
+			}
+			if why != "" && tc.st.blind() != why {
+				t.Errorf("blind() = %q, want the reason broken() gives, %q", tc.st.blind(), why)
+			}
+		})
+	}
+}
+
 // TestSweepReportsABlindProbe: the sweep itself warns when the probe went
 // dark, and stays quiet (one Debug line with the counts) when it did not.
 func TestSweepReportsABlindProbe(t *testing.T) {
@@ -1719,6 +1748,300 @@ func TestDeleteThatCouldNotLookKeepsTheDoubt(t *testing.T) {
 			}
 			if n := strings.Count(logs.String(), "not removing a deleted pod's dir"); n != 2 {
 				t.Errorf("%d warnings about the kept dir, want one for each delete:\n%s", n, logs.String())
+			}
+		})
+	}
+}
+
+// TestBlindProbeIsDoubtInEveryCaller: a sweep whose policy probe gave no usable
+// answer for the whole table may have missed a process of the pod. A
+// delete of a pod the daemon holds then says so and keeps a record, the startup
+// reap keeps the pod marked or remembered, a create over a marked pod is refused
+// with the mark kept, and a create that failed keeps the pod dir. A probe that
+// fails for one process only is logged and changes nothing for them, as one that
+// answers for every process (podSweepResult.inDoubt says why).
+// TestDeleteThatCouldNotLookKeepsTheDoubt covers a delete of a pod that the
+// daemon does not hold, which is stricter.
+func TestBlindProbeIsDoubtInEveryCaller(t *testing.T) {
+	const (
+		podID   = "pod-blind"
+		pgid    = 4242
+		first   = 3001 // liveGroups' first spawn
+		oneLeft = "the pod was deleted, but 1 of its processes may still be running"
+		// A pod's owner reads it, so it names no cause, path or pid.
+		refusal = "create pod pod-blind: runtime: the pod's earlier processes could not be looked for, so one may still be alive"
+	)
+	type rig struct {
+		rt     *Runtime
+		g      *liveGroups
+		podDir string
+		// setProbe installs the probe under test.
+		setProbe func()
+		doubt    bool
+	}
+	records := func(t *testing.T, rt *Runtime) []podProcRecord {
+		t.Helper()
+		recs, _, err := rt.listPodProcRecords()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return recs
+	}
+	// wantRecord checks that the pod has the one record of group id, marked as
+	// said, in doubt, and none otherwise.
+	wantRecord := func(t *testing.T, r rig, id int, marked bool) {
+		t.Helper()
+		recs := records(t, r.rt)
+		if !r.doubt {
+			if len(recs) != 0 {
+				t.Errorf("records = %+v, want none", recs)
+			}
+			return
+		}
+		if len(recs) != 1 || recs[0].Pgid != id || recs[0].Unswept != marked {
+			t.Errorf("records = %+v, want group %d's with unswept %v", recs, id, marked)
+		}
+	}
+	writeRecord := func(t *testing.T, rt *Runtime, unswept bool) {
+		t.Helper()
+		if err := rt.writePodProcRecord(podProcRecord{PodID: podID, Container: "main", Pgid: pgid, StartUnixNano: 1, Unswept: unswept}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirKept := func(t *testing.T, r rig) bool {
+		t.Helper()
+		_, err := os.Lstat(r.podDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	callers := []struct {
+		name string
+		run  func(t *testing.T, r rig)
+	}{
+		{"delete of a pod the daemon holds", func(t *testing.T, r rig) {
+			mustCreatePod(t, r.rt, hostBinBox(r.rt, podID))
+			r.setProbe()
+			want := ""
+			if r.doubt {
+				want = oneLeft
+			}
+			assertDeleteReply(t, r.rt, podID, want)
+			// Not marked: the dir that a repeated sweep needs is gone.
+			wantRecord(t, r, first, false)
+		}},
+		{"startup reap", func(t *testing.T, r rig) {
+			writeRecord(t, r.rt, false)
+			r.setProbe()
+			if err := r.rt.ReapOrphanedPods(); err != nil {
+				t.Fatal(err)
+			}
+			wantRecord(t, r, pgid, true)
+		}},
+		{"startup reap of a pod with no usable record", func(t *testing.T, r rig) {
+			// Debris of interrupted writes over the entry limit: the pod is
+			// swept, and there is no record to mark.
+			dir, err := r.rt.podReapDir(podID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for i := range maxPodReapDirEntries + 1 {
+				name := fmt.Sprintf("%d%s", 10000+i, podReapTmpSuffix)
+				if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.setProbe()
+			if err := r.rt.ReapOrphanedPods(); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.rt.unsweptRemembered(podID); got != r.doubt {
+				t.Errorf("the pod is remembered as unswept = %v, want %v", got, r.doubt)
+			}
+		}},
+		{"create over a marked pod", func(t *testing.T, r rig) {
+			writeRecord(t, r.rt, true)
+			r.setProbe()
+			resp, err := r.rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: hostBinBox(r.rt, podID)})
+			if !r.doubt {
+				assertCreated(t, resp, err)
+				return
+			}
+			if !errors.Is(err, ErrPodNotSwept) {
+				t.Fatalf("CreatePod = (%v, %v), want ErrPodNotSwept", resp, err)
+			}
+			if err.Error() != refusal {
+				t.Errorf("refusal = %q, want exactly %q", err, refusal)
+			}
+			if got := r.g.spawned(); got != 0 {
+				t.Errorf("%d groups spawned by a refused create, want none", got)
+			}
+			if !dirKept(t, r) {
+				t.Error("the refused create removed the pod dir")
+			}
+			wantRecord(t, r, pgid, true)
+		}},
+		{"create that fails after a container started", func(t *testing.T, r rig) {
+			r.setProbe()
+			box := hostBinBox(r.rt, podID)
+			box.Containers = []*runtimev1.Container{
+				{Name: "c1", Image: "/bin/sleep"},
+				{Name: "c2", Image: NativeImage, Command: []string{"/bin/sleep", markFailSpawn}},
+			}
+			resp, err := r.rt.CreatePod(context.Background(), &runtimev1.CreatePodRequest{Pod: box})
+			if err != nil || resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_SPAWN {
+				t.Fatalf("CreatePod = (%v, %v), want a SPAWN failure", resp, err)
+			}
+			if got := dirKept(t, r); got != r.doubt {
+				t.Errorf("pod dir kept = %v, want %v", got, r.doubt)
+			}
+			if got := r.rt.unsweptRemembered(podID); got != r.doubt {
+				t.Errorf("the pod is remembered as unswept = %v, want %v", got, r.doubt)
+			}
+			wantRecord(t, r, first, true)
+		}},
+	}
+	for _, probe := range []struct {
+		name string
+		// fails are the processes whose policy queries fail.
+		fails []int
+		// same, when set, is the answer for every process of a host with more
+		// than podProbeBlindFloor of them.
+		same  *policyAnswer
+		doubt bool
+		// wantLogged is what the blind warning says, "" for no warning.
+		wantLogged string
+	}{
+		{name: "every policy query fails", fails: []int{100, 101, 200, 300, 400, 500}, doubt: true, wantLogged: "every policy query failed"},
+		{name: "no process answers as sandboxed", same: &unsandboxed, doubt: true, wantLogged: "no process on the host answers as sandboxed"},
+		{name: "every process answers as sandboxed", same: &otherPodPolicy, doubt: true, wantLogged: "every process on the host answers as sandboxed"},
+		{name: "the policy query fails for one running process", fails: []int{300}, wantLogged: "failed=1"},
+		{name: "every process answers"},
+	} {
+		for _, caller := range callers {
+			t.Run(caller.name+"/"+probe.name, func(t *testing.T) {
+				g, h, logs := newLiveGroups(t), newMixHost(), &lockedBuffer{}
+				if probe.same != nil {
+					for i := range podProbeBlindFloor {
+						h.procs[1000+i] = int64(1000 + i)
+					}
+				}
+				rt := newTestRuntimeCfg(t, Config{Logger: slog.New(slog.NewTextHandler(logs, nil))}, Deps{
+					Spawner:       g,
+					Waiter:        g,
+					SignalGroup:   g.signal,
+					ProcGroup:     g.procGroup,
+					ProcTable:     h.table,
+					ProcStartTime: h.start,
+					ProcSession:   h.session,
+					KillProcess:   h.kill,
+				})
+				// Registered after the runtime, so it runs before rt.Close.
+				t.Cleanup(g.exitAll)
+				for _, dir := range []string{derivedRootfs(t, rt, podID), rt.podReapRoot()} {
+					if err := os.MkdirAll(dir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				id, ok := rt.podIdentityFor(podID)
+				if !ok {
+					t.Fatal("no policy identity for a pod whose dir exists")
+				}
+				answers := podMix(id)
+				for _, pid := range probe.fails {
+					delete(answers, pid)
+				}
+				if probe.same != nil {
+					for pid := range h.procs {
+						answers[pid] = *probe.same
+					}
+				}
+				caller.run(t, rig{
+					rt: rt, g: g, podDir: id.anchor, doubt: probe.doubt,
+					setProbe: func() { rt.policyProbe = fakeProbe(id, answers) },
+				})
+				if got := alive(h, 200, 300, 400, 500); len(got) != 4 {
+					t.Errorf("processes that are not the pod's left alive = %v, want all of them", got)
+				}
+				var warning string
+				for line := range strings.Lines(logs.String()) {
+					if strings.Contains(line, "pod descendant sweep is blind") {
+						warning = line
+						break
+					}
+				}
+				if probe.wantLogged == "" && warning != "" || !strings.Contains(warning, probe.wantLogged) {
+					t.Errorf("blind warning = %q, want one that says %q, or none for an empty one", warning, probe.wantLogged)
+				}
+			})
+		}
+	}
+}
+
+// TestDeleteAfterASkippedStartupReapSaysSo: when the reap store root could not be
+// read at startup, nothing looked for what an earlier run left. For that whole
+// run a delete of a pod the daemon does not hold says that the pod's processes
+// could not be looked for, and keeps its dir, even once the root can be read
+// again. Before the reap has run there is no such doubt.
+func TestDeleteAfterASkippedStartupReapSaysSo(t *testing.T) {
+	const (
+		podID   = "pod-skipped-reap"
+		unswept = "the pod was deleted, but its processes could not be looked for and may still be running"
+	)
+	for _, tc := range []struct {
+		name string
+		// reaped: the startup reap ran, over the unreadable root.
+		reaped bool
+		// readable: the root can be read again at the delete.
+		readable bool
+		want     string
+	}{
+		{name: "the root still cannot be read", reaped: true, want: unswept},
+		{name: "the root can be read again", reaped: true, readable: true, want: unswept},
+		{name: "the startup reap has not run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newMixHost()
+			rt, id, logs := sweepRigLogged(t, podID, h, podMix)
+			// A file in the store root's place cannot be opened as a directory,
+			// whoever runs the test.
+			root := rt.podReapRoot()
+			if err := os.Remove(root); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(root, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.reaped {
+				if err := rt.ReapOrphanedPods(); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(logs.String(), "startup pod reap skipped") {
+					t.Fatalf("the startup reap was not skipped:\n%s", logs.String())
+				}
+			}
+			if tc.readable {
+				if err := os.Remove(root); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(root, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for range 2 {
+				assertDeleteReply(t, rt, podID, tc.want)
+			}
+
+			if _, err := os.Lstat(id.anchor); err != nil {
+				t.Errorf("the pod dir was not kept: %v", err)
+			}
+			if s := h.signals(); len(s) != 0 {
+				t.Errorf("signals %v sent by a delete that could not look", s)
 			}
 		})
 	}

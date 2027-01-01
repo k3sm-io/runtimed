@@ -230,6 +230,19 @@ const podProbeBlindFloor = 16
 // the same answer (a libsandbox change after a macOS update). It cannot catch
 // one that answers plausibly and wrongly; the header says what covers that.
 func (s podProbeStats) blind() string {
+	if why := s.broken(); why != "" {
+		return why
+	}
+	if s.failed > 0 {
+		return "the policy query failed for some running processes"
+	}
+	return ""
+}
+
+// broken is the part of blind that is about the probe itself and not about some
+// processes: no query of this read was answered, or the answers were the same for
+// every process of a host that must have both kinds. It returns "" otherwise.
+func (s podProbeStats) broken() string {
 	switch {
 	case s.examined == 0:
 		return ""
@@ -239,8 +252,6 @@ func (s podProbeStats) blind() string {
 		return "no process on the host answers as sandboxed"
 	case s.examined >= podProbeBlindFloor && s.sandboxed == s.examined:
 		return "every process on the host answers as sandboxed"
-	case s.failed > 0:
-		return "the policy query failed for some running processes"
 	}
 	return ""
 }
@@ -292,6 +303,11 @@ func (r *Runtime) podMembers(id podIdentity, s podSweep) ([]podMember, podProbeS
 		}
 		// Only an allowed answer proves that the process existed when it was
 		// asked about, and only a member gave one that counts.
+		//
+		// Limit: a listed process that exited before its probe is skipped and
+		// puts the sweep in no doubt. If it was the pod's and forked just before
+		// it exited, its child is not in this table either, so a pod process that
+		// keeps forking and exiting can be missed.
 		if v != probeMember && !r.sameInstance(podMember{pid: e.Pid, start: e.StartUnixNano}) {
 			continue
 		}
@@ -366,14 +382,37 @@ type podSweepResult struct {
 	// tries, which ends the sweep: it could not look, so an empty survivors does
 	// not mean that none is left.
 	unread bool
-	// unlooked is set when the sweep did not fail to read the table and still
-	// proves nothing about the pod: no process table or policy probe is
-	// wired, the pod dir or a reap store was gone before it or by its end, or the
-	// probe was blind in the last read (podProbeStats.blind). Each is logged, but
-	// only settleUnswept acts on it, because it discards what a later sweep would
-	// need.
+	// unlooked is set when the policy probe was blind in the last read of the
+	// table (podProbeStats.blind), if only for one process: a process of the pod
+	// may have been missed. Only settleUnswept acts on it (see inDoubt).
 	unlooked bool
+	// probeBroken is set when the policy probe gave no usable answer for the whole
+	// of the last read (podProbeStats.broken), so an empty survivors does not mean
+	// that none is left. unlooked is then set too.
+	probeBroken bool
+	// unidentified is set when the sweep had nothing to tell the pod's processes
+	// by: no process table or policy probe is wired, or the pod dir or a reap
+	// store was gone before it or by its end. It is not part of inDoubt, because
+	// repeating the sweep does not help while the dir is gone: a create refused
+	// for it, or a record kept for it at startup, would be so for good. Only
+	// settleUnswept, which would otherwise remove the pod's records, acts on it.
+	unidentified bool
 }
+
+// inDoubt reports whether the sweep could not look for the pod's processes
+// although the pod could be identified: the process table could not be read, or
+// the policy probe was broken for the whole read. Every caller of
+// sweepPodDescendants must treat such a result as "a process may still run",
+// never as "nothing is left".
+//
+// A query that failed for only some processes (unlooked without probeBroken) is
+// logged and is not doubt here. The query is private to macOS, and whether it
+// always fails for some process of a healthy Mac is not measured. If it does,
+// doubt would make every pod delete on the node report a survivor and refuse every
+// create over a marked pod. The "sweep is blind" warning carries the count
+// (failed=N), which is what a measurement would read. settleUnswept alone is
+// stricter and acts on unlooked: it is about to remove the pod's records and dir.
+func (s podSweepResult) inDoubt() bool { return s.unread || s.probeBroken }
 
 // podSweepRounds bounds the SIGKILL passes: a member forked between one table
 // read and the next signal is caught by the next pass.
@@ -388,12 +427,12 @@ const podSweepRounds = 8
 func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSweep) podSweepResult {
 	var res podSweepResult
 	if r.procTable == nil || r.policyProbe == nil {
-		res.unlooked = true
+		res.unidentified = true
 		return res
 	}
 	id, ok := r.podIdentityFor(podID)
 	if !ok {
-		res.unlooked = true
+		res.unidentified = true
 		r.log.Warn("pod descendant sweep skipped: the pod dir or a reap store is gone, so its processes cannot be identified",
 			"pod", podID)
 		return res
@@ -422,7 +461,8 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		}
 		last = members
 		blind := st.blind() != ""
-		res.unlooked = blind // the last read decides
+		// The last read decides.
+		res.unlooked, res.probeBroken = blind, st.broken() != ""
 		if !reported || blind && !warned {
 			reported, warned = true, blind
 			r.reportPodProbe(podID, st)
@@ -441,7 +481,7 @@ func (r *Runtime) sweepPodDescendants(ctx context.Context, podID string, s podSw
 		res.signalled = len(signalled)
 		// A probe asked about a path that is gone answers "denied", so every
 		// process then reads as another pod's.
-		res.unlooked = res.unlooked || stopped || !id.present()
+		res.unidentified = stopped || !id.present()
 		return res
 	}
 
@@ -543,7 +583,7 @@ func mergeSurvivors(have, add []ReapSurvivor) []ReapSurvivor {
 func (r *Runtime) recordSweep(rec podProcRecord, swept podSweepResult) error {
 	survivors := mergeSurvivors(slices.Clone(rec.Survivors), r.descendantSurvivors(swept.survivors))
 	return r.updatePodProcRecord(rec.PodID, rec.Container, rec.Pgid, rec.StartUnixNano, func(rec *podProcRecord) {
-		rec.Survivors, rec.Unswept = survivors, swept.unread
+		rec.Survivors, rec.Unswept = survivors, swept.inDoubt()
 	})
 }
 
@@ -559,17 +599,18 @@ func (r *Runtime) recordSweep(rec podProcRecord, swept podSweepResult) error {
 func (r *Runtime) recordStartupSurvivors(rec podProcRecord, swept podSweepResult) {
 	if err := r.recordSweep(rec, swept); err != nil {
 		r.log.Warn("record the survivors of the startup descendant sweep", "pod", rec.PodID, "err", err)
-		if swept.unread {
+		if swept.inDoubt() {
 			r.rememberUnswept(rec.PodID)
 		}
 	}
 }
 
 // sweepUnsweptPod is CreatePod's second look at a pod id whose startup sweep,
-// or whose sweep at the end of an earlier refused create, could not read the process table: one whose record is marked
+// or whose sweep at the end of an earlier refused create, could not look
+// (podSweepResult.inDoubt): one whose record is marked
 // (PodReapRecord.Unswept), or that is remembered because the mark could not be
 // written (Runtime.unsweptPods). It does nothing for any other pod id. It returns
-// ErrPodNotSwept (wrapped) when the table still cannot be read, and
+// ErrPodNotSwept (wrapped) when this sweep cannot look either, and
 // ErrPodGroupStillAlive (wrapped) when it could but the result cannot be
 // recorded; the pod id then stays marked or remembered and the next create tries
 // again. Otherwise the mark and the note are cleared,
@@ -599,14 +640,14 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 	}
 	swept := r.sweepPodDescendants(ctx, podID, podSweep{})
 	refusal := ErrPodGroupStillAlive
-	if swept.unread {
+	if swept.inDoubt() {
 		refusal = ErrPodNotSwept
 	}
 	for i, rec := range marked {
 		rec.PodID = podID // a record that names no pod is its directory's
-		res := podSweepResult{unread: swept.unread}
-		if i == 0 {
-			res.survivors = swept.survivors // one record names them
+		res := swept
+		if i > 0 {
+			res.survivors = nil // one record names them
 		}
 		if err := r.recordSweep(rec, res); err != nil {
 			r.log.Warn("not creating a pod: the result of its repeated descendant sweep could not be recorded",
@@ -616,6 +657,11 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 	}
 	if swept.unread {
 		r.log.Warn("not creating a pod: the process table could not be read when its processes were last looked for and still cannot, so an old process of it may be alive",
+			"pod", podID, "recordDir", dir)
+		return fmt.Errorf("create pod %s: %w", podID, refusal)
+	}
+	if swept.probeBroken {
+		r.log.Warn("not creating a pod: the policy probe gave no usable answer when its processes were looked for again, so an old process of it may be alive",
 			"pod", podID, "recordDir", dir)
 		return fmt.Errorf("create pod %s: %w", podID, refusal)
 	}
@@ -633,8 +679,9 @@ func (r *Runtime) sweepUnsweptPod(ctx context.Context, podID string) error {
 // settleUnswept is sweepUnsweptPod for a DeletePod of a pod id this daemon does
 // not hold. It sweeps again, and when nothing of the pod is left it retires the
 // pod's reap records and ends the mark and the note, so the pod dir can go. It
-// returns errPodUnswept when the process table still cannot be read or the sweep
-// did not really look (podSweepResult.unlooked), errPodReapStoreUnreadable,
+// returns errPodUnswept when the process table still cannot be read, the probe was
+// blind for even one process (podSweepResult.unlooked) or the pod's processes could
+// not be identified (unidentified), errPodReapStoreUnreadable,
 // without a sweep, when the pod's records cannot be read, and errPodStillRunning
 // when a process outlived the sweep or a recorded group is still alive, which is
 // not signalled, as at startup. The mark or the note then stands, so a later
@@ -669,7 +716,7 @@ func (r *Runtime) settleUnswept(ctx context.Context, podID string) error {
 		return errPodUnswept
 	case len(swept.survivors) > 0:
 		return errPodStillRunning
-	case swept.unlooked:
+	case swept.unlooked, swept.unidentified:
 		return errPodUnswept
 	}
 	owned := r.ownedPgids()

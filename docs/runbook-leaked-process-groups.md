@@ -236,6 +236,8 @@ details are in the daemon log, in a warning with the same `pod` value:
 - `not creating a pod: the process table could not be read when its processes were last looked for and still cannot, so an old process of it may be alive`
   carries `recordDir`. No group is known to be alive. See "A different warning"
   below.
+- `not creating a pod: the policy probe gave no usable answer when its processes were looked for again, so an old process of it may be alive`
+  is the same refusal with the other cause, and carries the same.
 
 The daemon checks once per create and never retries by itself. When the
 processes are gone, the pod is created only if its creator asks again. If the
@@ -519,11 +521,16 @@ its own.
   likely after a macOS update. Until it is fixed, a `setsid` descendant of a
   deleted pod is not found. In the last case one may have been missed. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
   on that macOS version: those tests compare the probe with what the kernel
-  enforces and say which assumption broke.
+  enforces and say which assumption broke. In the first three cases the daemon
+  also treats the pod as it does when the process table cannot be read (next
+  entry): a delete reports a possible survivor, a record is kept, and a
+  create of a marked pod is refused. In the last case it only warns, except in a
+  delete of a marked pod that it does not hold.
 - **`pod descendant sweep could not read the process table`**: three tries in a
   row failed, so the daemon could not look for such processes and one may still
-  run. One of the pod's reap records is kept. It names only survivors the sweep
-  had already found, so it can be empty of them. A pod delete then reports that
+  run. What follows also holds when the probe gave no usable answer at all
+  (`sweep is blind`, the first three cases). One of the pod's reap records is
+  kept. It names only survivors the sweep had already found, so it can be empty of them. A pod delete then reports that
   a process may still be running. At a daemon start, and when a create fails
   after it started a container, the kept record is marked `"unswept": true`, and
   the pod is swept again by the next create of the pod id, by a delete of it when
@@ -533,11 +540,12 @@ its own.
     descendant sweep` or `record the survivors of a deleted pod's process tree`
     in the log, with an `err`): the daemon remembers the pod id instead, until it
     stops. A create sweeps first all the same. The file does not show it.
-  - **A create of the pod id** is refused while the table still cannot be read.
-    The error says that the process table could not be read, and the log has `not
-    creating a pod: the process table could not be read`. Once the table can be
-    read, the sweep kills what it finds and clears the mark, and the create goes
-    ahead unless a recorded process is still alive. A second create that arrives
+  - **A create of the pod id** is refused while the daemon still cannot look.
+    The error says that the pod's earlier processes could not be looked for. The
+    log has the cause: `not creating a pod: the process table could not be read`
+    or `not creating a pod: the policy probe gave no usable answer`. Once the
+    daemon can look, the sweep kills what it finds and clears the mark, and the
+    create goes ahead unless a recorded process is still alive. A second create that arrives
     during the sweep is refused, because another create is in flight. A container
     start does not remove a marked record.
   - **After a failed create**, the pod dir stays too (`keeping the directory of a
