@@ -37,11 +37,16 @@ import (
 	"k3sm.io/runtimed/pkg/supervisor"
 )
 
+// shimBuildFlags are added to the go build of the shim. Only an init may set it, so
+// that a test binary built with a tag runs a shim built with it.
+var shimBuildFlags []string
+
 // buildShim builds and ad-hoc signs the real k3sm-execshim into a temp dir.
 func buildShim(t *testing.T) string {
 	t.Helper()
 	shim := filepath.Join(t.TempDir(), sandbox.ExecShimName)
-	cmd := exec.Command("go", "build", "-o", shim, "k3sm.io/runtimed/cmd/k3sm-execshim")
+	args := append([]string{"build", "-o", shim}, shimBuildFlags...)
+	cmd := exec.Command("go", append(args, "k3sm.io/runtimed/cmd/k3sm-execshim")...)
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build k3sm-execshim: %v\n%s", err, out)

@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 
 	shimv1 "k3sm.io/apis/shim/v1"
@@ -72,6 +73,66 @@ func TestExitRecordRoundTrip(t *testing.T) {
 	}
 	if err := RemoveExitRecord(dir); err != nil {
 		t.Fatalf("removing an absent record must be a no-op: %v", err)
+	}
+}
+
+// TestRecvHandoff takes a descriptor of a known kind close-on-exec, so a command
+// the shim starts later does not inherit it, and refuses an unknown kind.
+func TestRecvHandoff(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "shimt") // short: the path must fit sun_path
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: ShimPtySockPath(dir), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	for _, tc := range []struct {
+		name string
+		kind byte
+		kept bool
+	}{
+		{"a pty slave", HandoffPty, true},
+		{"a log", HandoffLog, true},
+		{"an unknown kind", 'x', false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := net.Dial("unix", ShimPtySockPath(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = c.Close() }()
+			sent := make(chan error, 1)
+			go func() {
+				_, err := SendHandoff(c, tc.kind, os.Stderr)
+				sent <- err
+			}()
+			s, err := ln.AcceptUnix()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			var got *os.File
+			if err := RecvHandoff(s, func(_ byte, _ string, f *os.File) bool { got = f; return true }); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-sent; (err == nil) != tc.kept {
+				t.Fatalf("SendHandoff: %v, want kept %v", err, tc.kept)
+			}
+			if !tc.kept {
+				if got != nil {
+					t.Fatal("a descriptor of an unknown kind was offered")
+				}
+				return
+			}
+			defer func() { _ = got.Close() }()
+			flags, err := unix.FcntlInt(got.Fd(), unix.F_GETFD, 0)
+			if err != nil || flags&unix.FD_CLOEXEC == 0 {
+				t.Fatalf("descriptor flags = %#x, %v; want close-on-exec", flags, err)
+			}
+		})
 	}
 }
 

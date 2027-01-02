@@ -171,7 +171,7 @@ func (r *sampleRing) ordered() []FootprintSample {
 // then SIGKILLs the pod and records OOMKilled). limitBytes == 0 disables the OOM
 // check (meter-only — the kubectl top path).
 //
-// PID COVERAGE — leader-PID-only, and why that is exact here. The sampler sums the
+// PID COVERAGE — leader-PID-only, and what that misses. The sampler sums the
 // footprints handed to it by pids(), which is the pod's live container LEADERS. A
 // leader's ri_phys_footprint is blind to FORKED CHILDREN: measured against a
 // deliberately forking process, a leader holding 200 MB with two 300 MB children
@@ -179,14 +179,18 @@ func (r *sampleRing) ordered() []FootprintSample {
 // that grows with the worker count. That would be a pod appearing to fit its limit
 // while the node ran out of memory.
 //
-// It is not a live risk because of a workload constraint, not a measurement
-// accident: the engines k3sm's inference image can select were each measured
-// single-process/multi-threaded, and the shipped mlx-serve image PINS a
-// single-process engine, so the leader's footprint IS the pod's. Group sampling
-// becomes required the moment a forking engine is adopted; the mechanism for it —
-// enumerating the pod's process group, which the daemon already places each
-// container in — is understood and deliberately not built while nothing forks.
-// Anything that changes the engine's process model must revisit this comment.
+// For the inference engines that is exact by a workload constraint, not a
+// measurement accident: the engines k3sm's inference image can select were each
+// measured single-process/multi-threaded, and the shipped mlx-serve image PINS a
+// single-process engine, so the leader's footprint IS the pod's.
+//
+// For anything else it is a gap, and pods do fork: a shell's children, a build's
+// compilers, and every session run beside the container (kubectl exec, or one its
+// resident shim keeps) are outside the sum, as is the shim itself. None of them
+// counts toward the pod's memory limit, so a pod can pass its limit through them
+// and not be killed. An exec session is outside the pod's process group too, so
+// enumerating that group would close only part of the gap; the tracked process
+// tree is what would have to be summed, and that is not built.
 //
 // Concurrency: mu guards last/breached/overRun/recent. The sampling loop is a single
 // goroutine with a clear lifetime — Start launches it; it stops when ctx is

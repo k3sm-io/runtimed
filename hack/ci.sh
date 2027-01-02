@@ -123,6 +123,12 @@ gate_module=k3sm.io/runtimed
 . hack/lib/affected-mode.sh
 resolve_gate_mode
 
+# The compile-time flags whose code the stages below build a second time.
+. hack/lib/flags.sh
+echo "==> [runtimed] declared flags"
+flags_load || { echo "FAIL: [runtimed] hack/flags.declared does not match the code" >&2; exit 1; }
+echo "    ${#flags_declared[@]} declared"
+
 echo "==> [runtimed] gofmt"
 fmt=$(gofmt -l .) || true
 [ -z "$fmt" ] || { echo "gofmt -w needed:"; echo "$fmt"; exit 1; }
@@ -156,11 +162,10 @@ if [ -n "$go_pkgs" ]; then
 	# failing tests. Its exit status says whether go test itself should have failed
 	# (0: no failure, 3: only registry-excused failures), so the two statuses are
 	# checked against each other: neither can turn the other green.
-	if [ ${#test_set[@]} -gt 0 ]; then
-		echo "==> [runtimed] go test -race (quarantine tier: $test_tier)"
-		CGO_ENABLED=$CGO go build -o "$ci_tmp/testresults" hack/lib/testresults.go
+	run_go_tests() { # <go test argument>...
+		local st go_rc tr_rc
 		set +e
-		CGO_ENABLED=$CGO go test -race -count=1 -json "${test_set[@]}" 2>"$ci_tmp/gotest.err" \
+		CGO_ENABLED=$CGO go test -race -count=1 -json "$@" 2>"$ci_tmp/gotest.err" \
 			| "$ci_tmp/testresults" -registry hack/quarantine.txt -tier "$test_tier" ${edited_pkgs[@]+"${edited_pkgs[@]}"}
 		st=("${PIPESTATUS[@]}")
 		set -e
@@ -176,9 +181,40 @@ if [ -n "$go_pkgs" ]; then
 			*:0) echo "FAIL: [runtimed] go test exited $go_rc but its stream holds no failure; read the stderr above" >&2; exit 1 ;;
 			*) echo "FAIL: [runtimed] go test exit $go_rc and testresults exit $tr_rc disagree" >&2; exit 1 ;;
 		esac
+	}
+	if [ ${#test_set[@]} -gt 0 ]; then
+		echo "==> [runtimed] go test -race (quarantine tier: $test_tier)"
+		CGO_ENABLED=$CGO go build -o "$ci_tmp/testresults" hack/lib/testresults.go
+		run_go_tests "${test_set[@]}"
 	else
 		echo "==> [runtimed] go test: skipped (no affected package)"
 	fi
+
+	# Code under a declared flag is in no default build, so no stage above has read
+	# it. Each flag's build is vetted and built whole, and its tests run in the
+	# packages that hold a file under it. The integration tests under a flag are
+	# vetted only, as the others are not run here either.
+	for flag in ${flags_declared[@]+"${flags_declared[@]}"}; do
+		if [ ${#test_set[@]} -eq 0 ]; then
+			echo "==> [runtimed] flag $flag: skipped (no affected package)"
+			continue
+		fi
+		tag="k3sm_flag_$flag"
+		flag_pkgs=()
+		while IFS= read -r p; do flag_pkgs+=("$p"); done < <(flags_packages "$flag")
+		if [ ${#flag_pkgs[@]} -eq 0 ]; then
+			# The k3sm repo's hack/acceptance/ci_guard_test.go runs this script in a
+			# throwaway module that has this hack/ and none of the code.
+			grep -qx "module $gate_module" go.mod || continue
+			echo "FAIL: [runtimed] hack/flags.declared lists $flag, but no Go file is under it" >&2; exit 1
+		fi
+		echo "==> [runtimed] go vet -tags $tag";   CGO_ENABLED=$CGO go vet -tags "$tag" ./...
+		echo "==> [runtimed] go vet -tags integration,$tag"
+		CGO_ENABLED=$CGO go vet -tags "integration,$tag" "${flag_pkgs[@]}"
+		echo "==> [runtimed] go build -tags $tag"; CGO_ENABLED=$CGO go build -tags "$tag" ./...
+		echo "==> [runtimed] go test -race -tags $tag (quarantine tier: $test_tier)"
+		run_go_tests -tags "$tag" "${flag_pkgs[@]}"
+	done
 
 	# The race witness: a planted race that go test -race must catch. If the
 	# toolchain's race detector is not live, this goes red instead of the gate

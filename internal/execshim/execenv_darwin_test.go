@@ -31,10 +31,19 @@ import (
 	"k3sm.io/runtimed/pkg/supervisor"
 )
 
+// testRoles are other processes this test binary can play: each reports whether
+// the arguments ask for its role, and the exit code. An init adds to it.
+var testRoles []func() (code int, played bool)
+
 // TestMain lets this test binary stand in for k3sm-execshim in exec mode: a
 // resident shim's session command runs its own binary with the exec mode token
 // as argv[1], which a test run never passes.
 func TestMain(m *testing.M) {
+	for _, role := range testRoles {
+		if code, played := role(); played {
+			os.Exit(code)
+		}
+	}
 	if len(os.Args) > 1 && os.Args[1] == supervisor.ShimModeExec {
 		os.Exit(fakeExecSession(os.Args[2:]))
 	}

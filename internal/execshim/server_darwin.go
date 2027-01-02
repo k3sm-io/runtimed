@@ -87,10 +87,28 @@ type shimServer struct {
 	sessMu   sync.Mutex
 	sessions map[int]struct{}
 
+	// ext is the shim's extension, nil in a build without one. Set by bringUp.
+	ext shimExtension
+
 	mu     sync.Mutex
 	exit   *supervisor.ExitRecord
 	exited chan struct{}
 }
+
+// shimExtension is a part of the shim that a build may leave out. Its RPCs are
+// methods of shimServer in the files that hold it; without them the embedded
+// UnimplementedContainerShimServer answers.
+type shimExtension interface {
+	// addStatus adds what the extension holds to a status report.
+	addStatus(*shimv1.StatusResponse)
+	// containerExited ends what the extension holds, and refuses more. The
+	// container is gone.
+	containerExited()
+}
+
+// newShimExtension returns a shim's extension. It is nil in a build without one;
+// only an init may set it.
+var newShimExtension func() shimExtension
 
 // assert refuses a request naming another container: the name is the caller's
 // proof it reached the shim it meant to.
@@ -134,6 +152,9 @@ func (s *shimServer) Status(_ context.Context, req *shimv1.StatusRequest) (*shim
 	}
 	s.mu.Unlock()
 	resp.Running = !s.isExited()
+	if s.ext != nil {
+		s.ext.addStatus(resp)
+	}
 	return resp, nil
 }
 
@@ -294,10 +315,15 @@ func (s *shimServer) Exec(stream shimv1.ContainerShim_ExecServer) error {
 // closes this shim's copy of the payload's read end; call it once the command
 // has started (or failed to); it is safe to call more than once.
 func (s *shimServer) sessionCommand(ctx context.Context, cmdv []string) (*exec.Cmd, func(), error) {
+	return s.sessionCommandEnv(ctx, cmdv, s.spec.Env)
+}
+
+// sessionCommandEnv is sessionCommand with env in place of the container's.
+func (s *shimServer) sessionCommandEnv(ctx context.Context, cmdv, env []string) (*exec.Cmd, func(), error) {
 	args := append([]string{supervisor.ShimModeExec, supervisor.LaunchSpecToken, s.spec.Launch[3], s.spec.Launch[4]}, cmdv...)
 	cmd := exec.CommandContext(ctx, s.self, args...)
 	cmd.Dir = s.spec.ExecDir
-	release, err := supervisor.AttachLaunchPayload(cmd, supervisor.LaunchPayload{Env: s.spec.Env})
+	release, err := supervisor.AttachLaunchPayload(cmd, supervisor.LaunchPayload{Env: env})
 	if err != nil {
 		return nil, nil, err
 	}

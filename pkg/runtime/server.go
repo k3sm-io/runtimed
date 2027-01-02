@@ -590,6 +590,11 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	p.sidecarTeardown = true
 	p.mu.Unlock()
 
+	// Before the shims go: endExecSessions below needs what only they know.
+	if noteShimSessions != nil {
+		noteShimSessions(ctx, r, p)
+	}
+
 	// Phase 1: graceful-stop each MAIN container's process group, and a running
 	// plain init's, concurrently: the per-PID grace timers start together, so a
 	// multi-container pod shares one
@@ -727,6 +732,9 @@ func (r *Runtime) stopHostPod(ctx context.Context, p *pod, s hostStop) int {
 	// above, and a refused pod never had one armed, so no kill here can be read
 	// as an OOM.
 	r.endExecSessions(p)
+	if endShimSessions != nil {
+		endShimSessions(r, p)
+	}
 	survivors := r.sweepPodTrees(podID, p)
 	// left is every process that may still run, by pid: a leader that ignores
 	// SIGKILL is both unobserved and a survivor of its own tree's sweep.

@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 	"time"
@@ -549,6 +550,9 @@ const (
 	HandoffLog byte = 'l'
 )
 
+// handoffKinds are the kinds RecvHandoff takes. Only an init may add to it.
+var handoffKinds = []byte{HandoffPty, HandoffLog}
+
 // SendHandoff passes f to the shim over conn (SCM_RIGHTS) with its kind and a
 // fresh random token, waits for the shim's one-byte acknowledgement, and returns
 // the token hex-encoded for the RPC that claims it (ShimPtyTokenKey on an Exec,
@@ -591,23 +595,18 @@ func RecvHandoff(conn *net.UnixConn, accept func(kind byte, token string, f *os.
 	buf := make([]byte, 1+handoffTokenBytes)
 	oob := make([]byte, unix.CmsgSpace(4))
 	_ = conn.SetReadDeadline(time.Now().Add(ShimSignalTimeout))
-	n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+	n, fds, err := recvDescriptors(conn, buf, oob)
 	if err != nil {
 		return fmt.Errorf("receive descriptor: %w", err)
 	}
-	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
-	if err != nil || len(msgs) != 1 {
-		return fmt.Errorf("receive descriptor: none attached (%v)", err)
-	}
-	fds, err := unix.ParseUnixRights(&msgs[0])
-	if err != nil || len(fds) != 1 {
+	if len(fds) != 1 {
 		for _, fd := range fds {
 			_ = unix.Close(fd)
 		}
-		return fmt.Errorf("receive descriptor: want one (%v)", err)
+		return fmt.Errorf("receive descriptor: want one, got %d", len(fds))
 	}
 	f := os.NewFile(uintptr(fds[0]), "handoff")
-	kept := n == len(buf) && (buf[0] == HandoffPty || buf[0] == HandoffLog) &&
+	kept := n == len(buf) && slices.Contains(handoffKinds, buf[0]) &&
 		accept(buf[0], fmt.Sprintf("%x", buf[1:]), f)
 	ack := byte(0)
 	if kept {
@@ -619,6 +618,61 @@ func RecvHandoff(conn *net.UnixConn, accept func(kind byte, token string, f *os.
 		return fmt.Errorf("acknowledge descriptor: %w", err)
 	}
 	return nil
+}
+
+// recvDescriptors reads one message and the descriptors with it, each
+// close-on-exec. darwin has no flag that receives a descriptor that way, so the
+// receive and the fcntl run under syscall.ForkLock: a command started between
+// the two would inherit the descriptor. The socket is non-blocking, so the lock is
+// never held while waiting for a message.
+func recvDescriptors(conn *net.UnixConn, buf, oob []byte) (n int, fds []int, err error) {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return 0, nil, err
+	}
+	var rerr error
+	err = raw.Read(func(fd uintptr) bool {
+		syscall.ForkLock.RLock()
+		defer syscall.ForkLock.RUnlock()
+		var oobn int
+		for {
+			if n, oobn, _, _, rerr = unix.Recvmsg(int(fd), buf, oob, 0); !errors.Is(rerr, unix.EINTR) {
+				break
+			}
+		}
+		if errors.Is(rerr, unix.EAGAIN) {
+			return false // wait until readable
+		}
+		if rerr != nil {
+			return true
+		}
+		var msgs []unix.SocketControlMessage
+		if msgs, rerr = unix.ParseSocketControlMessage(oob[:oobn]); rerr != nil {
+			return true
+		}
+		for i := range msgs {
+			got, err := unix.ParseUnixRights(&msgs[i])
+			if err != nil {
+				rerr = err
+				continue
+			}
+			for _, d := range got {
+				unix.CloseOnExec(d)
+			}
+			fds = append(fds, got...)
+		}
+		return true
+	})
+	if err == nil {
+		err = rerr
+	}
+	if err != nil {
+		for _, d := range fds {
+			_ = unix.Close(d)
+		}
+		return 0, nil, err
+	}
+	return n, fds, nil
 }
 
 // SessionIdentity reads an exec session's (pid, start time) from its stream's

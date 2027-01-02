@@ -314,10 +314,10 @@ type pod struct {
 	// backend hosts no shim.
 	shimDirs map[string]string
 
-	// execSessions are the live shim-hosted exec sessions of the pod's
-	// containers, by exact instance (endSessionWithStream registers and
-	// retires each); guarded by mu. DeletePod ends every one still listed.
-	execSessions map[execSession]struct{}
+	// podSessionState is what the daemon knows of the sessions run beside the
+	// pod's containers; guarded by mu. A build that keeps sessions declares it
+	// with more fields (session.go) than one that does not (nosession.go).
+	podSessionState
 }
 
 // execSession names one live exec session by its exact instance.
