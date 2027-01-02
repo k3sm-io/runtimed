@@ -296,7 +296,8 @@ for each on every start, with the reason in `err`:
   is the daemon's own.
 - `startup pod reap skipped: reap store root unreadable ...`, an error, carries
   `root`. The store itself could not be read, or is not a real directory, so the
-  start reaped nothing for any pod.
+  start reaped nothing for any pod. See "The startup reap was skipped" at the end
+  of "A different warning" below.
 
 **A refused entry has no age limit.** No daemon start ever clears it, so the
 warning and the refusal of the pod id last until someone removes the entry by
@@ -510,26 +511,35 @@ The next daemon start would remove it too.
 A pod process that called `setsid` and lost its parent is in no recorded
 group, so nothing above applies to it. The daemon finds such a process by the
 Seatbelt policy it inherited from its pod (`pkg/runtime/poddescendants.go`) and
-stops it on pod delete and at daemon start. That sweep has four warnings of
-its own.
+stops it on pod delete and at daemon start. That sweep has warnings of its own.
+The last entry is about a start that did not sweep at all.
 
 - **`pod descendant sweep is blind`**: the policy probe (`sandbox_check`) gave
   no usable answer. The `why` field says which: every query failed, no process
-  reads as sandboxed, every process does, or the query failed for some running
-  processes (the `failed` count). A healthy Mac always has both sandboxed and
-  unsandboxed processes, so the first three mean the probe changed, most
-  likely after a macOS update. Until it is fixed, a `setsid` descendant of a
-  deleted pod is not found. In the last case one may have been missed. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
+  reads as sandboxed, every process that answered does, a query failed for a
+  process that may be the pod's, or the query failed for some running
+  processes. The line gives the numbers: `examined` processes were asked,
+  `sandboxed` of them answered as sandboxed, and `failed` gave no answer. When
+  `sandboxed` equals `examined` minus `failed`, every answer was the same. A
+  healthy Mac always has both sandboxed and unsandboxed processes, so the first
+  three mean the probe changed, most likely after a macOS update. Until it is
+  fixed, a `setsid` descendant of a deleted pod is not found. In the last two
+  cases one may have been missed. `failedLate` counts the processes of the fourth
+  case: the policy allowed the pod's dir, and a later query failed at every try.
+  Such a process need not be the pod's. Many of macOS's own sandbox profiles allow
+  reading the metadata of any path, so an unrelated process can be counted too.
+  The daemon then reports a doubt that is not there, and never a clean result
+  that is wrong. How often this happens on a healthy Mac is not measured yet. Run `go test ./pkg/sandbox -run 'ProbePolicy|StackASandbox'`
   on that macOS version: those tests compare the probe with what the kernel
-  enforces and say which assumption broke. In the first three cases the daemon
+  enforces and say which assumption broke. In all cases but the last the daemon
   also treats the pod as it does when the process table cannot be read (next
   entry): a delete reports a possible survivor, a record is kept, and a
   create of a marked pod is refused. In the last case it only warns, except in a
   delete of a marked pod that it does not hold.
 - **`pod descendant sweep could not read the process table`**: three tries in a
   row failed, so the daemon could not look for such processes and one may still
-  run. What follows also holds when the probe gave no usable answer at all
-  (`sweep is blind`, the first three cases). One of the pod's reap records is
+  run. What follows also holds when the sweep is blind (above), in all cases but
+  the last. One of the pod's reap records is
   kept. It names only survivors the sweep had already found, so it can be empty of them. A pod delete then reports that
   a process may still be running. At a daemon start, and when a create fails
   after it started a container, the kept record is marked `"unswept": true`, and
@@ -606,7 +616,77 @@ its own.
   stops at once, because the probe reads a missing path as "denied" and could
   then take another process for the pod's. Nothing was signalled after that
   point. If the pod's processes are still running, the next daemon start
-  finds them only when the pod dir still exists.
+  finds them only when the pod dir still exists. Two lines tell of the same cause:
+  `pod descendant sweep skipped`, when the directory was gone before the sweep,
+  and `pod descendant sweep ended without the pod dir or a reap store`, when that
+  was seen only at its end. In all three cases a pod delete reports that a process
+  may still be running. It keeps no record for that, because without the dir no
+  later sweep can use one. Look for processes of the pod with the listing in
+  recovery branch (c). If that leaves a doubt, restart the Mac: no process of the
+  pod outlives that.
+- **The startup reap was skipped**: the daemon could not read the reap store when
+  it started, so it looked for nothing that an earlier run left. The start logs
+  one error, with `root` and the reason in `err`:
+
+  ```
+  startup pod reap skipped: reap store root unreadable, orphaned pods may leak (reaping is best-effort, not a scheduling precondition)
+  ```
+
+  Until the daemon restarts, each delete of a pod that it does not hold then
+  reports that the pod's processes could not be looked for, and keeps the pod dir.
+  This is so even when the store can be read again meanwhile. Each such delete
+  logs `not removing a deleted pod's dir` with the `reason`
+  `the pod reap store cannot be read`. What to do:
+
+  Do not let a new container start on the node until this is done: the first one
+  makes a new store when there is none, and the old one then has no place to go.
+
+  1. Look at the store itself. Its line must start with `d`, and its owner must be
+     the user the daemon runs as, the `USER` of the daemon in the second listing:
+
+     ```
+     sudo /bin/ls -ld '/var/lib/k3sm/podreap'
+     /bin/ps -axww -o user,pid,command
+     ```
+
+     If the owner is another user, that user could have changed the records, and
+     they decide which process groups the daemon kills. Check them as in triage
+     step 1 first. Then give the directory back, with `<user>` being the daemon's.
+     This changes the directory only, and refuses anything but a real one:
+
+     ```
+     /bin/sh -c 'case "$1" in ""|[!abcdefghijklmnopqrstuvwxyz_]*|*[!abcdefghijklmnopqrstuvwxyz0123456789_-]*) echo "refused, not a user name" >&2; exit 1;; esac; d=/var/lib/k3sm/podreap; if sudo /bin/test -d "$d" -a ! -L "$d"; then sudo /usr/sbin/chown -h "$1" "$d"; else echo "refused, nothing changed, not a real directory" >&2; exit 1; fi' sh '<user>'
+     ```
+
+  2. If it is a directory with another mode than `drwx------`, restore the mode.
+     This refuses anything but a real directory:
+
+     ```
+     /bin/sh -c 'd=/var/lib/k3sm/podreap; if sudo /bin/test -d "$d" -a ! -L "$d"; then sudo /bin/chmod 0700 "$d"; else echo "refused, nothing changed, not a real directory" >&2; exit 1; fi'
+     ```
+
+     If it is not a directory, the daemon did not make it. Find out what put it
+     there and whether the real store was moved. Then set it aside. This removes
+     nothing, and refuses a real directory and a name that is already taken:
+
+     ```
+     /bin/sh -c 'd=/var/lib/k3sm/podreap; if sudo /bin/test -d "$d" -a ! -L "$d"; then echo "refused, a real directory" >&2; exit 1; fi; if sudo /bin/test -e "$d.refused" -o -L "$d.refused"; then echo "refused, podreap.refused exists" >&2; exit 1; fi; sudo /bin/mv -n "$d" "$d.refused"'
+     ```
+
+     If the real store was moved, put it back now, before any new container
+     starts. `<path>` is where it is, a full path of letters, digits, `.`, `_`,
+     `-` and `/`. This refuses when something is at the store's place already,
+     because the old store would end up inside it:
+
+     ```
+     /bin/sh -c 'case "$1" in /*) ;; *) echo "refused, not a full path" >&2; exit 1;; esac; case "$1" in *..*|*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*) echo "refused, not a plain path" >&2; exit 1;; esac; d=/var/lib/k3sm/podreap; if sudo /bin/test -e "$d" -o -L "$d"; then echo "refused, podreap exists" >&2; exit 1; fi; if sudo /bin/test -d "$1" -a ! -L "$1"; then sudo /bin/mv -n "$1" "$d"; else echo "refused, nothing moved, not a real directory" >&2; exit 1; fi' sh '<path>'
+     ```
+
+     If it refuses because a new store is there, do not merge the two by hand.
+     Treat the old records as lost (step 3). For any other `err`, such as an input/output error, check the disk first.
+  3. Restart the daemon. The start reaps what the records name, and the error must
+     not be in its log again. If the records are lost, the daemon cannot tell what
+     an earlier run left: restart the Mac instead.
 
 One case needs no handling. A process inside a pod cannot put a second
 sandbox on itself to hide from the probe: macOS refuses it (`sandbox_apply:

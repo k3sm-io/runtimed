@@ -111,6 +111,13 @@ type pod struct {
 	// SIGKILL of the daemon's own new process group.
 	stopping bool
 
+	// spawned is set once this daemon is about to spawn a container process of the
+	// pod, and never cleared: a container can leave containers (a completed init)
+	// or never enter it (a spawn whose reap record could not be written). It can
+	// be set for a spawn that then failed. A re-attached pod (adopted) had
+	// processes without it.
+	spawned bool
+
 	// Memory metering/OOM state. oomKilled is set by the sampler before it
 	// SIGKILLs the pod, so watchContainerExit records the OOMKilled reason.
 	// memSampler/memCancel are nil only if arming was refused (an unregistered
@@ -2196,6 +2203,7 @@ func (r *Runtime) startContainer(ctx context.Context, p *pod, rootfs string, c *
 	// flight, so it is built from a snapshot taken under the same lock.
 	p.mu.Lock()
 	envBox, _ := proto.Clone(p.box).(*runtimev1.PodBox)
+	p.spawned = true
 	p.mu.Unlock()
 	// The links before the env that names them: the OS empties T at boot, and
 	// containerEnv injects the suffix only when both links are in place.

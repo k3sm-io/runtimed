@@ -517,8 +517,8 @@ func TestPodIdentityClassify(t *testing.T) {
 		{"permissive sandbox", permissivePolicy, probeOtherPolicy},
 		{"app sandbox", appSandboxPolicy, probeOtherPolicy},
 		{"anchor query failed", withFail(podPolicy, "anchor"), probeFailed},
-		{"stat canary query failed", withFail(podPolicy, "statCanary"), probeFailed},
-		{"write canary query failed", withFail(podPolicy, "writeCanary"), probeFailed},
+		{"stat canary query failed", withFail(podPolicy, "statCanary"), probeFailedLate},
+		{"write canary query failed", withFail(podPolicy, "writeCanary"), probeFailedLate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := id.classify(fakeProbe(id, map[int]policyAnswer{10: tc.a}), 10); got != tc.want {
@@ -642,6 +642,9 @@ func TestPodProbeStatsBlind(t *testing.T) {
 		{"one sandboxed process is enough", podProbeStats{examined: 400, sandboxed: 1}, ""},
 		{"everything answers as sandboxed", podProbeStats{examined: 400, sandboxed: 400}, "every process on the host answers as sandboxed"},
 		{"all but one sandboxed", podProbeStats{examined: 400, sandboxed: 399}, ""},
+		{"every process that answered is sandboxed", podProbeStats{examined: 400, sandboxed: 390, failed: 10}, "every process on the host answers as sandboxed"},
+		{"all but one that answered are sandboxed", podProbeStats{examined: 400, sandboxed: 389, failed: 10}, "the policy query failed for some running processes"},
+		{"a later query failed", podProbeStats{examined: 400, sandboxed: 120, failed: 1, failedLate: 1}, "a policy query failed for a process that may be the pod's"},
 		{"a few processes, all sandboxed", podProbeStats{examined: 6, sandboxed: 6, members: 2}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -652,8 +655,9 @@ func TestPodProbeStatsBlind(t *testing.T) {
 	}
 }
 
-// TestPodProbeStatsBroken: a probe that failed for some processes is blind and not
-// broken; one that answered for none, or the same for all, is both.
+// TestPodProbeStatsBroken: a probe whose first query failed for some processes is
+// blind and not broken; one that answered for none, or the same for all that
+// answered, or that failed at a later query, is both.
 func TestPodProbeStatsBroken(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -663,11 +667,17 @@ func TestPodProbeStatsBroken(t *testing.T) {
 		{"an empty table", podProbeStats{}, false},
 		{"a healthy host", podProbeStats{examined: 400, sandboxed: 120}, false},
 		{"one query failed", podProbeStats{examined: 400, sandboxed: 120, failed: 1}, false},
-		{"all but one query failed", podProbeStats{examined: 400, sandboxed: 1, failed: 399}, false},
+		{"all but one query failed", podProbeStats{examined: 400, sandboxed: 1, failed: 399}, true},
+		{"few answers on a large host, all sandboxed", podProbeStats{examined: 400, sandboxed: 15, failed: 385}, true},
 		{"every query failed", podProbeStats{examined: 400, failed: 400}, true},
 		{"nothing answers as sandboxed", podProbeStats{examined: podProbeBlindFloor}, true},
 		{"everything answers as sandboxed", podProbeStats{examined: podProbeBlindFloor, sandboxed: podProbeBlindFloor}, true},
 		{"too few processes to judge", podProbeStats{examined: podProbeBlindFloor - 1}, false},
+		{"every process that answered is sandboxed", podProbeStats{examined: podProbeBlindFloor + 3, sandboxed: podProbeBlindFloor, failed: 3}, true},
+		{"all but one that answered are sandboxed", podProbeStats{examined: podProbeBlindFloor + 3, sandboxed: podProbeBlindFloor - 1, failed: 3}, false},
+		{"one answer short of the floor", podProbeStats{examined: podProbeBlindFloor, sandboxed: podProbeBlindFloor - 1, failed: 1}, true},
+		{"too few processes to judge the answers", podProbeStats{examined: podProbeBlindFloor - 1, sandboxed: podProbeBlindFloor - 2, failed: 1}, false},
+		{"a later query failed for one process", podProbeStats{examined: 400, sandboxed: 120, failed: 1, failedLate: 1}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			why := tc.st.broken()
@@ -718,6 +728,27 @@ func TestSweepReportsABlindProbe(t *testing.T) {
 			rt.sweepPodDescendants(context.Background(), "pod-none", podSweep{})
 			if out := logs.String(); !strings.Contains(out, blindWarning) || !strings.Contains(out, "no process on the host answers as sandboxed") {
 				t.Errorf("a sweep on a host where nothing reads as sandboxed did not warn:\n%s", out)
+			}
+		})
+	})
+	t.Run("every process that answers is sandboxed and one query fails", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := manyProcs()
+			rt, _, logs := sweepRigLogged(t, "pod-same", h, func(podIdentity) map[int]policyAnswer {
+				m := map[int]policyAnswer{}
+				for pid := range h.procs {
+					m[pid] = otherPodPolicy
+				}
+				m[1000] = policyAnswer{failOn: "anchor"}
+				return m
+			})
+			if res := rt.sweepPodDescendants(context.Background(), "pod-same", podSweep{}); !res.inDoubt() {
+				t.Error("the sweep is not in doubt although every answer was the same")
+			}
+			n := 2 * podProbeBlindFloor
+			counts := fmt.Sprintf("examined=%d sandboxed=%d failed=1", n, n-1)
+			if out := logs.String(); !strings.Contains(out, "every process on the host answers as sandboxed") || !strings.Contains(out, counts) {
+				t.Errorf("the warning does not give the reason and the counts %q:\n%s", counts, out)
 			}
 		})
 	})
@@ -787,6 +818,102 @@ func TestSweepReportsABlindProbe(t *testing.T) {
 			}
 		})
 	})
+}
+
+// TestSweepCountsALateQueryFailureAsBroken: the probe asks a process up to three
+// questions. One that keeps failing after the policy allowed the pod's dir leaves a
+// process that may be the pod's unconfirmed and alive, so the sweep is in doubt,
+// whichever later question it was. One that is answered when asked again tells the
+// process like any other. A failed first question, or one that failed because the
+// process exited, a zombie included, is not that.
+func TestSweepCountsALateQueryFailureAsBroken(t *testing.T) {
+	const podID = "pod-late"
+	for _, tc := range []struct {
+		name   string
+		failOn string
+		// recovers, when set, is how many times failOn fails before it is answered.
+		recovers int
+		// exited: the process is gone when its instance is read again.
+		exited bool
+		// zombie: the process is one in every read of the table but the first.
+		zombie    bool
+		wantDoubt bool
+	}{
+		{name: "the stat canary query fails", failOn: "statCanary", wantDoubt: true},
+		{name: "the write canary query fails", failOn: "writeCanary", wantDoubt: true},
+		{name: "the anchor query fails", failOn: "anchor"},
+		{name: "the stat canary query fails once", failOn: "statCanary", recovers: 1},
+		{name: "the write canary query is answered at the last try", failOn: "writeCanary", recovers: podTableReads - 1},
+		{name: "a later query fails because the process exited", failOn: "writeCanary", exited: true},
+		{name: "a later query fails for a process that is a zombie by then", failOn: "writeCanary", zombie: true},
+		{name: "every query is answered"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const late = 600
+				h := newMixHost()
+				if !tc.exited {
+					h.procs[late] = 60
+				}
+				rt, id, logs := sweepRigLogged(t, podID, h, func(id podIdentity) map[int]policyAnswer {
+					m := podMix(id)
+					m[late] = podPolicy
+					if tc.failOn != "" {
+						m[late] = policyAnswer{sandboxed: true, anchor: true, failOn: tc.failOn}
+					}
+					return m
+				})
+				if tc.recovers > 0 {
+					broken, healthy := rt.policyProbe, fakeProbe(id, map[int]policyAnswer{late: podPolicy})
+					failures := 0
+					rt.policyProbe = func(pid int, op sandbox.PolicyOp, path string) (bool, bool, bool) {
+						if pid == late && failures >= tc.recovers {
+							return healthy(pid, op, path)
+						}
+						sandboxed, allowed, ok := broken(pid, op, path)
+						if pid == late && !ok {
+							failures++
+						}
+						return sandboxed, allowed, ok
+					}
+				}
+				reads := 0
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+					reads++
+					entries, ok := h.table()
+					if tc.exited {
+						entries = append(entries, supervisor.ProcEntry{Pid: late, StartUnixNano: 60})
+					}
+					for i := range entries {
+						if entries[i].Pid == late {
+							entries[i].Zombie = tc.zombie && reads > 1
+						}
+					}
+					return entries, ok
+				}
+
+				res := rt.sweepPodDescendants(context.Background(), podID, podSweep{})
+
+				if res.probeBroken != tc.wantDoubt || res.inDoubt() != tc.wantDoubt {
+					t.Errorf("probeBroken = %v, inDoubt = %v, want both %v", res.probeBroken, res.inDoubt(), tc.wantDoubt)
+				}
+				if got := strings.Contains(logs.String(), "a policy query failed for a process that may be the pod's"); got != tc.wantDoubt {
+					t.Errorf("the log names the late failure = %v, want %v:\n%s", got, tc.wantDoubt, logs.String())
+				}
+				if got := alive(h, 100, 101); len(got) != 0 {
+					t.Errorf("identified processes %v of the pod survived", got)
+				}
+				if got := alive(h, 200, 300, 400, 500); len(got) != 4 {
+					t.Errorf("only %v of the processes that are not the pod's survived", got)
+				}
+				// It is stopped once its policy was read to the end, and never before.
+				confirmed := tc.failOn == "" || tc.recovers > 0
+				if got := slices.ContainsFunc(h.signals(), func(s pidSignal) bool { return s.pid == late }); got != confirmed {
+					t.Errorf("the process was signalled = %v, want %v (signals %v)", got, confirmed, h.signals())
+				}
+			})
+		})
+	}
 }
 
 // TestSweepCutoffPrefersTheMonotonicStart: the startup sweep spares what this
@@ -1979,6 +2106,139 @@ func TestBlindProbeIsDoubtInEveryCaller(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestHeldDeleteThatCannotIdentifySaysSo: the sweep of a delete tells the pod's
+// processes by the pod dir and the reap store. When one is gone before the sweep or
+// by its end, a process of the pod may have been missed, and the reply says so.
+// It keeps no record for that: without the dir no later sweep can use one.
+func TestHeldDeleteThatCannotIdentifySaysSo(t *testing.T) {
+	const (
+		podID   = "pod-unnamed"
+		oneLeft = "the pod was deleted, but 1 of its processes may still be running"
+	)
+	remove := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// setup runs between the create and the delete.
+		setup      func(t *testing.T, rt *Runtime, id podIdentity)
+		want       string
+		wantLogged string
+		// wantAlive are the pod's processes left after the delete.
+		wantAlive []int
+	}{
+		{name: "the pod dir is gone", want: oneLeft, wantLogged: "pod descendant sweep skipped", wantAlive: []int{100, 101},
+			setup: func(t *testing.T, _ *Runtime, id podIdentity) { remove(t, id.anchor) }},
+		{name: "the reap store is gone", want: oneLeft, wantLogged: "pod descendant sweep skipped", wantAlive: []int{100, 101},
+			setup: func(t *testing.T, _ *Runtime, id podIdentity) { remove(t, id.statCanary) }},
+		{name: "the pod dir goes away during the sweep", want: oneLeft, wantLogged: "pod descendant sweep ended without the pod dir", wantAlive: []int{100, 101},
+			setup: func(t *testing.T, rt *Runtime, id podIdentity) {
+				rt.policyProbe = missingPathProbe(rt.policyProbe, nil)
+				table := rt.procTable
+				rt.procTable = func() ([]supervisor.ProcEntry, bool) {
+					remove(t, id.anchor)
+					return table()
+				}
+			}},
+		{name: "every node is there", setup: func(*testing.T, *Runtime, podIdentity) {}},
+		{name: "no policy probe is wired", wantAlive: []int{100, 101},
+			setup: func(_ *testing.T, rt *Runtime, _ podIdentity) { rt.policyProbe = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, h, logs := newLiveGroups(t), newMixHost(), &lockedBuffer{}
+			rt := newTestRuntimeCfg(t, Config{Logger: slog.New(slog.NewTextHandler(logs, nil))}, Deps{
+				Spawner:       g,
+				Waiter:        g,
+				SignalGroup:   g.signal,
+				ProcGroup:     g.procGroup,
+				ProcTable:     h.table,
+				ProcStartTime: h.start,
+				ProcSession:   h.session,
+				KillProcess:   h.kill,
+			})
+			// Registered after the runtime, so it runs before rt.Close.
+			t.Cleanup(g.exitAll)
+			mustCreatePod(t, rt, hostBinBox(rt, podID))
+			id, ok := rt.podIdentityFor(podID)
+			if !ok {
+				t.Fatal("no policy identity for a created pod")
+			}
+			rt.policyProbe = fakeProbe(id, podMix(id))
+			tc.setup(t, rt, id)
+
+			assertDeleteReply(t, rt, podID, tc.want)
+
+			if got := alive(h, 100, 101); !slices.Equal(got, tc.wantAlive) {
+				t.Errorf("the pod's processes alive after the delete = %v, want %v", got, tc.wantAlive)
+			}
+			if got := alive(h, 200, 300, 400, 500); len(got) != 4 {
+				t.Errorf("other processes alive after the delete = %v, want all of them", got)
+			}
+			if tc.wantLogged != "" && !strings.Contains(logs.String(), tc.wantLogged) {
+				t.Errorf("the log does not say %q:\n%s", tc.wantLogged, logs.String())
+			}
+			recs, _, err := rt.listPodProcRecords()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(recs) != 0 {
+				t.Errorf("records = %+v, want none", recs)
+			}
+		})
+	}
+}
+
+// TestHeldDeleteOfAPodThatNeverRanIsClean: the first container of a node makes the
+// reap store. A pod that never had a process and is deleted before that cannot be
+// identified and has nothing to miss, so its delete is a plain success. The same
+// missing store under a pod that had one, even one that no record and no
+// container entry names, is no such proof.
+func TestHeldDeleteOfAPodThatNeverRanIsClean(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// spawn starts the init, whose reap record cannot be written, and the
+		// store is then lost.
+		spawn bool
+		want  string
+	}{
+		{name: "no container was ever spawned"},
+		{name: "a container was spawned and the store is lost", spawn: true,
+			want: "the pod was deleted, but 1 of its processes may still be running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newInitStepFixture(t)
+			if tc.spawn {
+				var failWrites atomic.Bool
+				failWrites.Store(true)
+				failWritesOn(f.rt, &failWrites)
+				resp, err := f.rt.StartContainer(context.Background(),
+					&runtimev1.StartContainerRequest{PodId: initStepPodID, Container: "init"})
+				if err != nil || resp.GetFailureReason() != runtimev1.FailureReason_FAILURE_REASON_SPAWN {
+					t.Fatalf("StartContainer = (%v, %v), want a SPAWN failure", resp, err)
+				}
+				if got := f.g.spawned(); got != 1 || f.initTracked() {
+					t.Fatalf("%d groups spawned, the init tracked = %v, want one that is not tracked", got, f.initTracked())
+				}
+				if err := os.RemoveAll(f.rt.podReapRoot()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Lstat(f.rt.podReapRoot()); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("lstat of the reap store = %v, want none", err)
+			}
+			if _, ok := f.rt.podIdentityFor(initStepPodID); ok {
+				t.Fatal("the pod has an identity although there is no reap store")
+			}
+			f.rt.policyProbe = fakeProbe(podIdentity{}, nil)
+
+			assertDeleteReply(t, f.rt, initStepPodID, tc.want)
+		})
 	}
 }
 
